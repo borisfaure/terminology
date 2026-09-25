@@ -32,6 +32,18 @@ control shows
 until the new one detaches.
 .PP
 The size of the terminal in control is the size of the shell's screen.
+.PP
+When
+.B new
+or
+.B attach
+run inside a Terminology terminal that is not itself nested in a
+multiplexer, they hand the session over to Terminology natively instead of
+proxying it: Terminology replaces the terminal's shell with a direct view
+of the session, with full input forwarding, and
+.B tymux
+exits immediately rather than staying attached. It still has no scrollback
+of its own (see \fBBUGS\fP). See \fBNATIVE HAND\-OFF\fP.
 .SH COMMANDS
 .TP
 .BR new " [" \fINAME\fP ]
@@ -87,16 +99,80 @@ Set in the shells started by
 to their name.
 .B tymux
 warns when attaching from inside one of them.
+.TP
+.B TERMINOLOGY, TMUX, STY, TYMUX_NO_NATIVE
+Used to decide on native hand-off; see \fBNATIVE HAND\-OFF\fP.
+.SH NATIVE HAND-OFF
+Instead of proxying the session through the inline terminal emulation
+described above,
+.B new
+and
+.B attach
+detect when they are run inside a Terminology terminal and ask it to take
+the session over directly.
+.PP
+Detection requires \fBTERMINOLOGY\fP to be set, which Terminology sets in
+the environment of the shells it starts, and neither \fBTMUX\fP nor
+\fBSTY\fP to be set, since either would mean the visible terminal is a
+tmux or screen pane multiplexed behind the one Terminology drew, and the
+hand-off escape would not necessarily reach it.
+.PP
+.B TYMUX_NO_NATIVE
+is the escape hatch: when set, hand-off detection is skipped and the
+inline proxy is used unconditionally, even under Terminology.
+.PP
+A hand-off replaces this terminal's shell outright: the shell that ran
+.B tymux
+receives \fBSIGHUP\fP, exactly as if the terminal's process had exited.
+.PP
+.B tymux
+cannot tell whether the terminal it sent the escape to actually acted on
+it: Terminology only does so when its own extended escapes are enabled
+(see
+.BR terminology (1)),
+and any other terminal ignores it outright. Either way
+.B tymux
+still exits as soon as the escape is written, so if the recipient did not
+take the hand-off the session is left unattached. Set \fBTYMUX_NO_NATIVE\fP
+if this is a concern, e.g. when scripting
+.B tymux attach
+from a context where that cannot be guaranteed.
+.PP
+Since a hand-off targets whatever terminal reads standard output, running
+.B tymux attach
+or
+.B tymux new
+inside Terminology over an SSH connection that forwards \fBTERMINOLOGY\fP
+(via \fBSendEnv\fP or \fBAcceptEnv\fP) makes the escape reach the
+.I local
+Terminology window, which then switches to a
+.I local
+tymux session of the same name \(en not the remote one the command was
+meant to operate on. \fBTYMUX_NO_NATIVE\fP avoids this.
 .SH BUGS
-The attached terminal is redrawn from the shell's screen: it has no
-scrollback of its own, and mouse reporting, bracketed paste, application
-cursor keys and focus reporting are not forwarded to it.
-Terminology's own escape sequences (media popups and the other commands
-introduced by ESC }) and color scheme changes (OSC 4, 10, 11 and 12) are
-ignored in a session, desktop notifications (OSC 99 and 777) are not
-forwarded, and hyperlinks (OSC 8) are drawn as plain text.
-The size of a session is capped at 1920 columns by 1280 rows: a larger
-terminal leaves the excess blank.
+The attached terminal has no scrollback of its own, in either mode: the
+shadow pty a native hand-off (see \fBNATIVE HAND\-OFF\fP) installs keeps
+no backlog either, and neither does the inline proxy. A shared backlog
+fed from the daemon is planned but not implemented yet.
+.PP
+When proxied (not natively handed off), the attached terminal is also
+only redrawn from the shell's screen, and mouse reporting, bracketed
+paste, application cursor keys and focus reporting are not forwarded to
+it; a native hand-off does not have this limitation, since it runs the
+session through Terminology's normal terminal emulation and input
+encoding.
+.PP
+In both modes, Terminology's own escape sequences (media popups and the
+other commands introduced by ESC }) and color scheme changes (OSC 4, 10,
+11 and 12) are ignored in a session, and desktop notifications (OSC 99
+and 777) are not forwarded, because the daemon that emulates the session
+drops them.
+Hyperlinks (OSC 8) have no destination in either mode: the inline proxy
+draws them as plain text, and a native hand-off receives only their
+index in the daemon, not their target, so they cannot be followed.
+.PP
+The size of a session is capped at 1920 columns by 1280 rows in both
+modes: a larger terminal leaves the excess blank.
 .SH SEE ALSO
 .BR terminology (1)
 .SH AUTHOR

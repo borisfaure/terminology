@@ -724,6 +724,56 @@ err_early:
    return 1;
 }
 
+/* Whether to ask a Terminology window that is running us to take this
+ * session over natively (see _native_handoff_try()) instead of running
+ * the inline proxy below.
+ *
+ * TERMINOLOGY is set by Terminology in the environment of the shells it
+ * spawns, so its presence means our stdout is very likely a Terminology
+ * terminal. $TMUX and $STY rule out the cases where that terminal is
+ * multiplexed behind tmux or screen: the escape would only reach
+ * whichever pane is currently attached to *that* multiplexer, not
+ * necessarily us, and demoting the wrong pane's shell would be a
+ * surprising thing to do. TYMUX_NO_NATIVE is the escape hatch for anyone
+ * who wants the inline proxy regardless (e.g. scripting the CLI attach
+ * from within Terminology itself). */
+static bool
+_native_handoff_allowed(void)
+{
+   if (getenv("TYMUX_NO_NATIVE")) return false;
+   if (!getenv("TERMINOLOGY")) return false;
+   if (getenv("TMUX") || getenv("STY")) return false;
+   return true;
+}
+
+/* Emits Terminology's private native hand-off escape and returns true if
+ * it was sent: the caller must exit without running the inline proxy, as
+ * Terminology receiving it replaces this process's controlling terminal
+ * with a shadow pty and closing our pty master will end us via SIGHUP. */
+static bool
+_native_handoff_try(const char *name, TermSrvAttachMode mode)
+{
+   char esc[128];
+   const char *variant;
+   int n;
+
+   if (!_native_handoff_allowed()) return false;
+
+   switch (mode)
+     {
+      case TSRV_ATTACH_SHARED:   variant = "ats;"; break;
+      case TSRV_ATTACH_READONLY: variant = "atr;"; break;
+      default:                   variant = "at;"; break;
+     }
+   n = snprintf(esc, sizeof(esc), "\033}%s%s", variant, name);
+   if (n <= 0 || (size_t)n >= sizeof(esc)) return false;
+
+   /* +1 to also send the NUL that terminates a Terminology escape. */
+   if (fwrite(esc, 1, (size_t)n + 1, stdout) != (size_t)n + 1) return false;
+   if (fflush(stdout) != 0) return false;
+   return true;
+}
+
 static int
 _attach(const char *name, TermSrvAttachMode mode)
 {
@@ -738,6 +788,13 @@ _attach(const char *name, TermSrvAttachMode mode)
      {
         fprintf(stderr, "tymux: no tymux named '%s'\n", name);
         return 1;
+     }
+   /* Checked liveness above so we never hand off a session that does not
+    * exist; Terminology has no way to report that failure back to us. */
+   if (_native_handoff_try(name, mode))
+     {
+        close(sock);
+        return 0;
      }
    if (termsrv_msg_send(sock, TSRV_MSG_ATTACH, &mode_byte, 1) < 0)
      {

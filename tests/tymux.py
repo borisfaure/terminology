@@ -31,7 +31,8 @@ SHELL_RC = os.path.join(XDG, "shellrc")
 with open(SHELL_RC, "w") as f:
     f.write("set +o emacs 2>/dev/null; set +o vi 2>/dev/null\n")
 ENV = {k: v for k, v in os.environ.items()
-       if k not in ("DISPLAY", "WAYLAND_DISPLAY", "TYMUX_NAME")}
+       if k not in ("DISPLAY", "WAYLAND_DISPLAY", "TYMUX_NAME",
+                    "TERMINOLOGY", "TMUX", "STY", "TYMUX_NO_NATIVE")}
 ENV.update(XDG_RUNTIME_DIR=XDG, SHELL="/bin/sh", PS1="$ ", ENV=SHELL_RC,
            TERM="xterm-256color")
 failures = []
@@ -112,10 +113,10 @@ def check(cond, what):
 class Client:
     """tymux running in a pseudo terminal of rows x cols"""
 
-    def __init__(self, args, rows=24, cols=80, env=ENV):
+    def __init__(self, args, rows=24, cols=80, env=None):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.execve(TYMUX, [TYMUX] + args, env)
+            os.execve(TYMUX, [TYMUX] + args, env if env is not None else ENV)
         self.resize(rows, cols)
         self.out = b""
         self.status = None
@@ -428,6 +429,48 @@ def main():
     check(result.returncode == 1 and "no tymux" in result.stderr,
           "attach to a missing tymux fails")
     check(tymux("new", "a/b").returncode == 1, "invalid names are refused")
+
+    # Native hand-off: when run as if from inside Terminology (TERMINOLOGY
+    # set, no multiplexer in the way), 'tymux attach'/'tymux new' print the
+    # private escape and exit instead of proxying.
+    NAME2 = "h%d" % os.getpid()
+    b = Client(["new", NAME2])
+    check(b.expect("$ "), "hand-off: second session shell prompt shown")
+
+    term_env = dict(ENV, TERMINOLOGY="1")
+    result = subprocess.run([TYMUX, "attach", NAME2], env=term_env,
+                            capture_output=True, timeout=10)
+    check(result.returncode == 0, "hand-off: attach exits 0")
+    check(result.stdout == b"\033}at;" + NAME2.encode() + b"\0",
+          "hand-off: attach emits the plain (hijack) escape")
+
+    result = subprocess.run([TYMUX, "attach", "--readonly", NAME2],
+                            env=term_env, capture_output=True, timeout=10)
+    check(result.stdout == b"\033}atr;" + NAME2.encode() + b"\0",
+          "hand-off: --readonly emits the atr; variant")
+
+    result = subprocess.run([TYMUX, "attach", "--shared", NAME2],
+                            env=term_env, capture_output=True, timeout=10)
+    check(result.stdout == b"\033}ats;" + NAME2.encode() + b"\0",
+          "hand-off: --shared emits the ats; variant")
+
+    NAME3 = "j%d" % os.getpid()
+    result = subprocess.run([TYMUX, "new", NAME3], env=term_env,
+                            capture_output=True, timeout=10)
+    check(result.returncode == 0 and
+          result.stdout == b"\033}at;" + NAME3.encode() + b"\0",
+          "hand-off: 'tymux new' also hands off the freshly created session")
+
+    # TYMUX_NO_NATIVE is the escape hatch: even with TERMINOLOGY set, the
+    # inline proxy runs as if nothing was set.
+    noenv = dict(term_env, TYMUX_NO_NATIVE="1")
+    forced = Client(["attach", NAME2], env=noenv)
+    check(forced.expect("$ "), "hand-off: TYMUX_NO_NATIVE forces the proxy")
+    forced.send("\x02d")
+    check(forced.wait() == 0, "hand-off: forced proxy detaches normally")
+
+    tymux("kill", NAME2)
+    tymux("kill", NAME3)
 
 
 try:
