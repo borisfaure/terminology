@@ -204,6 +204,36 @@ executable('tysend',
            include_directories: config_dir,
            dependencies: terminology_dependencies)
 
+if host_os == 'linux'
+  tymuxd_sources = ['tymuxd.c',
+                    'tymuxd_stubs.c',
+                    'color_names.h', color_names,
+                    'termd_tymux.c', 'termd_tymux.h',
+                    'termsrv.c', 'termsrv.h',
+                    'termpty.c', 'termpty.h',
+                    'termptydbl.c', 'termptydbl.h',
+                    'termptyesc.c', 'termptyesc.h',
+                    'termptyops.c', 'termptyops.h',
+                    'termptygfx.c', 'termptygfx.h',
+                    'termptyext.c', 'termptyext.h',
+                    'termptystatus.c', 'termptystatus.h',
+                    'backlog.c', 'backlog.h',
+                    'colors.c', 'colors.h',
+                    'sb.c', 'sb.h',
+                    'utf8.c', 'utf8.h',
+                    'utils.c', 'utils.h',
+                    'uri_decode.c', 'uri_decode.h',
+                    simd_sources]
+  # With no textgrid to hold the palette, the escape sequence parser gets it
+  # from tymuxd_stubs.c, to map true colors and answer color queries.
+  tymuxd = executable('tymuxd',
+                      tymuxd_sources,
+                      c_args: '-Devas_object_textgrid_palette_get=tymuxd_textgrid_palette_get',
+                      install: true,
+                      include_directories: config_dir,
+                      dependencies: terminology_dependencies)
+endif
+
 if fuzzing
   executable('tyfuzz',
              tyfuzz_sources,

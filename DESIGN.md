@@ -26,6 +26,7 @@ A simple documentation to navigate through the C files:
 * `src/bin/options_wallpaper.c`: the settings panel to configure a wallpaper
 * `src/bin/sel.c`: the tab selector
 * `src/bin/termcmd.c` handles custom terminology commands
+* `src/bin/termd_tymux.c`: publishes a terminal running in `tymuxd` to its clients
 * `src/bin/termio.c`: the core term widget with the textgrid
 * `src/bin/termiolink.c`: link detection in the terminal
 * `src/bin/termpty.c`: the PTY interaction
@@ -41,6 +42,8 @@ A simple documentation to navigate through the C files:
 * `src/bin/tybg.c`: the `tybg` tool
 * `src/bin/tycat.c`: the `tycat` tool
 * `src/bin/tyls.c`: the `tyls` tool
+* `src/bin/tymuxd.c`: the `tymuxd` daemon, keeps a terminal running in the background
+* `src/bin/tymuxd_stubs.c`: stands in for the `termio` functions `tymuxd` has no widget for
 * `src/bin/typop.c`: the `typop` tool
 * `src/bin/tyq.c`: the `tyq` tool
 * `src/bin/utf8.c`: handles conversion between Eina_Unicode and char *
