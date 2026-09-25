@@ -1,0 +1,103 @@
+.\" Manpage for tymux
+.TH TYMUX 1 "Sep 24, 2026" "1.14.0" "Terminology man page"
+.SH NAME
+tymux \- keep shells running in the background and use them from any terminal
+.SH SYNOPSIS
+.B tymux new
+.RI [ NAME ]
+.br
+.B tymux attach
+.RB [ \-s | \-r ]
+.I NAME
+.br
+.B tymux list
+.br
+.B tymux kill
+.I NAME
+.SH DESCRIPTION
+.B tymux
+starts shells that outlive the terminal they were started from.
+Each one runs in its own
+.B tymuxd
+daemon, under a name.
+A terminal attached to it shows what the shell displays and sends it what is
+typed.
+Detaching, or closing the terminal, leaves the shell and the programs it runs
+untouched: any terminal can attach to it again later.
+.PP
+Several terminals can be attached at the same time.
+By default, the last one to attach takes over: the terminal previously in
+control shows
+.B PAUSED
+until the new one detaches.
+.PP
+The size of the terminal in control is the size of the shell's screen.
+.SH COMMANDS
+.TP
+.BR new " [" \fINAME\fP ]
+Start a shell called \fINAME\fP, \fBdefault\fP if omitted, and attach to it.
+The shell is \fB$SHELL\fP, or the one of the user's passwd entry.
+It runs in the current directory, with \fBTYMUX_NAME\fP set to \fINAME\fP.
+A name may not start with \fB\-\fP, contain \fB/\fP or be longer than 64
+bytes.
+.
+.TP
+.BR attach " [" \-s | \-r "] \fINAME\fP"
+Attach the current terminal to \fINAME\fP, pausing the terminal that was in
+control.
+.RS
+.TP
+.B \-s, \-\-shared
+Do not take over: type along with the terminal in control.
+.TP
+.B \-r, \-\-readonly
+Only watch: what is typed is ignored.
+.RE
+.
+.TP
+.B list
+Print the names of the running shells, one per line.
+.
+.TP
+.BI kill " NAME"
+Stop \fINAME\fP: its shell is hung up and every attached terminal detached.
+.
+.SH KEYS
+.TP
+.B Ctrl+b d
+Detach from the shell, which keeps running.
+Ctrl+b followed by any other key sends both keys to the shell.
+.SH EXIT STATUS
+When the shell exits,
+.B tymux
+exits with the exit status of the shell.
+It exits with 0 when detached and 1 on error.
+.SH ENVIRONMENT
+.TP
+.B XDG_RUNTIME_DIR
+The sockets of the daemons are in
+.IR $XDG_RUNTIME_DIR/terminology/tymux/NAME.sock ,
+or in
+.I /tmp/terminology/tymux/
+when it is not set.
+.TP
+.B TYMUX_NAME
+Set in the shells started by
+.BR tymux ,
+to their name.
+.B tymux
+warns when attaching from inside one of them.
+.SH BUGS
+The attached terminal is redrawn from the shell's screen: it has no
+scrollback of its own, and mouse reporting, bracketed paste, application
+cursor keys and focus reporting are not forwarded to it.
+Terminology's own escape sequences (media popups and the other commands
+introduced by ESC }) and color scheme changes (OSC 4, 10, 11 and 12) are
+ignored in a session, desktop notifications (OSC 99 and 777) are not
+forwarded, and hyperlinks (OSC 8) are drawn as plain text.
+The size of a session is capped at 1920 columns by 1280 rows: a larger
+terminal leaves the excess blank.
+.SH SEE ALSO
+.BR terminology (1)
+.SH AUTHOR
+Terminology was written by Carsten Haitzler <raster@rasterman.com> and others.  It is maintained by Boris Faure <boris@fau.re> and others. See AUTHORS file for other contributors.

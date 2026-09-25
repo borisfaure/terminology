@@ -7,3 +7,6 @@ install_man('tycat.1')
 install_man('typop.1')
 install_man('tyq.1')
 install_man('tysend.1')
+if host_os == 'linux'
+  install_man('tymux.1')
+endif
