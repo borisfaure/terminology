@@ -569,6 +569,8 @@ termtymux_new(const char *name, int cols, int rows, Config *config,
         return NULL;
      }
 
+   ts->name = eina_stringshare_add(name);
+
    *ty_out = ty;
    return ts;
 }
@@ -592,6 +594,7 @@ termtymux_free(TermTymux *ts)
    termsrv_reader_clear(&ts->reader);
    free(ts->frame_cells);
    eina_binbuf_free(ts->chord_out);
+   eina_stringshare_del(ts->name);
    if (ts->shadow_pty) termpty_free(ts->shadow_pty);
    free(ts);
 }
@@ -615,6 +618,13 @@ termtymux_end_reason_get(const TermTymux *ts)
 {
    if (!ts) return TERMTYMUX_END_DETACHED;
    return ts->end_reason;
+}
+
+const char *
+termtymux_name_get(const TermTymux *ts)
+{
+   if (!ts) return NULL;
+   return ts->name;
 }
 
 /* arg is everything after "at" in ty->cur_cmd, which is also where the

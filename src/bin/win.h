@@ -24,6 +24,12 @@ Eina_Bool term_tab_go(Term *term, int tnum);
  * object according to termio_tymux_paused_get(termio); see win.c. */
 void term_tymux_pause_apply(Evas_Object *termio);
 
+/* Shows or clears the "attached to a tymux session" indicator on termio's
+ * terminal frame according to termio_tymux_name_get(termio) being set.
+ * Called when termio.c switches into or leaves a session; creation and
+ * theme or config reloads are covered by _term_bg_config(); see win.c. */
+void term_tymux_indicator_apply(Evas_Object *termio);
+
 void split_horizontally(Evas_Object *term, const char *cmd);
 void split_vertically(Evas_Object *term, const char *cmd);
 

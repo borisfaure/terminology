@@ -4732,8 +4732,9 @@ _cb_tab_selector_show(Tabs *tabs, Tab_Item *to_item)
         missed_bell = term->missed_bell;
         tab_item->selector_entry = NULL;
         tab_item->selector_entry = sel_entry_add(tabs->selector, img,
-                                                 is_selected,
-                                                 missed_bell, wn->config);
+                                                 is_selected, missed_bell,
+                                                 !!termio_tymux_name_get(term->termio),
+                                                 wn->config);
         signal = _term_progress_get(term, &fill);
         sel_entry_progress_set(tab_item->selector_entry, signal, fill);
      }
@@ -7625,6 +7626,26 @@ term_tymux_pause_apply(Evas_Object *termio)
      elm_layout_signal_emit(term->core, "pause,off", "terminology");
 }
 
+/* Shows or clears the "tymux,on"/"tymux,off" indicator on termio's
+ * terminology/background edje object (data/themes/default/background.edc)
+ * to match whether termio is currently attached to a tymux session.
+ * Called when termio.c switches into or leaves a session; creation is
+ * covered by _term_bg_config(), which term_new() runs right after
+ * termio_add() and which re-applies the indicator on every theme or
+ * config reload, when term->bg's edje object is replaced and loses any
+ * signal state it held. */
+void
+term_tymux_indicator_apply(Evas_Object *termio)
+{
+   Term *term = evas_object_data_get(termio, "term");
+
+   if (!term || !term->bg) return;
+   if (termio_tymux_name_get(termio))
+     elm_layout_signal_emit(term->bg, "tymux,on", "terminology");
+   else
+     elm_layout_signal_emit(term->bg, "tymux,off", "terminology");
+}
+
 static void
 _term_bg_config(Term *term)
 {
@@ -7704,6 +7725,7 @@ _term_bg_config(Term *term)
           }
      }
    term_tymux_pause_apply(term->termio);
+   term_tymux_indicator_apply(term->termio);
 
    DBG("is focused? tc:%p", term->container);
    if (term_is_focused(term) && (_win_is_focused(term->wn)))

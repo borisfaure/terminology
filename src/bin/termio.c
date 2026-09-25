@@ -4292,6 +4292,7 @@ _termio_tymux_leave(Evas_Object *obj, Termio *sd)
    sd->scroll = 0;
 
    term_tymux_pause_apply(obj); /* clears the pause overlay */
+   term_tymux_indicator_apply(obj); /* clears the session indicator */
    _smart_apply(obj);
 }
 #endif
@@ -4481,6 +4482,20 @@ termio_tymux_paused_get(const Evas_Object *obj)
 #endif
 }
 
+const char *
+termio_tymux_name_get(const Evas_Object *obj)
+{
+#ifdef HAVE_TYMUX
+   Termio *sd = evas_object_smart_data_get(obj);
+
+   if (!sd) return NULL;
+   return termtymux_name_get(sd->tymux);
+#else
+   (void)obj;
+   return NULL;
+#endif
+}
+
 #ifdef HAVE_TYMUX
 static void _smart_pty_command(void *data);
 
@@ -4581,6 +4596,7 @@ _termio_tymux_switch_job(void *data)
 
    termtymux_resize(tymux, sd->grid.w, sd->grid.h);
    term_tymux_pause_apply(obj);
+   term_tymux_indicator_apply(obj);
    _smart_apply(obj);
 }
 

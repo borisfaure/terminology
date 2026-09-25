@@ -179,6 +179,36 @@ group { name: "terminology/sel/item";
       PROGRESS_BAR("terminology.content", 3)
 
       ////////////////////////////////////////////////////////////////////
+      // marker shown while the terminal is attached to a tymux session
+      // (see termtymux.c); mirrors terminology.tymux_indicator in
+      // background.edc, sized down for the selector thumbnail.
+      part { name: "terminology.tymux_indicator"; type: RECT;
+         mouse_events: 0;
+         description { state: "default" 0.0;
+            fixed: 1 0;
+            rel.to: "terminology.content";
+            align: 0.0 0.5;
+            min: 2 1;
+            max: 2 99999;
+            color: 90 200 90 0;
+         }
+         description { state: "visible" 0.0;
+            inherit: "default" 0.0;
+            color: 90 200 90 255;
+         }
+      }
+      program { signal: "tymux,on"; source: "terminology";
+         action: STATE_SET "visible" 0.0;
+         target: "terminology.tymux_indicator";
+         transition: LINEAR 0.15;
+      }
+      program { signal: "tymux,off"; source: "terminology";
+         action: STATE_SET "default" 0.0;
+         target: "terminology.tymux_indicator";
+         transition: LINEAR 0.15;
+      }
+
+      ////////////////////////////////////////////////////////////////////
       // visual bell - spinning red siren light
       images.image: "circle-1200.png" COMP;
       images.image: "strobe-600.png" COMP;

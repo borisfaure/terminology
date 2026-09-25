@@ -38,6 +38,7 @@ struct _TermTymux
    TermSrvReader     reader;
    TermSrvCell      *frame_cells; /* scratch buffer for termtymux_frame_read() */
    size_t            frame_cells_cap; /* cells frame_cells holds */
+   const char       *name;        /* eina_stringshare; the session name */
    pid_t             shell_pid;   /* daemon-side shell pid, -1 if unknown */
    Eina_Bool         paused;      /* another client hijacked the session */
    TermSrvChord      chord;       /* native Ctrl+b d detach chord state */
@@ -111,6 +112,10 @@ Eina_Bool termtymux_paused_get(const TermTymux *ts);
 /* Why ts's session stopped being mirrored, valid once its shadow pty's
  * cb.exited fires. TERMTYMUX_END_DETACHED for ts == NULL. */
 TermTymuxEndReason termtymux_end_reason_get(const TermTymux *ts);
+
+/* The session's name, or NULL for ts == NULL. Owned by ts; valid until
+ * termtymux_free(). */
+const char *termtymux_name_get(const TermTymux *ts);
 
 /* Parses the argument of Terminology's private native hand-off escape,
  * "\033}at<variant>;NAME\0", where arg points right after "at":

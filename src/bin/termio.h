@@ -24,6 +24,10 @@ Evas_Object *termio_add(Evas_Object *parent, Config *config, const char *cmd,
  * HAVE_TYMUX. */
 Eina_Bool termio_tymux_paused_get(const Evas_Object *obj);
 
+/* obj's tymux session name, or NULL for a normal terminal, a terminal
+ * whose hand-off is still pending, or a build without HAVE_TYMUX. */
+const char *termio_tymux_name_get(const Evas_Object *obj);
+
 Termio *termio_get_from_obj(Evas_Object *obj);
 void         termio_win_set(Evas_Object *obj, Evas_Object *win);
 void         termio_theme_set(Evas_Object *obj, Evas_Object *theme);

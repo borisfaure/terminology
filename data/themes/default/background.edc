@@ -102,6 +102,39 @@ group { name: "terminology/background";
          }
       }
       ////////////////////////////////////////////////////////////////////
+      // a 1px marker on the left edge of the terminal, shown while it is
+      // attached to a tymux session (see termtymux.c); mouse_events: 0 so
+      // it never steals clicks from the content beside it.
+      part { name: "terminology.tymux_indicator"; type: RECT;
+         mouse_events: 0;
+         description { state: "default" 0.0;
+            fixed: 1 0;
+            rel1.to: "terminology.content";
+            rel2.to: "terminology.content";
+            rel2.relative: 0.0 1.0;
+            align: 0.0 0.5;
+            min: 1 1;
+            max: 1 99999;
+            color: 90 200 90 0;
+         }
+         description { state: "visible" 0.0;
+            inherit: "default" 0.0;
+            color: 90 200 90 255;
+         }
+      }
+      program {
+         signal: "tymux,on"; source: "terminology";
+         action: STATE_SET "visible" 0.0;
+         target: "terminology.tymux_indicator";
+         transition: LINEAR 0.15;
+      }
+      program {
+         signal: "tymux,off"; source: "terminology";
+         action: STATE_SET "default" 0.0;
+         target: "terminology.tymux_indicator";
+         transition: LINEAR 0.15;
+      }
+      ////////////////////////////////////////////////////////////////////
       // indicator of other tabs and control {{{
       part { name: "tabcount_clip"; type: RECT;
          description { state: "default" 0.0;
