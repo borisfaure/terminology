@@ -91,6 +91,11 @@ foreach efl_dep: efl_deps
   if efl_dep == 'evas'
     evas_dep = dep
   endif
+  # kept aside for tymux and tybenchd, which link Eina and Ecore only, not
+  # the rest of EFL.
+  if efl_dep == 'ecore'
+    ecore_dep = dep
+  endif
 endforeach
 
 if cc.has_function('evas_object_textgrid_ligatures_set', dependencies: evas_dep)

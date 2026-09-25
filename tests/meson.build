@@ -89,6 +89,15 @@ if tests
                 meson.project_source_root() / 'data' / 'terminfo' / 'terminology.terminfo',
                 meson.project_source_root() / 'src' / 'bin' / 'termptytcap.h'])
   endif
+
+  if host_os == 'linux'
+    # Starts tymuxd with a shell and drives tymux through pseudo terminals.
+    test('tymux',
+         find_program('python3'),
+         args: [files('tymux.py'), tymux.full_path()],
+         depends: [tymux, tymuxd],
+         timeout: 120)
+  endif
 endif
 
 if benchmarks

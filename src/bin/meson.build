@@ -232,6 +232,11 @@ if host_os == 'linux'
                       install: true,
                       include_directories: config_dir,
                       dependencies: terminology_dependencies)
+  tymux = executable('tymux',
+                     ['tymux.c', 'termsrv.c', 'termsrv.h'],
+                     install: true,
+                     include_directories: config_dir,
+                     dependencies: [eina_dep, ecore_dep])
 endif
 
 if fuzzing

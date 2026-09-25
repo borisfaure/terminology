@@ -42,6 +42,7 @@ A simple documentation to navigate through the C files:
 * `src/bin/tybg.c`: the `tybg` tool
 * `src/bin/tycat.c`: the `tycat` tool
 * `src/bin/tyls.c`: the `tyls` tool
+* `src/bin/tymux.c`: the `tymux` tool, a command line client to attach to a `tymuxd`
 * `src/bin/tymuxd.c`: the `tymuxd` daemon, keeps a terminal running in the background
 * `src/bin/tymuxd_stubs.c`: stands in for the `termio` functions `tymuxd` has no widget for
 * `src/bin/typop.c`: the `typop` tool

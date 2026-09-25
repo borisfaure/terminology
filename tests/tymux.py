@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Drive tymux and tymuxd through pseudo terminals.
+
+Usage: tymux.py PATH_TO_TYMUX
+
+tymuxd is expected next to tymux. Each check prints PASS or FAIL; the exit
+status is the number of failures.
+"""
+import atexit
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+TYMUX = os.path.abspath(sys.argv[1])
+XDG = tempfile.mkdtemp(prefix="tymux-test-")
+NAME = "t%d" % os.getpid()
+# interactive POSIX shells read $ENV: switch line editing off so that
+# readline does not eat the control characters typed in the tests
+SHELL_RC = os.path.join(XDG, "shellrc")
+with open(SHELL_RC, "w") as f:
+    f.write("set +o emacs 2>/dev/null; set +o vi 2>/dev/null\n")
+ENV = {k: v for k, v in os.environ.items()
+       if k not in ("DISPLAY", "WAYLAND_DISPLAY", "TYMUX_NAME")}
+ENV.update(XDG_RUNTIME_DIR=XDG, SHELL="/bin/sh", PS1="$ ", ENV=SHELL_RC,
+           TERM="xterm-256color")
+failures = []
+stopped = []
+
+
+def _tymuxd_pids_for_xdg():
+    """pids of every tymuxd that has our XDG_RUNTIME_DIR in its environment,
+    however it was named (a test may create several sessions -- NAME,
+    NAME2, ... -- and a scenario that raises before its own 'tymux kill'
+    would otherwise leak that daemon)."""
+    needle = ("XDG_RUNTIME_DIR=" + XDG).encode()
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % entry) as f:
+                if f.read().strip() != "tymuxd":
+                    continue
+            with open("/proc/%s/environ" % entry, "rb") as f:
+                environ = f.read()
+        except OSError:
+            continue
+        if needle in environ.split(b"\0"):
+            pids.append(int(entry))
+    return pids
+
+
+def _cleanup():
+    """Run on every exit path (normal return, an uncaught exception, or a
+    signal) so a scenario that raises before reaching its own 'tymux kill'
+    never leaves a tymuxd running against this run's XDG_RUNTIME_DIR."""
+    for client in list(stopped):
+        try:
+            os.kill(client.pid, signal.SIGCONT)
+        except OSError:
+            pass
+    stopped.clear()
+    for pid in _tymuxd_pids_for_xdg():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    shutil.rmtree(XDG, ignore_errors=True)
+
+
+_cleanup_done = False
+
+
+def _cleanup_once():
+    global _cleanup_done
+    if _cleanup_done:
+        return
+    _cleanup_done = True
+    _cleanup()
+
+
+atexit.register(_cleanup_once)
+
+
+def _handle_signal(signum, _frame):
+    _cleanup_once()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+for _sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(_sig, _handle_signal)
+
+
+def check(cond, what):
+    print(("PASS " if cond else "FAIL ") + what, flush=True)
+    if not cond:
+        failures.append(what)
+
+
+class Client:
+    """tymux running in a pseudo terminal of rows x cols"""
+
+    def __init__(self, args, rows=24, cols=80):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.execve(TYMUX, [TYMUX] + args, ENV)
+        self.resize(rows, cols)
+        self.out = b""
+        self.status = None
+
+    def resize(self, rows, cols):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
+
+    def _read(self, timeout):
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        if not ready:
+            return
+        try:
+            self.out += os.read(self.fd, 65536)
+        except OSError:
+            time.sleep(timeout)
+
+    def expect(self, text, timeout=5):
+        text = text.encode("utf-8") if isinstance(text, str) else text
+        end = time.time() + timeout
+        while text not in self.out and time.time() < end:
+            self._read(0.05)
+        return text in self.out
+
+    def idle(self, duration=0.5):
+        end = time.time() + duration
+        while time.time() < end:
+            self._read(0.05)
+
+    def send(self, text):
+        os.write(self.fd, text.encode("utf-8"))
+
+    def wait(self, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            self._read(0.05)
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.status = os.waitstatus_to_exitcode(status)
+                return self.status
+        return None
+
+
+def tymux(*args):
+    return subprocess.run([TYMUX] + list(args), env=ENV, capture_output=True,
+                          text=True, timeout=10)
+
+
+def daemons():
+    return subprocess.run(["pgrep", "-x", "-f", "tymuxd " + NAME],
+                          capture_output=True, text=True).stdout.split()
+
+
+def cpu_time(pid):
+    """user + system CPU time of pid, in seconds"""
+    with open("/proc/%d/stat" % pid) as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def main():
+    a = Client(["new", NAME])
+    check(a.expect("$ "), "new: the shell prompt is shown")
+    a.send("echo hello-$((6*7))\r")
+    check(a.expect("hello-42"), "new: output is drawn")
+    check(a.expect("\033[?2026l"), "frames are synchronized updates")
+    a.send("\x02d")
+    check(a.wait() == 0, "Ctrl+b d detaches")
+    check(tymux("list").stdout.split() == [NAME], "list shows the tymux")
+    check(len(daemons()) == 1, "tymuxd keeps running once detached")
+
+    a = Client(["attach", NAME])
+    check(a.expect("hello-42"), "attach: the screen is drawn again")
+
+    readonly = Client(["attach", "--readonly", NAME])
+    check(readonly.expect("hello-42"), "readonly: the screen is drawn")
+    readonly.send("echo readonly-$((2+2))\r")
+    a.idle()
+    check(b"readonly-4" not in a.out, "readonly: input is dropped")
+
+    shared = Client(["attach", "--shared", NAME])
+    check(shared.expect("hello-42"), "shared: the screen is drawn")
+    shared.send("echo shared-$((1+1))\r")
+    check(a.expect("shared-2") and readonly.expect("shared-2"),
+          "shared: input is written to the shell")
+    a.send("echo primary-$((3+4))\r")
+    check(shared.expect("primary-7"), "primary: input still works")
+
+    hijack = Client(["attach", NAME])
+    check(hijack.expect("primary-7"), "hijack: the screen is drawn")
+    check(a.expect("PAUSED"), "hijack: the previous primary is paused")
+    a.send("echo paused-$((4+4))\r")
+    hijack.idle()
+    check(b"paused-8" not in hijack.out, "paused: input is dropped")
+    hijack.send("echo hijack-$((5+5))\r")
+    check(hijack.expect("hijack-10"), "hijack: input is written")
+    hijack.send("\x02d")
+    check(hijack.wait() == 0, "hijack: detaches")
+    check(a.expect("hijack-10"), "resume: the screen is drawn again")
+    a.send("echo resumed-$((8+1))\r")
+    check(a.expect("resumed-9"), "resume: input works again")
+
+    a.send("echo p\x02q | od -An -c\r")
+    check(a.expect("002"), "Ctrl+b followed by another key is forwarded")
+
+    a.send("printf '\\346\\274\\242X|\\n'\r")
+    check(a.expect("漢X|"), "double width characters are not padded")
+
+    a.send("printf '\\033[38;2;255;0;0mRED\\033[0m\\n'\r")
+    a.expect("RED\033")
+    check(re.search(rb"38;2;255;0;0m(\033\[[0-9;]*m)*RED", a.out) is not None,
+          "true foreground colors are drawn as is")
+
+    a.send("printf '\\033[48;2;18;52;86mBLU\\033[0m\\n'\r")
+    a.expect("BLU\033")
+    check(re.search(rb"48;2;18;52;86m(\033\[[0-9;]*m)*BLU", a.out) is not None,
+          "true background colors are drawn as is")
+
+    # fraktur and encircled turn letters into other characters: use
+    # characters they leave alone
+    for code, word, name in ((5, "BLK", "blink"), (6, "RPD", "rapid blink"),
+                             (8, "INV", "invisible"), (20, "123", "fraktur"),
+                             (51, "FRM", "framed"), (52, "-_-", "encircled"),
+                             (53, "OVR", "overlined")):
+        a.send("printf '\\033[%dm%s\\033[0m\\n'\r" % (code, word))
+        a.expect(word + "\033")
+        check(re.search(rb"\033\[0(;[0-9]+)*;%dm(\033\[[0-9;]*m)*%s"
+                        % (code, re.escape(word.encode())), a.out) is not None,
+              "%s text keeps its attribute" % name)
+
+    a.resize(30, 100)
+    os.kill(a.pid, signal.SIGWINCH)
+    a.idle(0.3)
+    a.send("stty size\r")
+    check(a.expect("30 100"), "the size of the terminal reaches the shell")
+
+    a.resize(30, 600)
+    os.kill(a.pid, signal.SIGWINCH)
+    a.idle(0.3)
+    a.send("stty size\r")
+    check(a.expect("30 600"), "a wide terminal gets a session of its width")
+
+    for rows, cols in ((10, 40), (35, 130)):
+        a.resize(rows, cols)
+        os.kill(a.pid, signal.SIGWINCH)
+        a.idle(0.3)
+        a.send("stty size\r")
+        check(a.expect("%d %d" % (rows, cols)),
+              "the screen is drawn after a resize to %dx%d" % (cols, rows))
+
+    a.send("echo name=$TYMUX_NAME\r")
+    check(a.expect("name=" + NAME), "TYMUX_NAME is set in the shell")
+
+    result = tymux("kill", NAME)
+    check(result.returncode == 0, "kill succeeds")
+    for client in (a, readonly, shared):
+        check(client.wait() is not None, "kill detaches every client")
+    check(tymux("list").stdout == "", "list is empty after kill")
+    check(not daemons(), "kill stops tymuxd")
+    check(not os.path.exists(os.path.join(XDG, "terminology", "tymux",
+                                          NAME + ".sock")),
+          "kill removes the socket")
+
+    a = Client(["new", NAME])
+    check(a.expect("$ "), "new after kill")
+    a.send("exit 3\r")
+    check(a.wait() == 3, "the exit status of the shell is returned")
+    check(not daemons(), "tymuxd exits with its shell")
+
+    # a client that stops reading is dropped instead of blocking tymuxd
+    a = Client(["new", NAME])
+    check(a.expect("$ "), "new for the stuck client test")
+    stuck = Client(["attach", "--readonly", NAME])
+    check(stuck.expect("$ "), "stuck: attached")
+    os.kill(stuck.pid, signal.SIGSTOP)
+    stopped.append(stuck)
+    a.send("i=0; while [ $i -lt 3000 ]; do printf '\\033]2;%0500d\\007' $i;"
+           " i=$((i+1)); done; echo flood-$((9*9))\r")
+    check(a.expect("flood-81", timeout=30),
+          "a stopped client does not block the others")
+    os.kill(stuck.pid, signal.SIGCONT)
+    stopped.remove(stuck)
+    check(stuck.wait(10) is not None, "the stopped client was dropped")
+    a.send("echo alive-$((6+6))\r")
+    check(a.expect("alive-12"), "the primary still works")
+
+    # a client stalling in the middle of a message costs tymuxd nothing
+    path = os.path.join(XDG, "terminology", "tymux", NAME + ".sock")
+    pending = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    pending.connect(path)
+    pending.send(struct.pack("=II", 1, 1)[:3])
+    attached = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    attached.connect(path)
+    attached.send(struct.pack("=IIB", 1, 1, 2))
+    _, fds, _, _ = socket.recv_fds(attached, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    attached.send(struct.pack("=II", 5, 8)[:3])
+    daemon = int(daemons()[0])
+    before = cpu_time(daemon)
+    a.send("echo stall-$((7+7))\r")
+    check(a.expect("stall-14"), "the primary works while a client stalls")
+    a.idle(2)
+    used = cpu_time(daemon) - before
+    check(used < 0.2, "a stalled client does not make tymuxd spin"
+          " (%.2f s of CPU in 2 s)" % used)
+    pending.close()
+    attached.close()
+    a.send("exit\r")
+    check(a.wait() == 0, "exit after the stuck client test")
+
+    result = tymux("attach", NAME)
+    check(result.returncode == 1 and "no tymux" in result.stderr,
+          "attach to a missing tymux fails")
+    check(tymux("new", "a/b").returncode == 1, "invalid names are refused")
+
+
+try:
+    main()
+finally:
+    _cleanup_once()
+sys.exit(len(failures))
