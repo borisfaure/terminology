@@ -250,6 +250,10 @@ struct tag_Termpty
    int fd, slavefd;
    struct ty_sb write_buffer;
    struct {
+      Eina_Bool (*func) (void *data, Termpty *ty, const char *input, int len);
+      void *data;
+   } write_hook;
+   struct {
       int curid;
       Eina_Hash *blocks;
       Eina_Hash *chid_map;
@@ -430,6 +434,12 @@ termpty_write_buffer_len(const Termpty *ty)
 {
    return ty->write_buffer.len;
 }
+/* Redirect termpty_write() through FUNC instead of the real pty fd.
+ * FUNC returns EINA_TRUE when it consumed the write, EINA_FALSE to fall
+ * through to the normal pty write buffer. A NULL FUNC clears the hook. */
+void       termpty_write_hook_set(Termpty *ty,
+                                   Eina_Bool (*func) (void *data, Termpty *ty, const char *input, int len),
+                                   void *data);
 
 void       termpty_resize(Termpty *ty, int new_w, int new_h);
 /* store the cell size in pixels; the winsize follows on the next resize */
