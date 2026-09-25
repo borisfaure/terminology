@@ -668,7 +668,17 @@ termio_cwd_get(const Evas_Object *obj, char *buf, size_t size)
         return EINA_TRUE;
      }
 
+#ifdef HAVE_TYMUX
+   if (sd->tymux)
+     pid = termtymux_shell_pid_get(sd->tymux);
+   else
+#endif
    pid = termpty_pid_get(sd->pty);
+
+   /* a shadow pty (ty->pid == -1) or a tymux session whose shell pid is
+    * unknown has no /proc/<pid>/cwd to read: fail quietly instead of
+    * spamming an ERR() for something that is not a bug. */
+   if (pid <= 0) return EINA_FALSE;
 
 #if defined (__MacOSX__) || (defined (__MACH__) && defined (__APPLE__))
 
@@ -3734,6 +3744,9 @@ _smart_size(Evas_Object *obj, int w, int h, Eina_Bool force)
                                        sd->font.chh * sd->grid.h);
    termio_sel_set(sd, EINA_FALSE);
    termpty_resize(sd->pty, w, h);
+#ifdef HAVE_TYMUX
+   if (sd->tymux) termtymux_resize(sd->tymux, w, h);
+#endif
 
    _smart_calculate(obj);
    _smart_apply(obj);
@@ -3934,7 +3947,12 @@ _smart_del(Evas_Object *obj)
    if (sd->progress_stale_timer) ecore_timer_del(sd->progress_stale_timer);
    if (sd->cursor.blink_timer) ecore_timer_del(sd->cursor.blink_timer);
    eina_stringshare_del(sd->font.name);
+#ifdef HAVE_TYMUX
+   if (sd->tymux) termtymux_free(sd->tymux); /* also frees sd->pty */
+   else if (sd->pty) termpty_free(sd->pty);
+#else
    if (sd->pty) termpty_free(sd->pty);
+#endif
    eina_stringshare_del(sd->link.string);
    if (sd->glayer) evas_object_del(sd->glayer);
    if (sd->win)
@@ -4254,6 +4272,7 @@ _handle_query_esc(Termio *sd)
           }
      }
 }
+
 
 static void
 _smart_pty_command(void *data)
@@ -4736,13 +4755,17 @@ _gesture_layer_death(void *data,
 Evas_Object *
 termio_add(Evas_Object *win, Config *config,
            const char *cmd, Eina_Bool login_shell, const char *cd,
-           int w, int h, Term *term, const char *title)
+           int w, int h, Term *term, const char *title,
+           const char *tymux_name)
 {
    Evas *e;
    Evas_Object *obj, *g;
    Termio *sd;
    Ecore_Window window_id;
 
+#ifndef HAVE_TYMUX
+   (void)tymux_name;
+#endif
    EINA_SAFETY_ON_NULL_RETURN_VAL(win, NULL);
    e = evas_object_evas_get(win);
    if (!e) return NULL;
@@ -4787,6 +4810,20 @@ termio_add(Evas_Object *win, Config *config,
                        _smart_cb_drop, obj);
 
    window_id = elm_win_window_id_get(win);
+#ifdef HAVE_TYMUX
+   if (tymux_name)
+     {
+        sd->tymux = termtymux_new(tymux_name, w, h, config,
+                                  TSRV_ATTACH_HIJACK, &sd->pty);
+        if (!sd->tymux)
+          {
+             ERR(_("Could not attach to tymux session '%s'"), tymux_name);
+             evas_object_del(obj);
+             return NULL;
+          }
+     }
+   else
+#endif
    sd->pty = termpty_new(cmd, login_shell, cd, w, h,
                          sd->font.chw, sd->font.chh, config, title,
                          window_id);

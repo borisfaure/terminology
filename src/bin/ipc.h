@@ -19,6 +19,9 @@ struct tag_Ipc_Instance
    char *font;
    char *startup_id;
    char *startup_split;
+#ifdef HAVE_TYMUX
+   char *tymux_name;
+#endif
    int x, y, w, h;
    Eina_Bool pos;
    Eina_Bool login_shell;

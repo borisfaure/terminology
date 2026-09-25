@@ -1,0 +1,674 @@
+#include "private.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "termtymux.h"
+#include "termptyops.h"
+
+/* ── pure helpers, unit tested at the bottom of this file ───────────── */
+
+Eina_Bool
+termtymux_frame_apply(Termpty *ty, const TermSrvFrame *frame,
+                      const TermSrvCell *cells)
+{
+   EINA_SAFETY_ON_NULL_RETURN_VAL(ty, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(frame, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(cells, EINA_FALSE);
+
+   if (frame->cols == 0 || frame->rows == 0 ||
+       frame->cols > TERMSRV_MAX_COLS || frame->rows > TERMSRV_MAX_ROWS)
+     return EINA_FALSE;
+
+   if ((int)frame->cols != ty->w || (int)frame->rows != ty->h)
+     {
+        size_t new_sz = (size_t)(frame->cols * frame->rows) * sizeof(Termcell);
+        Termcell *s1, *s2;
+
+        /* Realloc sequentially: screen is updated first so that, if screen2
+         * fails, ty keeps a valid screen buffer at least frame->cols *
+         * frame->rows cells wide - both buffers always cover ty->w * ty->h
+         * once this function returns EINA_TRUE. */
+        s1 = realloc(ty->screen, new_sz);
+        if (!s1) return EINA_FALSE;
+        ty->screen = s1;
+
+        s2 = realloc(ty->screen2, new_sz);
+        if (!s2) return EINA_FALSE;
+        ty->screen2 = s2;
+
+        ty->w = (int)frame->cols;
+        ty->h = (int)frame->rows;
+        termpty_resize_tabs(ty, 0, ty->w);
+     }
+
+   memcpy(ty->screen, cells,
+         (size_t)(frame->cols * frame->rows) * sizeof(Termcell));
+   ty->cursor_state.cx = (int)frame->cursor_x;
+   ty->cursor_state.cy = (int)frame->cursor_y;
+   ty->termstate.hide_cursor = frame->cursor_visible ? 0 : 1;
+   /* the daemon always writes cells in display order */
+   ty->circular_offset = 0;
+
+   return EINA_TRUE;
+}
+
+int
+termtymux_frame_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
+                     TermSrvCell **cells, size_t *capacity)
+{
+   for (;;)
+     {
+        TermSrvCell *grown;
+        int res = termsrv_shm_read(shm, frame, *cells, *capacity);
+
+        if (res <= 0) return res;
+        grown = realloc(*cells, (size_t)frame->cols * frame->rows *
+                        sizeof(TermSrvCell));
+        if (!grown) return -1;
+        *cells = grown;
+        *capacity = (size_t)frame->cols * frame->rows;
+     }
+}
+
+void
+termtymux_modes_apply(Termpty *ty, const TermSrvMsgNotify *notify)
+{
+   EINA_SAFETY_ON_NULL_RETURN(ty);
+   EINA_SAFETY_ON_NULL_RETURN(notify);
+
+   ty->termstate.appcursor = notify->appcursor ? 1 : 0;
+   ty->termstate.alt_kp = notify->appkeypad ? 1 : 0;
+   ty->mouse_mode = notify->mouse_mode;
+   ty->mouse_ext = notify->mouse_ext;
+   ty->bracketed_paste = notify->bracketed_paste ? 1 : 0;
+   ty->focus_reporting = notify->focus_reporting ? 1 : 0;
+}
+
+Eina_Bool
+termtymux_input_chunks_send(const char *input, int len,
+                            Eina_Bool (*send_cb) (void *data, const char *buf, int len),
+                            void *data)
+{
+   int off;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(send_cb, EINA_FALSE);
+   if (len <= 0) return EINA_TRUE;
+   EINA_SAFETY_ON_NULL_RETURN_VAL(input, EINA_FALSE);
+
+   for (off = 0; off < len; off += TERMSRV_MAX_MSG_PAYLOAD)
+     {
+        int chunk = len - off;
+
+        if (chunk > (int)TERMSRV_MAX_MSG_PAYLOAD)
+          chunk = TERMSRV_MAX_MSG_PAYLOAD;
+        if (!send_cb(data, input + off, chunk))
+          return EINA_FALSE;
+     }
+   return EINA_TRUE;
+}
+
+/* ── shadow Termpty: no child process, fd == -1, pid == -1 ─────────── */
+
+static Termpty *
+_shadow_pty_new(int cols, int rows, Config *config)
+{
+   Termpty *ty;
+
+   if (cols <= 0) cols = 80;
+   if (rows <= 0) rows = 24;
+
+   ty = calloc(1, sizeof(Termpty));
+   if (!ty) return NULL;
+
+   ty->config = config;
+   ty->w = cols;
+   ty->h = rows;
+   ty->fd = -1;
+   ty->slavefd = -1;
+   ty->pid = -1;
+
+   ty->screen = calloc(1, sizeof(Termcell) * ty->w * ty->h);
+   ty->screen2 = calloc(1, sizeof(Termcell) * ty->w * ty->h);
+   ty->hl.bitmap = calloc(1, HL_LINKS_MAX / 8);
+   /* Cells copied from the daemon's frame carry a link_id from ITS hl
+    * table, which this shadow pty has no matching entries for (the wire
+    * protocol does not transfer hyperlink targets - out of scope for this
+    * slice). Give hl.links the full range so any such index is a zeroed,
+    * inert Term_Link instead of an out-of-bounds read. */
+   ty->hl.links = calloc(HL_LINKS_MAX, sizeof(Term_Link));
+   if (!ty->screen || !ty->screen2 || !ty->hl.bitmap || !ty->hl.links)
+     {
+        free(ty->screen);
+        free(ty->screen2);
+        free(ty->hl.bitmap);
+        free(ty->hl.links);
+        free(ty);
+        return NULL;
+     }
+   ty->hl.bitmap[0] = 1;
+   ty->hl.size = HL_LINKS_MAX;
+
+   termpty_resize_tabs(ty, 0, cols);
+   termpty_reset_state(ty);
+   ty->circular_offset = 0;
+
+   return ty;
+}
+
+/* ── wire protocol client ───────────────────────────────────────────── */
+
+static Eina_Bool
+_write_chunk_send(void *data, const char *buf, int len)
+{
+   TermTymux *ts = data;
+
+   if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_INPUT, buf, (uint32_t)len) < 0)
+     return EINA_FALSE;
+   return EINA_TRUE;
+}
+
+static Eina_Bool
+_write_hook(void *data, Termpty *ty EINA_UNUSED, const char *input, int len)
+{
+   TermTymux *ts = data;
+
+   /* Another client hijacked the session: drop input instead of queueing
+    * it, as tymux.c does while paused; the frames the daemon still sends
+    * keep being shown. */
+   if (ts->paused) return EINA_TRUE;
+
+   termtymux_input_chunks_send(input, len, _write_chunk_send, ts);
+   return EINA_TRUE;
+}
+
+/* Returns EINA_TRUE for TSRV_MSG_EXIT: the caller must stop reading (no
+ * more messages are coming) and call _fire_exited(), which may free ts. */
+static Eina_Bool
+_msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
+{
+   Termpty *ty = ts->shadow_pty;
+
+   switch (type)
+     {
+      case TSRV_MSG_NOTIFY:
+        {
+           TermSrvFrame frame;
+
+           if (size < offsetof(TermSrvMsgNotify, reserved))
+             break;
+           if (termtymux_frame_read(ts->shm, &frame, &ts->frame_cells,
+                                    &ts->frame_cells_cap) < 0)
+             break;
+           if (!termtymux_frame_apply(ty, &frame, ts->frame_cells))
+             break;
+           termtymux_modes_apply(ty, payload);
+           if (ty->cb.change.func) ty->cb.change.func(ty->cb.change.data);
+        }
+        break;
+      case TSRV_MSG_TITLE:
+        {
+           const char *title = payload;
+           uint32_t len = size;
+
+           /* payload may not be nul-terminated within size bytes */
+           if (len > 0 && title[len - 1] == '\0') len--;
+           eina_stringshare_replace_length(&ty->prop.title, title, len);
+           eina_stringshare_replace_length(&ty->prop.user_title, title, len);
+           if (ty->cb.set_title.func)
+             ty->cb.set_title.func(ty->cb.set_title.data);
+        }
+        break;
+      case TSRV_MSG_BELL:
+        if (ty->cb.bell.func) ty->cb.bell.func(ty->cb.bell.data);
+        break;
+      case TSRV_MSG_EXIT:
+        ty->pid = -1;
+        if (size == sizeof(TermSrvMsgExit))
+          ty->exit_code = ((TermSrvMsgExit *)payload)->exit_code;
+        return EINA_TRUE;
+      case TSRV_MSG_PAUSE:
+        ts->paused = EINA_TRUE;
+        break;
+      case TSRV_MSG_RESUME:
+        ts->paused = EINA_FALSE;
+        break;
+      default:
+        break;
+     }
+   return EINA_FALSE;
+}
+
+/* Tears ts down as far as it can safely go before calling cb.exited.func():
+ * that callback routes to termio's usual child-exit handling, which may
+ * delete the termio object and so free ts and its shadow pty synchronously
+ * (termtymux_free() also sends DETACH and frees ts->shadow_pty). Nothing
+ * may touch ts or its shadow pty after this call returns. */
+static void
+_fire_exited(TermTymux *ts)
+{
+   Termpty *ty = ts->shadow_pty;
+   void (*func) (void *data) = ty->cb.exited.func;
+   void *cb_data = ty->cb.exited.data;
+
+   if (ts->handler)
+     {
+        ecore_main_fd_handler_del(ts->handler);
+        ts->handler = NULL;
+     }
+   if (func) func(cb_data);
+}
+
+static Eina_Bool
+_cb_fd(void *data, Ecore_Fd_Handler *handler EINA_UNUSED)
+{
+   TermTymux *ts = data;
+   void *payload;
+   uint32_t size;
+   int type;
+
+   if (termsrv_reader_fill(&ts->reader, ts->sock_fd) < 0)
+     {
+        ts->shadow_pty->pid = -1;
+        _fire_exited(ts);
+        return ECORE_CALLBACK_CANCEL;
+     }
+   while ((type = termsrv_reader_next(&ts->reader, &payload, &size)) > 0)
+     {
+        Eina_Bool exited = _msg_handle(ts, type, payload, size);
+
+        free(payload);
+        if (exited)
+          {
+             _fire_exited(ts);
+             return ECORE_CALLBACK_CANCEL;
+          }
+     }
+   if (type < 0 || ts->reader.eof)
+     {
+        ts->shadow_pty->pid = -1;
+        _fire_exited(ts);
+        return ECORE_CALLBACK_CANCEL;
+     }
+   return ECORE_CALLBACK_RENEW;
+}
+
+TermTymux *
+termtymux_new(const char *name, int cols, int rows, Config *config,
+             TermSrvAttachMode mode, Termpty **ty_out)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   TermSrvMsgAttached attached;
+   uint8_t mode_byte = mode;
+   void *shm;
+   int sock, shm_fd, flags;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(name, NULL);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(ty_out, NULL);
+   *ty_out = NULL;
+
+   sock = termsrv_connect(name);
+   if (sock < 0)
+     {
+        if (termsrv_daemon_spawn(name) < 0)
+          {
+             ERR("termtymux: could not start tymuxd for '%s'", name);
+             return NULL;
+          }
+        sock = termsrv_connect(name);
+        if (sock < 0)
+          {
+             ERR("termtymux: could not connect to tymuxd for '%s'", name);
+             return NULL;
+          }
+     }
+
+   if (termsrv_msg_send(sock, TSRV_MSG_ATTACH, &mode_byte, 1) < 0)
+     {
+        ERR("termtymux: send ATTACH: %s", strerror(errno));
+        close(sock);
+        return NULL;
+     }
+
+   if (termsrv_recv_attached(sock, &shm_fd, &attached) < 0)
+     {
+        ERR("termtymux: no valid ATTACHED from tymuxd for '%s'", name);
+        close(sock);
+        return NULL;
+     }
+
+   shm = mmap(NULL, TERMSRV_SHM_TOTAL_SIZE, PROT_READ, MAP_SHARED, shm_fd, 0);
+   close(shm_fd);
+   if (shm == MAP_FAILED)
+     {
+        ERR("termtymux: mmap: %s", strerror(errno));
+        close(sock);
+        return NULL;
+     }
+   if (((TermSrvShmHeader *)shm)->magic != TERMSRV_SHM_MAGIC ||
+       ((TermSrvShmHeader *)shm)->version != TERMSRV_SHM_VERSION)
+     {
+        ERR("termtymux: tymuxd for '%s' speaks another protocol version",
+            name);
+        munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
+        close(sock);
+        return NULL;
+     }
+
+   ty = _shadow_pty_new(attached.cols ? (int)attached.cols : cols,
+                        attached.rows ? (int)attached.rows : rows, config);
+   if (!ty)
+     {
+        munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
+        close(sock);
+        return NULL;
+     }
+
+   ts = calloc(1, sizeof(TermTymux));
+   if (!ts)
+     {
+        termpty_free(ty);
+        munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
+        close(sock);
+        return NULL;
+     }
+   ts->sock_fd = sock;
+   ts->shm = shm;
+   ts->shadow_pty = ty;
+   ts->shell_pid = (attached.shell_pid > 0) ? (pid_t)attached.shell_pid : -1;
+
+   termpty_write_hook_set(ty, _write_hook, ts);
+
+   flags = fcntl(sock, F_GETFL, 0);
+   if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0)
+     WRN("termtymux: could not set O_NONBLOCK: %s", strerror(errno));
+
+   ts->handler = ecore_main_fd_handler_add(sock, ECORE_FD_READ | ECORE_FD_ERROR,
+                                           _cb_fd, ts, NULL, NULL);
+   if (!ts->handler)
+     {
+        free(ts);
+        termpty_free(ty);
+        munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
+        close(sock);
+        return NULL;
+     }
+
+   *ty_out = ty;
+   return ts;
+}
+
+void
+termtymux_free(TermTymux *ts)
+{
+   if (!ts) return;
+
+   if (ts->handler)
+     {
+        ecore_main_fd_handler_del(ts->handler);
+        ts->handler = NULL;
+     }
+   if (ts->sock_fd >= 0)
+     {
+        termsrv_msg_send(ts->sock_fd, TSRV_MSG_DETACH, NULL, 0);
+        close(ts->sock_fd);
+     }
+   if (ts->shm) munmap(ts->shm, TERMSRV_SHM_TOTAL_SIZE);
+   termsrv_reader_clear(&ts->reader);
+   free(ts->frame_cells);
+   if (ts->shadow_pty) termpty_free(ts->shadow_pty);
+   free(ts);
+}
+
+pid_t
+termtymux_shell_pid_get(const TermTymux *ts)
+{
+   if (!ts) return -1;
+   return ts->shell_pid;
+}
+
+void
+termtymux_resize(TermTymux *ts, int cols, int rows)
+{
+   TermSrvMsgResize resize;
+
+   EINA_SAFETY_ON_NULL_RETURN(ts);
+   if (ts->sock_fd < 0) return;
+
+   resize.cols = (uint32_t)cols;
+   resize.rows = (uint32_t)rows;
+   if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_RESIZE,
+                        &resize, sizeof(resize)) < 0)
+     ERR("termtymux: send RESIZE: %s", strerror(errno));
+}
+
+#if defined(BINARY_TYTEST)
+
+#include <assert.h>
+
+static Termpty *
+_tt_test_pty_new(int w, int h)
+{
+   return _shadow_pty_new(w, h, NULL);
+}
+
+/* Test: termtymux_frame_apply() copies cells and cursor for a frame with
+ * the same size as the shadow pty. */
+int
+tytest_termtymux_frame_apply_same_size(void)
+{
+   Termpty *ty = _tt_test_pty_new(4, 2);
+   TermSrvCell cells[8];
+   TermSrvFrame frame = { .cols = 4, .rows = 2,
+                          .cursor_x = 2, .cursor_y = 1,
+                          .cursor_visible = 1 };
+   int i;
+
+   assert(ty);
+   memset(cells, 0, sizeof(cells));
+   for (i = 0; i < 8; i++) cells[i].codepoint = 'a' + i;
+
+   assert(termtymux_frame_apply(ty, &frame, cells));
+   assert(ty->w == 4 && ty->h == 2);
+   for (i = 0; i < 8; i++)
+     assert(ty->screen[i].codepoint == (Eina_Unicode)('a' + i));
+   assert(ty->cursor_state.cx == 2 && ty->cursor_state.cy == 1);
+   assert(ty->termstate.hide_cursor == 0);
+   assert(ty->circular_offset == 0);
+
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a frame with different dimensions resizes the shadow pty's
+ * buffers, and a hidden cursor sets hide_cursor. */
+int
+tytest_termtymux_frame_apply_resize(void)
+{
+   Termpty *ty = _tt_test_pty_new(4, 2);
+   TermSrvCell cells[6];
+   TermSrvFrame frame = { .cols = 3, .rows = 2, .cursor_visible = 0 };
+
+   assert(ty);
+   memset(cells, 0, sizeof(cells));
+   cells[0].codepoint = 'Z';
+
+   assert(termtymux_frame_apply(ty, &frame, cells));
+   assert(ty->w == 3 && ty->h == 2);
+   assert(ty->screen[0].codepoint == 'Z');
+   assert(ty->termstate.hide_cursor == 1);
+
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: termtymux_frame_read() grows the buffer to the frame, starting from
+ * none, and keeps it when the frame fits. */
+int
+tytest_termtymux_frame_read_grow(void)
+{
+   TermSrvShmHeader *shm = calloc(1, TERMSRV_SHM_TOTAL_SIZE);
+   TermSrvCell *cells = NULL;
+   size_t capacity = 0;
+   TermSrvFrame frame;
+
+   assert(shm);
+   termsrv_shm_write_begin(shm);
+   shm->cols = 3;
+   shm->rows = 2;
+   TERMSRV_SHM_CELLS(shm)[5].codepoint = 'a';
+   termsrv_shm_write_end(shm);
+
+   assert(termtymux_frame_read(shm, &frame, &cells, &capacity) == 0);
+   assert(capacity == 6 && cells);
+   assert(cells[5].codepoint == 'a');
+
+   termsrv_shm_write_begin(shm);
+   shm->cols = 2;
+   shm->rows = 2;
+   TERMSRV_SHM_CELLS(shm)[3].codepoint = 'b';
+   termsrv_shm_write_end(shm);
+   assert(termtymux_frame_read(shm, &frame, &cells, &capacity) == 0);
+   assert(capacity == 6 && cells[3].codepoint == 'b');
+
+   termsrv_shm_write_begin(shm);
+   shm->cols = TERMSRV_MAX_COLS;
+   shm->rows = TERMSRV_MAX_ROWS;
+   TERMSRV_SHM_CELLS(shm)[TERMSRV_MAX_COLS * TERMSRV_MAX_ROWS - 1].codepoint
+      = 'c';
+   termsrv_shm_write_end(shm);
+   assert(termtymux_frame_read(shm, &frame, &cells, &capacity) == 0);
+   assert(capacity == (size_t)TERMSRV_MAX_COLS * TERMSRV_MAX_ROWS);
+   assert(cells[capacity - 1].codepoint == 'c');
+
+   termsrv_shm_write_begin(shm);
+   shm->cols = 0;
+   termsrv_shm_write_end(shm);
+   assert(termtymux_frame_read(shm, &frame, &cells, &capacity) < 0);
+
+   free(cells);
+   free(shm);
+   return 0;
+}
+
+/* Test: invalid dimensions are rejected without touching ty. */
+int
+tytest_termtymux_frame_apply_invalid(void)
+{
+   Termpty *ty = _tt_test_pty_new(4, 2);
+   TermSrvCell cells[8];
+   TermSrvFrame frame_zero = { .cols = 0, .rows = 2 };
+   TermSrvFrame frame_huge = { .cols = TERMSRV_MAX_COLS + 1, .rows = 2 };
+
+   assert(ty);
+   memset(cells, 0, sizeof(cells));
+
+   assert(!termtymux_frame_apply(ty, &frame_zero, cells));
+   assert(ty->w == 4 && ty->h == 2);
+   assert(!termtymux_frame_apply(ty, &frame_huge, cells));
+   assert(ty->w == 4 && ty->h == 2);
+   /* NULL arguments are intentionally not exercised here: they hit
+    * EINA_SAFETY_ON_NULL_RETURN_VAL(), whose logging needs eina_init(),
+    * which `tytest <name>` (as opposed to `tytest all`) does not call. */
+
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: termtymux_modes_apply() mirrors every mode NOTIFY carries. */
+int
+tytest_termtymux_modes_apply(void)
+{
+   Termpty *ty = _tt_test_pty_new(4, 2);
+   TermSrvMsgNotify notify = { .appcursor = 1, .appkeypad = 1,
+                               .mouse_mode = MOUSE_NORMAL_ALL_MOVE,
+                               .mouse_ext = MOUSE_EXT_SGR,
+                               .bracketed_paste = 1, .focus_reporting = 1 };
+
+   assert(ty);
+   termtymux_modes_apply(ty, &notify);
+   assert(ty->termstate.appcursor == 1);
+   assert(ty->termstate.alt_kp == 1);
+   assert(ty->mouse_mode == MOUSE_NORMAL_ALL_MOVE);
+   assert(ty->mouse_ext == MOUSE_EXT_SGR);
+   assert(ty->bracketed_paste == 1);
+   assert(ty->focus_reporting == 1);
+
+   memset(&notify, 0, sizeof(notify));
+   termtymux_modes_apply(ty, &notify);
+   assert(ty->termstate.appcursor == 0);
+   assert(ty->bracketed_paste == 0);
+
+   termpty_free(ty);
+   return 0;
+}
+
+struct _tt_chunk_record
+{
+   int   count;
+   int   lens[8];
+   char  bytes[TERMSRV_MAX_MSG_PAYLOAD * 3];
+   int   total;
+   Eina_Bool refuse_after_first;
+};
+
+static Eina_Bool
+_tt_chunk_cb(void *data, const char *buf, int len)
+{
+   struct _tt_chunk_record *rec = data;
+
+   if (rec->refuse_after_first && rec->count >= 1)
+     return EINA_FALSE;
+   rec->lens[rec->count++] = len;
+   memcpy(rec->bytes + rec->total, buf, len);
+   rec->total += len;
+   return EINA_TRUE;
+}
+
+/* Test: input at or under TERMSRV_MAX_MSG_PAYLOAD is sent as one chunk;
+ * larger input is split into TERMSRV_MAX_MSG_PAYLOAD-sized pieces, in
+ * order, with nothing dropped or duplicated. */
+int
+tytest_termtymux_input_chunks_send(void)
+{
+   struct _tt_chunk_record rec;
+   char *big;
+   int big_len = TERMSRV_MAX_MSG_PAYLOAD + 10;
+   int i;
+
+   memset(&rec, 0, sizeof(rec));
+   assert(termtymux_input_chunks_send("hi", 2, _tt_chunk_cb, &rec));
+   assert(rec.count == 1 && rec.lens[0] == 2);
+   assert(!memcmp(rec.bytes, "hi", 2));
+
+   memset(&rec, 0, sizeof(rec));
+   assert(termtymux_input_chunks_send("", 0, _tt_chunk_cb, &rec));
+   assert(rec.count == 0);
+
+   big = malloc(big_len);
+   assert(big);
+   for (i = 0; i < big_len; i++) big[i] = (char)(i & 0x7f);
+
+   memset(&rec, 0, sizeof(rec));
+   assert(termtymux_input_chunks_send(big, big_len, _tt_chunk_cb, &rec));
+   assert(rec.count == 2);
+   assert(rec.lens[0] == TERMSRV_MAX_MSG_PAYLOAD);
+   assert(rec.lens[1] == 10);
+   assert(rec.total == big_len);
+   assert(!memcmp(rec.bytes, big, big_len));
+
+   memset(&rec, 0, sizeof(rec));
+   rec.refuse_after_first = EINA_TRUE;
+   assert(!termtymux_input_chunks_send(big, big_len, _tt_chunk_cb, &rec));
+   assert(rec.count == 1);
+
+   free(big);
+   return 0;
+}
+
+#endif /* BINARY_TYTEST */

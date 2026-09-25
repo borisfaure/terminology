@@ -10,9 +10,12 @@
 #endif
 #include "termiointernals.h"
 
+/* tymux_name, when set, attaches to that tymux session instead of spawning
+ * cmd: a shadow pty mirrors the session's screen and forwards input to it.
+ * NULL for a normal terminal. */
 Evas_Object *termio_add(Evas_Object *parent, Config *config, const char *cmd,
                         Eina_Bool login_shell, const char *cd, int w, int h,
-                        Term *term, const char *title);
+                        Term *term, const char *title, const char *tymux_name);
 Termio *termio_get_from_obj(Evas_Object *obj);
 void         termio_win_set(Evas_Object *obj, Evas_Object *win);
 void         termio_theme_set(Evas_Object *obj, Evas_Object *theme);

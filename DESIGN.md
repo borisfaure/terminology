@@ -38,6 +38,7 @@ A simple documentation to navigate through the C files:
 * `src/bin/termptyops.c`: handling history
 * `src/bin/termptystatus.c`: program status escape codes (OSC 7501)
 * `src/bin/termsrv.c`: the tymux wire protocol shared by `tymuxd` and `tymux`: messages, screen shared memory, daemon spawning
+* `src/bin/termtymux.c`: shows a `tymuxd` session in a terminal, through a shadow `Termpty` fed from the session's screen
 * `src/bin/tyalpha.c`: the `tyalpha` tool
 * `src/bin/tybenchd.c`: the `tybenchd` tool, benchmarks the throughput of `tymuxd`
 * `src/bin/tybg.c`: the `tybg` tool

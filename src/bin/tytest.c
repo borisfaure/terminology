@@ -170,6 +170,12 @@ static struct {
        { "termsrv_attached", tytest_termsrv_attached},
        { "termsrv_attached_extra_fds", tytest_termsrv_attached_extra_fds},
        { "termsrv_cell_layout", tytest_termsrv_cell_layout},
+       { "termtymux_frame_apply_same_size", tytest_termtymux_frame_apply_same_size},
+       { "termtymux_frame_apply_resize", tytest_termtymux_frame_apply_resize},
+       { "termtymux_frame_read_grow", tytest_termtymux_frame_read_grow},
+       { "termtymux_frame_apply_invalid", tytest_termtymux_frame_apply_invalid},
+       { "termtymux_modes_apply", tytest_termtymux_modes_apply},
+       { "termtymux_input_chunks_send", tytest_termtymux_input_chunks_send},
 #endif
        { NULL, NULL},
 };
