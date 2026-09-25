@@ -154,6 +154,19 @@ static struct {
        { "reset", tytest_reset},
        { "fuzz_header", tytest_fuzz_header},
        { "fuzz_resize_max", tytest_fuzz_resize_max},
+#if defined(HAVE_TYMUX)
+       { "termsrv_name", tytest_termsrv_name},
+       { "termsrv_socket_path", tytest_termsrv_socket_path},
+       { "termsrv_tymux_dir_ensure", tytest_termsrv_tymux_dir_ensure},
+       { "termsrv_attach_mode", tytest_termsrv_attach_mode},
+       { "termsrv_msg_round_trip", tytest_termsrv_msg_round_trip},
+       { "termsrv_msg_invalid", tytest_termsrv_msg_invalid},
+       { "termsrv_msg_split", tytest_termsrv_msg_split},
+       { "termsrv_msg_send_full", tytest_termsrv_msg_send_full},
+       { "termsrv_shm_seqlock", tytest_termsrv_shm_seqlock},
+       { "termsrv_attached", tytest_termsrv_attached},
+       { "termsrv_cell_layout", tytest_termsrv_cell_layout},
+#endif
        { NULL, NULL},
 };
 

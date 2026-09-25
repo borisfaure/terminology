@@ -38,6 +38,7 @@ if host_os == 'linux'
    config_data.set('_ALL_SOURCE', 1)
    config_data.set('_POSIX_SOURCE', 1)
    config_data.set('_POSIX_1_SOURCE', 1)
+   config_data.set('HAVE_TYMUX', 1)
 endif
 
 efl_version = '1.26.0'

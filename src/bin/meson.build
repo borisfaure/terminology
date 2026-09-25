@@ -158,6 +158,10 @@ tybench_sources = [color_names,
                   'tytest_common.c', 'tytest_common.h',
                   'tybench.c']
 
+if host_os == 'linux'
+  tytest_sources += ['termsrv.c', 'termsrv.h']
+endif
+
 executable('terminology',
            terminology_sources,
            edj_targets,
@@ -261,7 +265,7 @@ if tests
              install: true,
              include_directories: config_dir,
              c_args: '-DBINARY_TYTEST=1',
-             dependencies: terminology_dependencies)
+             dependencies: [terminology_dependencies, dependency('threads')])
 endif
 
 if benchmarks

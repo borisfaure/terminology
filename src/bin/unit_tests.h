@@ -112,6 +112,19 @@ int tytest_truecolor_cache_generation(void);
 int tytest_reset(void);
 int tytest_fuzz_header(void);
 int tytest_fuzz_resize_max(void);
+#if defined(HAVE_TYMUX)
+int tytest_termsrv_name(void);
+int tytest_termsrv_socket_path(void);
+int tytest_termsrv_tymux_dir_ensure(void);
+int tytest_termsrv_attach_mode(void);
+int tytest_termsrv_msg_round_trip(void);
+int tytest_termsrv_msg_invalid(void);
+int tytest_termsrv_msg_split(void);
+int tytest_termsrv_msg_send_full(void);
+int tytest_termsrv_shm_seqlock(void);
+int tytest_termsrv_attached(void);
+int tytest_termsrv_cell_layout(void);
+#endif
 
 #endif
 int tytest_keyin_legacy(void);

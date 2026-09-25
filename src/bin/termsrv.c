@@ -1,0 +1,1069 @@
+#include "private.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sched.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <Eina.h>
+#include "termsrv.h"
+
+static const char *
+_runtime_dir_get(void)
+{
+   const char *dir = getenv("XDG_RUNTIME_DIR");
+
+   return (dir && *dir) ? dir : "/tmp";
+}
+
+void
+termsrv_shm_write_begin(TermSrvShmHeader *shm)
+{
+   uint64_t seq = atomic_load_explicit(&shm->write_seq, memory_order_relaxed);
+
+   atomic_store_explicit(&shm->write_seq, seq + 1, memory_order_relaxed);
+   /* readers seeing any of the frame's data see write_seq odd */
+   atomic_thread_fence(memory_order_release);
+}
+
+uint64_t
+termsrv_shm_write_end(TermSrvShmHeader *shm)
+{
+   uint64_t seq = atomic_load_explicit(&shm->write_seq, memory_order_relaxed);
+
+   /* readers seeing the even value see all of the frame's data */
+   atomic_store_explicit(&shm->write_seq, seq + 1, memory_order_release);
+   return seq + 1;
+}
+
+int
+termsrv_shm_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
+                 TermSrvCell *cells, size_t capacity)
+{
+   int attempt;
+
+   for (attempt = 0; attempt < 100; attempt++)
+     {
+        uint64_t seq;
+        bool valid, fits;
+
+        seq = atomic_load_explicit(&shm->write_seq, memory_order_acquire);
+        if (seq & 1)
+          {
+             sched_yield();
+             continue;
+          }
+        frame->seq = seq;
+        frame->cols = shm->cols;
+        frame->rows = shm->rows;
+        frame->cursor_x = shm->cursor_x;
+        frame->cursor_y = shm->cursor_y;
+        frame->cursor_visible = shm->cursor_visible;
+        valid = frame->cols > 0 && frame->cols <= TERMSRV_MAX_COLS &&
+           frame->rows > 0 && frame->rows <= TERMSRV_MAX_ROWS;
+        fits = valid && (size_t)frame->cols * frame->rows <= capacity;
+        if (fits)
+          memcpy(cells, TERMSRV_SHM_CELLS(shm),
+                 frame->cols * frame->rows * sizeof(TermSrvCell));
+        /* the copies above are done before write_seq is checked again */
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&shm->write_seq, memory_order_relaxed) != seq)
+          continue;
+        return valid ? !fits : -1;
+     }
+   return -1;
+}
+
+int
+termsrv_name_check(const char *name)
+{
+   if (!name || !name[0] || name[0] == '-')
+     return -1;
+   if (strlen(name) > TERMSRV_NAME_MAX || strchr(name, '/'))
+     return -1;
+   return 0;
+}
+
+int
+termsrv_tymux_dir(char *buf, size_t bufsz)
+{
+   int n = snprintf(buf, bufsz, "%s/terminology/tymux", _runtime_dir_get());
+
+   return (n > 0 && (size_t)n < bufsz) ? 0 : -1;
+}
+
+int
+termsrv_socket_path(const char *name, char *buf, size_t bufsz)
+{
+   int n;
+
+   if (termsrv_name_check(name) < 0)
+     return -1;
+   n = snprintf(buf, bufsz, "%s/terminology/tymux/%s.sock",
+                _runtime_dir_get(), name);
+   return (n > 0 && (size_t)n < bufsz) ? 0 : -1;
+}
+
+/* With XDG_RUNTIME_DIR unset, the directories live in /tmp where another
+ * user may have created them first to intercept the sockets. */
+static int
+_private_dir_ensure(const char *path, mode_t forbidden_mode)
+{
+   struct stat st;
+
+   if (mkdir(path, 0700) < 0 && errno != EEXIST)
+     return -1;
+   if (lstat(path, &st) < 0)
+     return -1;
+   if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+       (st.st_mode & forbidden_mode))
+     {
+        errno = EPERM;
+        return -1;
+     }
+   return 0;
+}
+
+int
+termsrv_ensure_tymux_dir(void)
+{
+   char buf[4096];
+   int n;
+
+   n = snprintf(buf, sizeof(buf), "%s/terminology", _runtime_dir_get());
+   if (n < 0 || (size_t)n >= sizeof(buf))
+     {
+        errno = ENAMETOOLONG;
+        return -1;
+     }
+   if (_private_dir_ensure(buf, S_IWGRP | S_IWOTH) < 0)
+     return -1;
+   if (termsrv_tymux_dir(buf, sizeof(buf)) < 0)
+     {
+        errno = ENAMETOOLONG;
+        return -1;
+     }
+   return _private_dir_ensure(buf, S_IRWXG | S_IRWXO);
+}
+
+int
+termsrv_connect(const char *name)
+{
+   struct sockaddr_un sa = { .sun_family = AF_UNIX };
+   int fd;
+
+   if (termsrv_socket_path(name, sa.sun_path, sizeof(sa.sun_path)) < 0)
+     {
+        errno = EINVAL;
+        return -1;
+     }
+   fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+     return -1;
+   if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
+     {
+        int err = errno;
+
+        if (err == ECONNREFUSED)
+          unlink(sa.sun_path);
+        close(fd);
+        errno = err;
+        return -1;
+     }
+   return fd;
+}
+
+static void
+_daemon_exec(const char *name)
+{
+   char path[PATH_MAX];
+   ssize_t len;
+   char *slash;
+
+   len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+   if (len > 0)
+     {
+        path[len] = '\0';
+        slash = strrchr(path, '/');
+        if (slash && (size_t)(slash - path) + sizeof("/tymuxd") <= sizeof(path))
+          {
+             strcpy(slash, "/tymuxd");
+             execl(path, "tymuxd", name, (char *)NULL);
+          }
+     }
+   execlp("tymuxd", "tymuxd", name, (char *)NULL);
+}
+
+int
+termsrv_daemon_spawn(const char *name)
+{
+   const struct timespec delay = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+   pid_t pid;
+   int i;
+
+   pid = fork();
+   if (pid < 0)
+     return -1;
+   if (pid == 0)
+     {
+        int devnull;
+
+        /* fork again so that the daemon is not our child: it neither
+         * becomes a zombie nor gets our terminal back */
+        setsid();
+        pid = fork();
+        if (pid != 0)
+          _exit(pid < 0);
+        devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0)
+          {
+             dup2(devnull, STDIN_FILENO);
+             dup2(devnull, STDOUT_FILENO);
+             dup2(devnull, STDERR_FILENO);
+             if (devnull > STDERR_FILENO)
+               close(devnull);
+          }
+        _daemon_exec(name);
+        _exit(127);
+     }
+   waitpid(pid, NULL, 0);
+
+   for (i = 0; i < 1000; i++)
+     {
+        int fd;
+
+        nanosleep(&delay, NULL);
+        fd = termsrv_connect(name);
+        if (fd >= 0)
+          {
+             close(fd);
+             return 0;
+          }
+     }
+   return -1;
+}
+
+int
+termsrv_attach_mode_parse(const void *payload, uint32_t size,
+                          TermSrvAttachMode *mode)
+{
+   uint8_t m;
+
+   if (size == 0)
+     {
+        *mode = TSRV_ATTACH_HIJACK;
+        return 0;
+     }
+   if (!payload || size != 1)
+     return -1;
+   m = *(const uint8_t *)payload;
+   switch (m)
+     {
+      case TSRV_ATTACH_HIJACK:
+      case TSRV_ATTACH_SHARED:
+      case TSRV_ATTACH_READONLY:
+         *mode = m;
+         return 0;
+      default:
+         return -1;
+     }
+}
+
+/* Blocking sockets may still return short counts when a signal handler
+ * interrupts a transfer, so keep going until everything went through. */
+static int
+_sendmsg_all(int fd, struct msghdr *msg)
+{
+   size_t left = 0;
+   size_t i;
+
+   for (i = 0; i < msg->msg_iovlen; i++)
+     left += msg->msg_iov[i].iov_len;
+
+   while (left > 0)
+     {
+        ssize_t n = sendmsg(fd, msg, MSG_NOSIGNAL);
+
+        if (n < 0)
+          {
+             if (errno == EINTR)
+               continue;
+             return -1;
+          }
+        left -= (size_t)n;
+        /* ancillary data goes with the first byte only */
+        msg->msg_control = NULL;
+        msg->msg_controllen = 0;
+        while (msg->msg_iovlen > 0 && (size_t)n >= msg->msg_iov->iov_len)
+          {
+             n -= (ssize_t)msg->msg_iov->iov_len;
+             msg->msg_iov++;
+             msg->msg_iovlen--;
+          }
+        if (msg->msg_iovlen > 0)
+          {
+             msg->msg_iov->iov_base = (char *)msg->msg_iov->iov_base + n;
+             msg->msg_iov->iov_len -= (size_t)n;
+          }
+     }
+   return 0;
+}
+
+static int
+_recv_all(int fd, void *buf, size_t len)
+{
+   size_t got = 0;
+
+   while (got < len)
+     {
+        ssize_t n = recv(fd, (char *)buf + got, len - got, MSG_WAITALL);
+
+        if (n == 0)
+          return -1;
+        if (n < 0)
+          {
+             if (errno == EINTR)
+               continue;
+             return -1;
+          }
+        got += (size_t)n;
+     }
+   return 0;
+}
+
+int
+termsrv_msg_send(int fd, TermSrvMsgType type,
+                 const void *payload, uint32_t size)
+{
+   TermSrvMsgHdr hdr = { .type = type, .size = payload ? size : 0 };
+   struct iovec iov[2] = {
+        { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+        { .iov_base = (void *)payload, .iov_len = hdr.size },
+   };
+   struct msghdr msg = { .msg_iov = iov, .msg_iovlen = hdr.size ? 2 : 1 };
+
+   return _sendmsg_all(fd, &msg);
+}
+
+/* What one call reads at most, so that a fast peer cannot keep the other
+ * end busy */
+#define READER_FILL_MAX (4 * (TERMSRV_MAX_MSG_PAYLOAD + sizeof(TermSrvMsgHdr)))
+
+int
+termsrv_reader_fill(TermSrvReader *reader, int fd)
+{
+   Eina_Binbuf *buf = reader->buf;
+   size_t got = 0;
+
+   if (!buf)
+     {
+        buf = eina_binbuf_new();
+        EINA_SAFETY_ON_NULL_RETURN_VAL(buf, -1);
+        reader->buf = buf;
+     }
+   if (reader->start > 0)
+     {
+        eina_binbuf_remove(buf, 0, reader->start);
+        reader->start = 0;
+     }
+   while (got < READER_FILL_MAX)
+     {
+        unsigned char chunk[4096];
+        ssize_t n;
+
+        /* without a control buffer, the kernel closes any file descriptor
+         * passed along */
+        n = recv(fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+        if (n == 0)
+          {
+             reader->eof = 1;
+             return 0;
+          }
+        if (n < 0)
+          {
+             if (errno == EINTR)
+               continue;
+             if (errno == EAGAIN || errno == EWOULDBLOCK)
+               return 0;
+             return -1;
+          }
+        if (!eina_binbuf_append_length(buf, chunk, (size_t)n))
+          return -1;
+        got += (size_t)n;
+     }
+   return 0;
+}
+
+int
+termsrv_reader_next(TermSrvReader *reader,
+                    void **payload_out, uint32_t *size_out)
+{
+   Eina_Binbuf *buf = reader->buf;
+   size_t len = buf ? eina_binbuf_length_get(buf) : 0;
+   size_t avail = len - reader->start;
+   const unsigned char *data;
+   TermSrvMsgHdr hdr;
+   void *payload = NULL;
+
+   *payload_out = NULL;
+   *size_out = 0;
+   if (avail < sizeof(hdr))
+     return 0;
+   data = eina_binbuf_string_get(buf);
+   memcpy(&hdr, data + reader->start, sizeof(hdr));
+   if (hdr.type == 0 || hdr.type > TSRV_MSG_LAST ||
+       hdr.size > TERMSRV_MAX_MSG_PAYLOAD)
+     return -1;
+   if (avail < sizeof(hdr) + hdr.size)
+     return 0;
+   if (hdr.size > 0)
+     {
+        payload = malloc(hdr.size);
+        if (!payload)
+          return -1;
+        memcpy(payload, data + reader->start + sizeof(hdr), hdr.size);
+     }
+   reader->start += sizeof(hdr) + hdr.size;
+   *payload_out = payload;
+   *size_out = hdr.size;
+   return (int)hdr.type;
+}
+
+void
+termsrv_reader_clear(TermSrvReader *reader)
+{
+   eina_binbuf_free(reader->buf);
+   memset(reader, 0, sizeof(*reader));
+}
+
+int
+termsrv_send_attached(int fd, int shm_fd,
+                      uint32_t cols, uint32_t rows, int32_t shell_pid)
+{
+   TermSrvMsgHdr hdr = {
+        .type = TSRV_MSG_ATTACHED,
+        .size = sizeof(TermSrvMsgAttached),
+   };
+   TermSrvMsgAttached attached = {
+        .cols = cols,
+        .rows = rows,
+        .shell_pid = shell_pid,
+   };
+   struct iovec iov[2] = {
+        { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+        { .iov_base = &attached, .iov_len = sizeof(attached) },
+   };
+   union {
+      char buf[CMSG_SPACE(sizeof(int))];
+      struct cmsghdr align;
+   } control;
+   struct msghdr msg = {
+        .msg_iov = iov,
+        .msg_iovlen = 2,
+        .msg_control = control.buf,
+        .msg_controllen = sizeof(control.buf),
+   };
+   struct cmsghdr *cm;
+
+   memset(&control, 0, sizeof(control));
+   cm = CMSG_FIRSTHDR(&msg);
+   cm->cmsg_level = SOL_SOCKET;
+   cm->cmsg_type = SCM_RIGHTS;
+   cm->cmsg_len = CMSG_LEN(sizeof(int));
+   memcpy(CMSG_DATA(cm), &shm_fd, sizeof(int));
+
+   return _sendmsg_all(fd, &msg);
+}
+
+int
+termsrv_recv_attached(int fd, int *shm_fd_out,
+                      TermSrvMsgAttached *attached_out)
+{
+   struct {
+      TermSrvMsgHdr hdr;
+      TermSrvMsgAttached attached;
+   } msg_buf;
+   struct iovec iov = { .iov_base = &msg_buf, .iov_len = sizeof(msg_buf) };
+   union {
+      char buf[CMSG_SPACE(sizeof(int))];
+      struct cmsghdr align;
+   } control;
+   struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = control.buf,
+        .msg_controllen = sizeof(control.buf),
+   };
+   struct cmsghdr *cm;
+   int shm_fd = -1;
+   ssize_t n;
+
+   *shm_fd_out = -1;
+   memset(&control, 0, sizeof(control));
+   do
+     n = recvmsg(fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+   while (n < 0 && errno == EINTR);
+   if (n <= 0)
+     return -1;
+
+   cm = CMSG_FIRSTHDR(&msg);
+   if (cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+       cm->cmsg_len == CMSG_LEN(sizeof(int)))
+     memcpy(&shm_fd, CMSG_DATA(cm), sizeof(int));
+   if (shm_fd < 0 || (msg.msg_flags & MSG_CTRUNC))
+     goto err;
+
+   if ((size_t)n < sizeof(msg_buf) &&
+       _recv_all(fd, (char *)&msg_buf + n, sizeof(msg_buf) - (size_t)n) < 0)
+     goto err;
+   if (msg_buf.hdr.type != TSRV_MSG_ATTACHED ||
+       msg_buf.hdr.size != sizeof(TermSrvMsgAttached))
+     goto err;
+
+   *shm_fd_out = shm_fd;
+   *attached_out = msg_buf.attached;
+   return 0;
+
+err:
+   if (shm_fd >= 0)
+     close(shm_fd);
+   return -1;
+}
+
+#if defined(BINARY_TYTEST)
+#include <assert.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <Elementary.h>
+#include "termpty.h"
+#include "unit_tests.h"
+
+int
+tytest_termsrv_name(void)
+{
+   char name[TERMSRV_NAME_MAX + 2];
+
+   assert(termsrv_name_check("work") == 0);
+   assert(termsrv_name_check("a.b_c-d") == 0);
+   assert(termsrv_name_check(NULL) < 0);
+   assert(termsrv_name_check("") < 0);
+   assert(termsrv_name_check("-r") < 0);
+   assert(termsrv_name_check("a/b") < 0);
+   assert(termsrv_name_check("../x") < 0);
+
+   memset(name, 'n', sizeof(name));
+   name[TERMSRV_NAME_MAX] = '\0';
+   assert(termsrv_name_check(name) == 0);
+   name[TERMSRV_NAME_MAX] = 'n';
+   name[TERMSRV_NAME_MAX + 1] = '\0';
+   assert(termsrv_name_check(name) < 0);
+   return 0;
+}
+
+int
+tytest_termsrv_socket_path(void)
+{
+   char buf[108]; /* sizeof(struct sockaddr_un.sun_path) on Linux */
+   char long_dir[128];
+
+   setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+   assert(termsrv_tymux_dir(buf, sizeof(buf)) == 0);
+   assert(strcmp(buf, "/run/user/1000/terminology/tymux") == 0);
+   assert(termsrv_socket_path("work", buf, sizeof(buf)) == 0);
+   assert(strcmp(buf, "/run/user/1000/terminology/tymux/work.sock") == 0);
+
+   assert(termsrv_socket_path("", buf, sizeof(buf)) < 0);
+   assert(termsrv_socket_path("a/b", buf, sizeof(buf)) < 0);
+
+   memset(long_dir, 'd', sizeof(long_dir));
+   long_dir[0] = '/';
+   long_dir[sizeof(long_dir) - 1] = '\0';
+   setenv("XDG_RUNTIME_DIR", long_dir, 1);
+   assert(termsrv_tymux_dir(buf, sizeof(buf)) < 0);
+   assert(termsrv_socket_path("work", buf, sizeof(buf)) < 0);
+
+   setenv("XDG_RUNTIME_DIR", "", 1);
+   assert(termsrv_socket_path("work", buf, sizeof(buf)) == 0);
+   assert(strcmp(buf, "/tmp/terminology/tymux/work.sock") == 0);
+   unsetenv("XDG_RUNTIME_DIR");
+   assert(termsrv_socket_path("work", buf, sizeof(buf)) == 0);
+   assert(strcmp(buf, "/tmp/terminology/tymux/work.sock") == 0);
+   return 0;
+}
+
+int
+tytest_termsrv_tymux_dir_ensure(void)
+{
+   char base[] = "/tmp/tytest-termsrv-XXXXXX";
+   char dir[4096], parent[4096];
+   struct stat st;
+
+   assert(mkdtemp(base));
+   setenv("XDG_RUNTIME_DIR", base, 1);
+   assert(termsrv_tymux_dir(dir, sizeof(dir)) == 0);
+   snprintf(parent, sizeof(parent), "%s/terminology", base);
+
+   assert(termsrv_ensure_tymux_dir() == 0);
+   assert(stat(dir, &st) == 0 && S_ISDIR(st.st_mode));
+   assert((st.st_mode & 0777) == 0700);
+   assert(termsrv_ensure_tymux_dir() == 0);
+
+   /* readable or writable by others */
+   assert(chmod(dir, 0750) == 0);
+   assert(termsrv_ensure_tymux_dir() < 0 && errno == EPERM);
+   assert(chmod(dir, 0700) == 0);
+   assert(chmod(parent, 0777) == 0);
+   assert(termsrv_ensure_tymux_dir() < 0 && errno == EPERM);
+   assert(chmod(parent, 0755) == 0);
+   assert(termsrv_ensure_tymux_dir() == 0);
+
+   /* not a directory */
+   assert(rmdir(dir) == 0);
+   assert(symlink(base, dir) == 0);
+   assert(termsrv_ensure_tymux_dir() < 0 && errno == EPERM);
+
+   assert(unlink(dir) == 0);
+   assert(rmdir(parent) == 0);
+   assert(rmdir(base) == 0);
+   unsetenv("XDG_RUNTIME_DIR");
+   return 0;
+}
+
+int
+tytest_termsrv_attach_mode(void)
+{
+   TermSrvAttachMode mode = TSRV_ATTACH_READONLY;
+   uint8_t m;
+   uint8_t two[2] = { TSRV_ATTACH_SHARED, 0 };
+
+   assert(termsrv_attach_mode_parse(NULL, 0, &mode) == 0);
+   assert(mode == TSRV_ATTACH_HIJACK);
+   for (m = TSRV_ATTACH_HIJACK; m <= TSRV_ATTACH_READONLY; m++)
+     {
+        assert(termsrv_attach_mode_parse(&m, 1, &mode) == 0);
+        assert(mode == m);
+     }
+   mode = TSRV_ATTACH_SHARED;
+   m = TSRV_ATTACH_READONLY + 1;
+   assert(termsrv_attach_mode_parse(&m, 1, &mode) < 0);
+   m = 0xff;
+   assert(termsrv_attach_mode_parse(&m, 1, &mode) < 0);
+   assert(termsrv_attach_mode_parse(two, sizeof(two), &mode) < 0);
+   assert(termsrv_attach_mode_parse(NULL, 1, &mode) < 0);
+   assert(mode == TSRV_ATTACH_SHARED);
+   return 0;
+}
+
+/* Reads what fd has and returns the next message, as a client would */
+static int
+_msg_recv(TermSrvReader *reader, int fd, void **payload, uint32_t *size)
+{
+   assert(termsrv_reader_fill(reader, fd) == 0);
+   return termsrv_reader_next(reader, payload, size);
+}
+
+static Eina_Bool
+_readable(int fd)
+{
+   struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+   return poll(&pfd, 1, 0) == 1;
+}
+
+int
+tytest_termsrv_msg_round_trip(void)
+{
+   TermSrvReader reader = { 0 };
+   int sv[2];
+   void *payload;
+   uint32_t size;
+   TermSrvMsgResize resize = { .cols = 132, .rows = 43 };
+   char big[4096];
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+   assert(termsrv_msg_send(sv[0], TSRV_MSG_RESIZE,
+                           &resize, sizeof(resize)) == 0);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == TSRV_MSG_RESIZE);
+   assert(size == sizeof(resize));
+   assert(memcmp(payload, &resize, sizeof(resize)) == 0);
+   free(payload);
+
+   assert(termsrv_msg_send(sv[0], TSRV_MSG_BELL, NULL, 0) == 0);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == TSRV_MSG_BELL);
+   assert(!payload && size == 0);
+
+   /* several messages read at once */
+   memset(big, 'x', sizeof(big));
+   big[sizeof(big) - 1] = '\0';
+   assert(termsrv_msg_send(sv[0], TSRV_MSG_TITLE, big, sizeof(big)) == 0);
+   assert(termsrv_msg_send(sv[0], TSRV_MSG_DETACH, NULL, 0) == 0);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == TSRV_MSG_TITLE);
+   assert(size == sizeof(big) && memcmp(payload, big, sizeof(big)) == 0);
+   free(payload);
+   assert(termsrv_reader_next(&reader, &payload, &size) == TSRV_MSG_DETACH);
+   assert(termsrv_reader_next(&reader, &payload, &size) == 0);
+
+   /* nothing to read */
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == 0);
+   assert(!reader.eof);
+
+   close(sv[0]);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == 0);
+   assert(reader.eof);
+   close(sv[1]);
+   termsrv_reader_clear(&reader);
+   return 0;
+}
+
+/* Returns what the reader makes of bytes, then the end of the stream */
+static int
+_msg_recv_raw(const void *bytes, size_t len, Eina_Bool *eof)
+{
+   TermSrvReader reader = { 0 };
+   int sv[2];
+   void *payload = NULL;
+   uint32_t size;
+   int ret;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   assert(write(sv[0], bytes, len) == (ssize_t)len);
+   close(sv[0]);
+   ret = _msg_recv(&reader, sv[1], &payload, &size);
+   free(payload);
+   *eof = reader.eof;
+   close(sv[1]);
+   termsrv_reader_clear(&reader);
+   return ret;
+}
+
+int
+tytest_termsrv_msg_invalid(void)
+{
+   TermSrvMsgHdr hdr;
+   struct {
+      TermSrvMsgHdr hdr;
+      char payload[2];
+   } truncated = {
+        .hdr = { .type = TSRV_MSG_INPUT, .size = 4 },
+        .payload = { 'a', 'b' },
+   };
+   Eina_Bool eof;
+
+   hdr.type = 0;
+   hdr.size = 0;
+   assert(_msg_recv_raw(&hdr, sizeof(hdr), &eof) < 0);
+   hdr.type = TSRV_MSG_LAST + 1;
+   assert(_msg_recv_raw(&hdr, sizeof(hdr), &eof) < 0);
+   hdr.type = TSRV_MSG_INPUT;
+   hdr.size = TERMSRV_MAX_MSG_PAYLOAD + 1;
+   assert(_msg_recv_raw(&hdr, sizeof(hdr), &eof) < 0);
+
+   /* cut short by the end of the stream */
+   assert(_msg_recv_raw(&truncated, sizeof(truncated.hdr) + 2, &eof) == 0);
+   assert(eof);
+   hdr.type = TSRV_MSG_RESIZE;
+   assert(_msg_recv_raw(&hdr, 3, &eof) == 0);
+   assert(eof);
+   return 0;
+}
+
+int
+tytest_termsrv_msg_split(void)
+{
+   TermSrvMsgHdr hdr = { .type = TSRV_MSG_RESIZE };
+   TermSrvMsgResize resize = { .cols = 80, .rows = 24 };
+   TermSrvReader reader = { 0 };
+   int sv[2];
+   void *payload;
+   uint32_t size;
+
+   /* a message arriving in pieces comes out once, when complete, and each
+    * piece is drained so that the socket does not stay readable */
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   hdr.size = sizeof(resize);
+   assert(write(sv[0], &hdr, 3) == 3);
+   assert(_readable(sv[1]));
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == 0);
+   assert(!_readable(sv[1]));
+   assert(write(sv[0], (char *)&hdr + 3, sizeof(hdr) - 3)
+          == (ssize_t)sizeof(hdr) - 3);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == 0);
+   assert(!_readable(sv[1]));
+   assert(write(sv[0], &resize, 5) == 5);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == 0);
+   assert(!_readable(sv[1]));
+   assert(write(sv[0], (char *)&resize + 5, sizeof(resize) - 5)
+          == (ssize_t)sizeof(resize) - 5);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == TSRV_MSG_RESIZE);
+   assert(size == sizeof(resize) && !memcmp(payload, &resize, size));
+   free(payload);
+   assert(termsrv_reader_next(&reader, &payload, &size) == 0);
+   assert(!_readable(sv[1]));
+   assert(!reader.eof);
+   close(sv[0]);
+   close(sv[1]);
+   termsrv_reader_clear(&reader);
+   return 0;
+}
+
+int
+tytest_termsrv_msg_send_full(void)
+{
+   TermSrvReader reader = { 0 };
+   char title[4096];
+   int sv[2];
+   int i, ret = 0;
+   void *payload;
+   uint32_t size;
+
+   /* a peer that does not read fails the send instead of blocking it */
+   assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+   memset(title, 't', sizeof(title));
+   title[sizeof(title) - 1] = '\0';
+   for (i = 0; i < 100000 && ret == 0; i++)
+     ret = termsrv_msg_send(sv[0], TSRV_MSG_TITLE, title, sizeof(title));
+   assert(ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+   assert(i > 1);
+   /* the complete messages sent before are intact */
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == TSRV_MSG_TITLE);
+   assert(size == sizeof(title) && !memcmp(payload, title, size));
+   free(payload);
+   close(sv[0]);
+   close(sv[1]);
+   termsrv_reader_clear(&reader);
+   return 0;
+}
+
+int
+tytest_termsrv_attached(void)
+{
+   int sv[2];
+   int pipefd[2];
+   int shm_fd = -1;
+   TermSrvMsgAttached attached;
+   TermSrvReader reader = { 0 };
+   void *payload;
+   uint32_t size;
+   char buf[4];
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   assert(pipe(pipefd) == 0);
+
+   assert(termsrv_send_attached(sv[0], pipefd[0], 132, 43, 4242) == 0);
+   assert(termsrv_recv_attached(sv[1], &shm_fd, &attached) == 0);
+   assert(shm_fd >= 0 && shm_fd != pipefd[0]);
+   assert(fcntl(shm_fd, F_GETFD) & FD_CLOEXEC);
+   assert(attached.cols == 132 && attached.rows == 43);
+   assert(attached.shell_pid == 4242);
+   assert(write(pipefd[1], "ty", 3) == 3);
+   assert(read(shm_fd, buf, 3) == 3 && strcmp(buf, "ty") == 0);
+   close(shm_fd);
+
+   /* the message after ATTACHED is left to the reader */
+   assert(termsrv_send_attached(sv[0], pipefd[0], 80, 24, -1) == 0);
+   assert(termsrv_msg_send(sv[0], TSRV_MSG_BELL, NULL, 0) == 0);
+   assert(termsrv_recv_attached(sv[1], &shm_fd, &attached) == 0);
+   assert(shm_fd >= 0 && attached.cols == 80 && attached.shell_pid == -1);
+   close(shm_fd);
+   assert(_msg_recv(&reader, sv[1], &payload, &size) == TSRV_MSG_BELL);
+   termsrv_reader_clear(&reader);
+
+   /* ATTACHED without a file descriptor */
+   assert(termsrv_msg_send(sv[0], TSRV_MSG_ATTACHED,
+                           &attached, sizeof(attached)) == 0);
+   assert(termsrv_recv_attached(sv[1], &shm_fd, &attached) < 0);
+   assert(shm_fd == -1);
+
+   /* another message */
+   assert(termsrv_msg_send(sv[0], TSRV_MSG_BELL, NULL, 0) == 0);
+   close(sv[0]);
+   assert(termsrv_recv_attached(sv[1], &shm_fd, &attached) < 0);
+
+   close(sv[1]);
+   close(pipefd[0]);
+   close(pipefd[1]);
+   return 0;
+}
+
+typedef struct
+{
+   TermSrvShmHeader   *shm;
+   _Atomic int          stop;
+   /* the last frame fully published, valid once wrote is set: lets the test
+    * check the final state deterministically instead of counting how many
+    * reads raced it, which depends on scheduling. Relaxed ordering is
+    * enough for all three: the seqlock in shm already orders the frame data
+    * itself, these just pass a plain counter and two flags between the
+    * threads. */
+   _Atomic uint32_t     last_n;
+   _Atomic int          wrote;
+} Seqlock_Writer;
+
+/* Writes frames whose header and cells all derive from one counter */
+static void *
+_seqlock_writer(void *data)
+{
+   Seqlock_Writer *w = data;
+   uint32_t n = 0;
+
+   while (!atomic_load_explicit(&w->stop, memory_order_relaxed))
+     {
+        uint32_t cols = 1 + n % 80, rows = 1 + n % 24, i;
+        TermSrvCell *cells = TERMSRV_SHM_CELLS(w->shm);
+
+        termsrv_shm_write_begin(w->shm);
+        w->shm->cols = cols;
+        w->shm->rows = rows;
+        w->shm->cursor_x = n;
+        w->shm->cursor_y = ~n;
+        for (i = 0; i < cols * rows; i++)
+          cells[i].codepoint = n;
+        termsrv_shm_write_end(w->shm);
+        atomic_store_explicit(&w->last_n, n, memory_order_relaxed);
+        atomic_store_explicit(&w->wrote, 1, memory_order_relaxed);
+        n++;
+        if (n % 4 == 0)
+          sched_yield();
+     }
+   return NULL;
+}
+
+int
+tytest_termsrv_shm_seqlock(void)
+{
+   TermSrvShmHeader *shm = calloc(1, TERMSRV_SHM_TOTAL_SIZE);
+   const size_t max_cells = (size_t)TERMSRV_MAX_COLS * TERMSRV_MAX_ROWS;
+   TermSrvCell *cells = malloc(max_cells * sizeof(TermSrvCell));
+   Seqlock_Writer w = { .shm = shm, .stop = 0 };
+   TermSrvFrame frame;
+   pthread_t thread;
+   int i;
+   uint32_t j, last_n;
+
+   assert(shm && cells);
+   /* no frame yet */
+   assert(termsrv_shm_read(shm, &frame, cells, max_cells) < 0);
+
+   termsrv_shm_write_begin(shm);
+   shm->cols = 2;
+   shm->rows = 1;
+   TERMSRV_SHM_CELLS(shm)[1].codepoint = 'x';
+   /* being written */
+   assert(termsrv_shm_read(shm, &frame, cells, max_cells) < 0);
+   assert(termsrv_shm_write_end(shm) == 2);
+   assert(termsrv_shm_read(shm, &frame, cells, max_cells) == 0);
+   assert(frame.seq == 2 && frame.cols == 2 && frame.rows == 1);
+   assert(cells[1].codepoint == 'x');
+   /* too small a buffer: the size is reported, nothing is copied */
+   cells[1].codepoint = 0;
+   assert(termsrv_shm_read(shm, &frame, cells, 1) == 1);
+   assert(frame.cols == 2 && frame.rows == 1 && cells[1].codepoint == 0);
+
+   /* never a torn frame while another thread writes. How many of these
+    * races are won or missed depends on scheduling, so nothing is asserted
+    * about that count, only that whatever is read back is consistent.
+    * Waiting for the first frame before racing it keeps the check below
+    * deterministic: without it, an unlucky scheduler could starve the
+    * writer entirely and it would never publish anything to compare to. */
+   assert(pthread_create(&thread, NULL, _seqlock_writer, &w) == 0);
+   while (!atomic_load_explicit(&w.wrote, memory_order_relaxed))
+     sched_yield();
+   for (i = 0; i < 20000; i++)
+     {
+        if (termsrv_shm_read(shm, &frame, cells, max_cells) < 0)
+          continue;
+        /* written before the thread started */
+        if (frame.seq == 2)
+          continue;
+        assert(frame.seq % 2 == 0);
+        assert(frame.cursor_y == ~frame.cursor_x);
+        assert(frame.cols == 1 + frame.cursor_x % 80);
+        assert(frame.rows == 1 + frame.cursor_x % 24);
+        for (j = 0; j < frame.cols * frame.rows; j++)
+          assert(cells[j].codepoint == frame.cursor_x);
+     }
+   atomic_store_explicit(&w.stop, 1, memory_order_relaxed);
+   pthread_join(thread, NULL);
+
+   /* deterministic once the writer is stopped and joined: a read now must
+    * succeed and match the last frame it published. */
+   last_n = atomic_load_explicit(&w.last_n, memory_order_relaxed);
+   assert(termsrv_shm_read(shm, &frame, cells, max_cells) == 0);
+   assert(frame.cursor_x == last_n && frame.cursor_y == ~last_n);
+   assert(frame.cols == 1 + last_n % 80);
+   assert(frame.rows == 1 + last_n % 24);
+   for (j = 0; j < frame.cols * frame.rows; j++)
+     assert(cells[j].codepoint == last_n);
+
+   free(cells);
+   free(shm);
+   return 0;
+}
+
+int
+tytest_termsrv_cell_layout(void)
+{
+   Termcell src;
+   TermSrvCell dst;
+
+   assert(sizeof(Termcell) == sizeof(TermSrvCell));
+
+#define CHECK_BIT(field) \
+   do { \
+        memset(&src, 0, sizeof(src)); \
+        src.att.field = 1; \
+        memcpy(&dst, &src, sizeof(dst)); \
+        assert(dst.att.field == 1); \
+        dst.att.field = 0; \
+        assert(!memcmp(&dst.att, &(TermSrvAtt){ 0 }, sizeof(dst.att))); \
+   } while (0)
+
+   CHECK_BIT(fgrgb);
+   CHECK_BIT(bold);
+   CHECK_BIT(faint);
+   CHECK_BIT(italic);
+   CHECK_BIT(dblwidth);
+   CHECK_BIT(underline);
+   CHECK_BIT(blink);
+   CHECK_BIT(blink2);
+   CHECK_BIT(bgrgb);
+   CHECK_BIT(inverse);
+   CHECK_BIT(invisible);
+   CHECK_BIT(strike);
+   CHECK_BIT(fg256);
+   CHECK_BIT(bg256);
+   CHECK_BIT(fgintense);
+   CHECK_BIT(bgintense);
+   CHECK_BIT(autowrapped);
+   CHECK_BIT(newline);
+   CHECK_BIT(fraktur);
+   CHECK_BIT(framed);
+   CHECK_BIT(encircled);
+   CHECK_BIT(overlined);
+   CHECK_BIT(tab_inserted);
+   CHECK_BIT(tab_last);
+#undef CHECK_BIT
+
+   memset(&src, 0, sizeof(src));
+   src.codepoint = 0x1F600;
+   src.att.fg = 0x123456;
+   src.att.bg = 0xABCDEF;
+   src.att.link_id = 0xBEEF;
+   memcpy(&dst, &src, sizeof(dst));
+   assert(dst.codepoint == 0x1F600);
+   assert(dst.att.fg == 0x123456 && dst.att.bg == 0xABCDEF);
+   assert(dst.att.link_id == 0xBEEF);
+   return 0;
+}
+#endif
