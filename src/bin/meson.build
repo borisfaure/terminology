@@ -72,6 +72,11 @@ terminology_sources = ['private.h',
                        'sb.c', 'sb.h',
                        'uri_decode.c', 'uri_decode.h']
 
+if host_os == 'linux'
+  terminology_sources += ['termsrv.c', 'termsrv.h',
+                          'termtymux.c', 'termtymux.h']
+endif
+
 tybg_sources = ['tycommon.c', 'tycommon.h', 'tybg.c']
 tyalpha_sources = ['tycommon.c', 'tycommon.h', 'tyalpha.c']
 typop_sources = ['tycommon.c', 'tycommon.h', 'typop.c']
@@ -159,7 +164,7 @@ tybench_sources = [color_names,
                   'tybench.c']
 
 if host_os == 'linux'
-  tytest_sources += ['termsrv.c', 'termsrv.h']
+  tytest_sources += ['termsrv.c', 'termsrv.h', 'termtymux.c', 'termtymux.h']
 endif
 
 executable('terminology',

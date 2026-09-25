@@ -33,9 +33,11 @@ void win_free(Win *wn);
 void windows_free(void);
 void windows_update(void);
 
+/* tymux_name, when set, shows that tymux session instead of spawning cmd:
+ * see termio_add(). NULL for a normal terminal. */
 Term *term_new(Win *wn, Config *config, const char *cmd,
                Eina_Bool login_shell, const char *cd, int size_w, int size_h,
-               Eina_Bool hold, const char *title);
+               Eina_Bool hold, const char *title, const char *tymux_name);
 int win_term_set(Win *wn, Term *term);
 
 Eina_List *

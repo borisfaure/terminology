@@ -440,7 +440,13 @@ main_ipc_new(Ipc_Instance *inst)
    if (inst->h <= 0) inst->h = 24;
    term = term_new(wn, config, inst->cmd, inst->login_shell,
                    inst->cd, inst->w, inst->h, inst->hold,
-                   inst->title);
+                   inst->title
+#ifdef HAVE_TYMUX
+                   , inst->tymux_name
+#else
+                   , NULL
+#endif
+                  );
    if (!term)
      {
         CRITICAL(_("Could not create terminal widget"));
@@ -544,6 +550,10 @@ static Ecore_Getopt options = {
                               gettext_noop("Highlight links")),
       ECORE_GETOPT_STORE_BOOL('\0', "no-wizard",
                               gettext_noop("Do not display wizard on start up")),
+#ifdef HAVE_TYMUX
+      ECORE_GETOPT_STORE_STR('\0', "tymux",
+                              gettext_noop("Show the tymux session NAME, spawning it if needed")),
+#endif
 
       ECORE_GETOPT_VERSION   ('V', "version"),
       ECORE_GETOPT_COPYRIGHT ('\0', "copyright"),
@@ -630,7 +640,13 @@ _start(Ipc_Instance *instance, Eina_Bool need_scale_wizard)
 
    term = term_new(wn, config, instance->cmd, instance->login_shell,
                    instance->cd,
-                   instance->w, instance->h, instance->hold, instance->title);
+                   instance->w, instance->h, instance->hold, instance->title
+#ifdef HAVE_TYMUX
+                   , instance->tymux_name
+#else
+                   , NULL
+#endif
+                  );
    if (!term)
      {
         CRITICAL(_("Could not create terminal widget"));
@@ -878,6 +894,9 @@ elm_main(int argc, char **argv)
      ECORE_GETOPT_VALUE_DOUBLE(scale),                  /* --scale */
      ECORE_GETOPT_VALUE_BOOL(instance.active_links),    /* --active-links */
      ECORE_GETOPT_VALUE_BOOL(no_wizard),                /* --no-wizard */
+#ifdef HAVE_TYMUX
+     ECORE_GETOPT_VALUE_STR(instance.tymux_name),       /* --tymux */
+#endif
 
      ECORE_GETOPT_VALUE_BOOL(quit_option),              /* -v, --version */
      ECORE_GETOPT_VALUE_BOOL(quit_option),              /* --copyright */

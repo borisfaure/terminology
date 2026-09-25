@@ -168,6 +168,16 @@ Do not display the wizard on start up.
 Type: BOOL.
 .
 .TP
+.B \-\-tymux=NAME
+Show the tymux session called NAME instead of spawning a shell,
+starting its daemon (tymuxd) if it is not already running, as
+.B tymux new
+would. Input, resizes and the window title follow the session; when its
+shell exits or its daemon goes away the terminal behaves as it would for
+a normal child process exiting. Linux only.
+Type: STR.
+.
+.TP
 .B \-\-scale=SCALE
 Scaling factor to use on the UI.
 Type: DOUBLE.

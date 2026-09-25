@@ -116,6 +116,10 @@ ipc_init(void)
                                  "font", font, EET_T_STRING);
    EET_DATA_DESCRIPTOR_ADD_BASIC(new_inst_edd, Ipc_Instance,
                                  "startup_id", startup_id, EET_T_STRING);
+#ifdef HAVE_TYMUX
+   EET_DATA_DESCRIPTOR_ADD_BASIC(new_inst_edd, Ipc_Instance,
+                                 "tymux_name", tymux_name, EET_T_STRING);
+#endif
    EET_DATA_DESCRIPTOR_ADD_BASIC(new_inst_edd, Ipc_Instance,
                                  "x", x, EET_T_INT);
    EET_DATA_DESCRIPTOR_ADD_BASIC(new_inst_edd, Ipc_Instance,

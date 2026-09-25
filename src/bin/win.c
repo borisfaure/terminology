@@ -1678,7 +1678,7 @@ _win_split(Term_Container *tc, Term_Container *child,
           }
         tm_new = term_new(wn, wn->config,
                           cmd, wn->config->login_shell, wdir,
-                          80, 24, EINA_FALSE, NULL);
+                          80, 24, EINA_FALSE, NULL, NULL);
         tc_solo_new = _solo_new(tm_new, wn);
         evas_object_data_set(tm_new->termio, "sizedone", tm_new->termio);
 
@@ -3100,7 +3100,7 @@ _split_split(Term_Container *tc, Term_Container *child,
      }
    tm_new = term_new(wn, wn->config,
                      cmd, wn->config->login_shell, wdir,
-                     80, 24, EINA_FALSE, NULL);
+                     80, 24, EINA_FALSE, NULL, NULL);
    tc_solo_new = _solo_new(tm_new, wn);
    evas_object_data_set(tm_new->termio, "sizedone", tm_new->termio);
 
@@ -5308,7 +5308,7 @@ _tab_new_cb(void *data,
 
    tm_new = term_new(wn, wn->config,
                      NULL, wn->config->login_shell, wdir,
-                     80, 24, EINA_FALSE, NULL);
+                     80, 24, EINA_FALSE, NULL, NULL);
    tc_new = _solo_new(tm_new, wn);
    evas_object_data_set(tm_new->termio, "sizedone", tm_new->termio);
 
@@ -7835,7 +7835,7 @@ Term *
 term_new(Win *wn, Config *config, const char *cmd,
          Eina_Bool login_shell, const char *cd,
          int size_w, int size_h, Eina_Bool hold,
-         const char *title)
+         const char *title, const char *tymux_name)
 {
    Term *term;
    Evas_Object *o;
@@ -7890,7 +7890,16 @@ term_new(Win *wn, Config *config, const char *cmd,
    _term_trans(term);
 
    term->termio = o = termio_add(wn->win, config, cmd, login_shell, cd,
-                                 size_w, size_h, term, title);
+                                 size_w, size_h, term, title, tymux_name);
+   if (!o)
+     {
+        /* termio_add() already logged why (e.g. a tymux attach failure);
+         * term_unref() drops the ref term_new() took above and tears
+         * down term->core/term->bg/term->miniview through _term_free(),
+         * none of which have been wired into a container yet. */
+        term_unref(term);
+        return NULL;
+     }
    evas_object_data_set(o, "term", term);
    colors_term_init(termio_textgrid_get(term->termio),
                     term->config->color_scheme);

@@ -1,0 +1,80 @@
+#ifndef TERMINOLOGY_TERMTYMUX_H_
+#define TERMINOLOGY_TERMTYMUX_H_ 1
+
+/* A client of tymuxd: mirrors a tymux session's screen into a shadow
+ * Termpty (fd == -1, pid == -1, no child process) so termio renders and
+ * scrolls it exactly like a normal terminal, and forwards termio's input
+ * to the session through termpty's write hook. See tymux.c for the same
+ * protocol used by the standalone attach client. */
+
+#include <Eina.h>
+#include <Ecore.h>
+#include <Ecore_Evas.h>
+#include "config.h"
+#include "termpty.h"
+#include "termsrv.h"
+
+typedef struct _TermTymux TermTymux;
+
+struct _TermTymux
+{
+   int               sock_fd;
+   void             *shm;       /* mmap'd TermSrvShmHeader, read-only */
+   size_t            shm_size;
+   Termpty          *shadow_pty;
+   Ecore_Fd_Handler *handler;
+   TermSrvReader     reader;
+   TermSrvCell      *frame_cells; /* scratch buffer for termtymux_frame_read() */
+   size_t            frame_cells_cap; /* cells frame_cells holds */
+   pid_t             shell_pid;   /* daemon-side shell pid, -1 if unknown */
+   Eina_Bool         paused;      /* another client hijacked the session */
+};
+
+/* Resize ty's screen buffers to frame->cols x frame->rows if they differ,
+ * copy frame->cols * frame->rows cells from cells into ty->screen in
+ * display order and set the cursor position and visibility from frame.
+ * ty is left with its old size and contents on failure. Returns EINA_FALSE
+ * if frame's dimensions are invalid or a resize is needed and fails. */
+Eina_Bool termtymux_frame_apply(Termpty *ty, const TermSrvFrame *frame,
+                                const TermSrvCell *cells);
+
+/* termsrv_shm_read() into *cells, which holds *capacity cells: when the frame
+ * is larger, *cells is reallocated to fit it and the read is retried, and
+ * *capacity is updated. *cells may start out NULL with a capacity of 0.
+ * Returns 0 on success, -1 if there is no valid frame to read or growing
+ * failed; *cells and *capacity stay valid. */
+int termtymux_frame_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
+                         TermSrvCell **cells, size_t *capacity);
+
+/* Mirror the input encoding modes carried by a NOTIFY onto ty, so that
+ * keys and mouse events termio encodes locally match what the
+ * application running in the tymux session requested. */
+void termtymux_modes_apply(Termpty *ty, const TermSrvMsgNotify *notify);
+
+/* Split input into chunks of at most TERMSRV_MAX_MSG_PAYLOAD bytes and
+ * call send_cb(data, chunk, chunk_len) for each in order; stops at the
+ * first chunk send_cb refuses. Returns EINA_FALSE if any chunk failed
+ * (including a zero-length input, which sends nothing and succeeds). */
+Eina_Bool termtymux_input_chunks_send(const char *input, int len,
+                                      Eina_Bool (*send_cb) (void *data, const char *buf, int len),
+                                      void *data);
+
+/* Connect to the tymux session called name, spawning tymuxd for it if it
+ * is not already running, and build a shadow Termpty of cols x rows
+ * mirroring it. On success sets *ty_out and returns the client; ty_out's
+ * cb.change/set_title/bell/exited/cancel_sel are wired by the caller as
+ * for any other Termpty. Returns NULL on failure. */
+TermTymux *termtymux_new(const char *name, int cols, int rows, Config *config,
+                         TermSrvAttachMode mode, Termpty **ty_out);
+
+/* Detaches, unmaps the screen, frees the shadow pty and ts itself. */
+void termtymux_free(TermTymux *ts);
+
+/* Tells the session its terminal was resized. */
+void termtymux_resize(TermTymux *ts, int cols, int rows);
+
+/* The daemon-side shell's pid (for /proc/<pid>/cwd), or -1 if unknown.
+ * The shadow pty's own ty->pid is always -1: it has no local process. */
+pid_t termtymux_shell_pid_get(const TermTymux *ts);
+
+#endif

@@ -1,6 +1,10 @@
 #ifndef TERMINOLOGY_TERMIOINTERNALS_H_
 #define TERMINOLOGY_TERMIOINTERNALS_H_ 1
 
+#ifdef HAVE_TYMUX
+#include "termtymux.h"
+#endif
+
 #if defined(BINARY_TYFUZZ) || defined(BINARY_TYTEST)
 typedef void Term;
 #endif
@@ -116,6 +120,9 @@ struct tag_Termio
    Term *term;
 
    Termpty *pty;
+#ifdef HAVE_TYMUX
+   TermTymux *tymux; /* set when pty is a shadow pty mirroring a tymux session */
+#endif
    Ecore_Animator *anim;
    Ecore_Timer *delayed_size_timer;
    Ecore_Timer *link_do_timer;
