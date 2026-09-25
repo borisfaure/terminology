@@ -106,7 +106,19 @@ typedef enum
    TSRV_MSG_EXIT     = 9,  /* daemon: TermSrvMsgExit, the shell exited */
    TSRV_MSG_PAUSE    = 10, /* daemon: another client took over the input */
    TSRV_MSG_RESUME   = 11, /* daemon: the client that took over left */
-   TSRV_MSG_LAST     = TSRV_MSG_RESUME
+   /* daemon: one or more lines that entered the backlog, packed with
+    * termsrv_backlog_line_append() and read back with
+    * termsrv_backlog_line_next(); sent for lines already in the backlog
+    * right after ATTACHED, and again for every line that scrolls off the
+    * screen afterwards. */
+   TSRV_MSG_BACKLOG  = 12,
+   /* daemon: this client fell behind on TSRV_MSG_BACKLOG and stopped
+    * receiving it for a while; its shadow backlog is stale and must be
+    * discarded before the fresh snapshot that immediately follows, in one
+    * or more TSRV_MSG_BACKLOG messages, is applied. NOTIFY and screen
+    * updates were not affected and need no such reset. */
+   TSRV_MSG_BACKLOG_RESET = 13,
+   TSRV_MSG_LAST     = TSRV_MSG_BACKLOG_RESET
 } TermSrvMsgType;
 
 typedef enum
@@ -270,5 +282,24 @@ int termsrv_send_attached(int fd, int shm_fd,
  * Returns 0 on success, -1 on error. */
 int termsrv_recv_attached(int fd, int *shm_fd_out,
                           TermSrvMsgAttached *attached_out);
+
+/* Backlog lines are packed one after another in a TSRV_MSG_BACKLOG
+ * payload, each as a uint32_t cell count followed by that many
+ * TermSrvCell, so several lines can share one message within the
+ * TERMSRV_MAX_MSG_PAYLOAD cap.
+ *
+ * Append one line to buf (of bufsz bytes, *off already used). Returns 0 on
+ * success, -1 if it does not fit. */
+int termsrv_backlog_line_append(void *buf, uint32_t bufsz, uint32_t *off,
+                                uint32_t cols, const TermSrvCell *cells);
+
+/* Take the next line out of a TSRV_MSG_BACKLOG payload of size bytes,
+ * starting at *off (0 on the first call), and advance *off past it.
+ * Returns 1 and sets cols_out and cells_out (pointing inside payload) when a
+ * line was read, 0 once *off reaches size, -1 if the payload is
+ * malformed. */
+int termsrv_backlog_line_next(const void *payload, uint32_t size,
+                              uint32_t *off, uint32_t *cols_out,
+                              const TermSrvCell **cells_out);
 
 #endif

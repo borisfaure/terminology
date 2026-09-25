@@ -490,6 +490,44 @@ termsrv_msg_send(int fd, TermSrvMsgType type,
    return _sendmsg_all(fd, &msg);
 }
 
+int
+termsrv_backlog_line_append(void *buf, uint32_t bufsz, uint32_t *off,
+                            uint32_t cols, const TermSrvCell *cells)
+{
+   uint64_t need = (uint64_t)sizeof(cols) + (uint64_t)cols * sizeof(*cells);
+
+   if (*off > bufsz || need > (uint64_t)(bufsz - *off))
+     return -1;
+   memcpy((unsigned char *)buf + *off, &cols, sizeof(cols));
+   *off += sizeof(cols);
+   memcpy((unsigned char *)buf + *off, cells, cols * sizeof(*cells));
+   *off += cols * sizeof(*cells);
+   return 0;
+}
+
+int
+termsrv_backlog_line_next(const void *payload, uint32_t size,
+                          uint32_t *off, uint32_t *cols_out,
+                          const TermSrvCell **cells_out)
+{
+   uint32_t cols;
+   uint64_t need;
+
+   if (*off == size)
+     return 0;
+   if (*off > size || size - *off < sizeof(cols))
+     return -1;
+   memcpy(&cols, (const unsigned char *)payload + *off, sizeof(cols));
+   need = (uint64_t)sizeof(cols) + (uint64_t)cols * sizeof(TermSrvCell);
+   if (need > (uint64_t)(size - *off))
+     return -1;
+   *cols_out = cols;
+   *cells_out = (const TermSrvCell *)
+      ((const unsigned char *)payload + *off + sizeof(cols));
+   *off += (uint32_t)need;
+   return 1;
+}
+
 /* What one call reads at most, so that a fast peer cannot keep the other
  * end busy */
 #define READER_FILL_MAX (4 * (TERMSRV_MAX_MSG_PAYLOAD + sizeof(TermSrvMsgHdr)))
@@ -1442,6 +1480,50 @@ tytest_termsrv_cell_layout(void)
    assert(dst.codepoint == 0x1F600);
    assert(dst.att.fg == 0x123456 && dst.att.bg == 0xABCDEF);
    assert(dst.att.link_id == 0xBEEF);
+   return 0;
+}
+
+int
+tytest_termsrv_backlog_line(void)
+{
+   unsigned char buf[256];
+   TermSrvCell line1[3], line2[2];
+   uint32_t off = 0, cols;
+   const TermSrvCell *cells;
+
+   memset(line1, 0, sizeof(line1));
+   line1[0].codepoint = 'a';
+   line1[1].codepoint = 'b';
+   line1[2].codepoint = 'c';
+   memset(line2, 0, sizeof(line2));
+   line2[0].codepoint = 'd';
+   line2[1].codepoint = 'e';
+
+   assert(termsrv_backlog_line_append(buf, sizeof(buf), &off, 3, line1) == 0);
+   assert(termsrv_backlog_line_append(buf, sizeof(buf), &off, 2, line2) == 0);
+
+   off = 0;
+   assert(termsrv_backlog_line_next(buf, sizeof(buf), &off, &cols, &cells) == 1);
+   assert(cols == 3);
+   assert(cells[0].codepoint == 'a' && cells[2].codepoint == 'c');
+
+   assert(termsrv_backlog_line_next(buf, off + (uint32_t)sizeof(cols) +
+                                    2 * (uint32_t)sizeof(TermSrvCell),
+                                    &off, &cols, &cells) == 1);
+   assert(cols == 2);
+   assert(cells[1].codepoint == 'e');
+
+   assert(termsrv_backlog_line_next(buf, off, &off, &cols, &cells) == 0);
+
+   /* too small a buffer to fit the line */
+   off = sizeof(buf) - 4;
+   assert(termsrv_backlog_line_append(buf, sizeof(buf), &off, 3, line1) < 0);
+
+   /* truncated payload: the header claims more cells than are there */
+   off = 0;
+   assert(termsrv_backlog_line_append(buf, sizeof(buf), &off, 3, line1) == 0);
+   assert(termsrv_backlog_line_next(buf, off - 1, &off, &cols, &cells) < 0);
+
    return 0;
 }
 #endif
