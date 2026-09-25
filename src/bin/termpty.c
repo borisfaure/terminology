@@ -1137,9 +1137,14 @@ termpty_text_save_top(Termpty *ty, Termcell *cells, ssize_t w_max)
         if (ts->w && ts->cells[ts->w - 1].att.autowrapped)
           {
              int old_len = ts->w;
-             termpty_save_expand(ty, ts, cells, w);
+
+             if (!termpty_save_expand(ty, ts, cells, w))
+               return;
              ty->backlog_beacon.screen_y += DIV_ROUND_UP(ts->w, ty->w)
                                           - DIV_ROUND_UP(old_len, ty->w);
+
+             if (ty->backlog_hook.func)
+               ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w);
              return;
           }
      }
@@ -1153,6 +1158,9 @@ add_new_ts:
    ty->backpos++;
    if (ty->backpos >= ty->backsize)
      ty->backpos = 0;
+
+   if (ty->backlog_hook.func)
+     ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w);
 
    ty->backlog_beacon.screen_y++;
    ty->backlog_beacon.backlog_y++;
@@ -1363,6 +1371,15 @@ termpty_cell_get(Termpty *ty, int y_requested, int x_requested)
    if (!cells || x_requested >= wret)
      return NULL;
    return cells + x_requested;
+}
+
+void
+termpty_backlog_hook_set(Termpty *ty,
+                         void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w),
+                         void *data)
+{
+   ty->backlog_hook.func = func;
+   ty->backlog_hook.data = data;
 }
 
 void
@@ -5029,6 +5046,149 @@ _ty_write_hook_capture(void *data, Termpty *ty EINA_UNUSED, const char *input, i
 
    ty_sb_add(captured, input, len);
    return EINA_TRUE;
+}
+
+static void
+_ty_backlog_hook_capture(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+{
+   int *count = data;
+
+   (*count)++;
+   assert(cells);
+   assert(w >= 0);
+}
+
+/* Test: termpty_text_save_top() calls the backlog hook exactly once per
+ * call that saves a row, whether it starts a new backlog entry or extends
+ * the wrapped entry already at its top -- so a caller replaying the hook's
+ * calls through termpty_text_save_top() reproduces the same merge. */
+int
+tytest_backlog_hook(void)
+{
+   Termpty ty;
+   Termcell cells[10];
+   int count = 0;
+   int j;
+
+   _ty_test_init(&ty, 10, 5);
+   termpty_backlog_size_set(&ty, 20);
+   memset(cells, 0, sizeof(cells));
+   /* a full-width row: termpty_line_length() trims trailing empty cells,
+    * so cells[9] (checked below) must be non-empty to count as the last
+    * cell of a 10-wide row. */
+   for (j = 0; j < 10; j++)
+     cells[j].codepoint = 'a';
+   /* the row saved by this call ends up at the top of the backlog with its
+    * last cell autowrapped, so the *next* save extends it instead of
+    * starting a new entry. */
+   cells[9].att.autowrapped = 1;
+
+   termpty_backlog_hook_set(&ty, _ty_backlog_hook_capture, &count);
+   termpty_text_save_top(&ty, cells, 10);
+   assert(count == 1);
+   assert(termpty_backlog_length(&ty) == 1);
+
+   /* extends the entry saved above instead of starting a new one --
+    * termpty_backlog_length() counts screen rows, and the merged entry now
+    * spans two of them, but the hook must still fire, once, for the
+    * extension. Its own last cell is not autowrapped, so nothing after it
+    * merges further. */
+   cells[9].att.autowrapped = 0;
+   termpty_text_save_top(&ty, cells, 10);
+   assert(count == 2);
+   assert(termpty_backlog_length(&ty) == 2);
+
+   termpty_text_save_top(&ty, cells, 10);
+   assert(count == 3);
+   assert(termpty_backlog_length(&ty) == 3);
+
+   /* a blank row has no cells to report and is reported all the same */
+   memset(cells, 0, sizeof(cells));
+   termpty_text_save_top(&ty, cells, 10);
+   assert(count == 4);
+   assert(termpty_backlog_length(&ty) == 4);
+
+   termpty_backlog_hook_set(&ty, NULL, NULL);
+   termpty_text_save_top(&ty, cells, 10);
+   assert(count == 4);
+   assert(termpty_backlog_length(&ty) == 5);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: a logical line spanning several wrapped rows arrives intact on the
+ * other end when every hook call is replayed through
+ * termpty_text_save_top() again: the hook reports each row (not the merged
+ * Termsave), each row at most the screen width wide, so a client rebuilds
+ * the exact same merged entry instead of only the first physical row of the
+ * wrapped line. A blank row after it is replayed as a blank entry. */
+static void
+_ty_backlog_hook_replay(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+{
+   Termpty *dst = data;
+
+   termpty_text_save_top(dst, (Termcell *)cells, w);
+}
+
+int
+tytest_backlog_hook_wrap_replay(void)
+{
+   Termpty src, dst;
+   Termcell cells[10];
+   const Termsave *src_ts, *dst_ts;
+   int i;
+
+   _ty_test_init(&src, 10, 5);
+   _ty_test_init(&dst, 10, 5);
+   termpty_backlog_size_set(&src, 20);
+   termpty_backlog_size_set(&dst, 20);
+
+   termpty_backlog_hook_set(&src, _ty_backlog_hook_replay, &dst);
+
+   /* three screen-width rows of a single wrapped logical line: the first
+    * two carry the autowrap flag on their last cell. */
+   for (i = 0; i < 3; i++)
+     {
+        int j;
+
+        memset(cells, 0, sizeof(cells));
+        for (j = 0; j < 10; j++)
+          cells[j].codepoint = (unsigned int)('0' + i);
+        if (i < 2)
+          cells[9].att.autowrapped = 1;
+        termpty_text_save_top(&src, cells, 10);
+     }
+
+   /* the whole line merged into one backlog entry on both sides, spanning
+    * the three screen-width rows it was made of */
+   assert(termpty_backlog_length(&src) == 3);
+   assert(termpty_backlog_length(&dst) == 3);
+
+   {
+      Termpty *ty = &src;
+      src_ts = BACKLOG_ROW_GET(ty, 1);
+   }
+   {
+      Termpty *ty = &dst;
+      dst_ts = BACKLOG_ROW_GET(ty, 1);
+   }
+   assert(src_ts->w == 30);
+   assert(dst_ts->w == 30);
+   for (i = 0; i < 30; i++)
+     assert(src_ts->cells[i].codepoint == dst_ts->cells[i].codepoint);
+
+   memset(cells, 0, sizeof(cells));
+   termpty_text_save_top(&src, cells, 10);
+   {
+      Termpty *ty = &dst;
+      assert(termpty_backlog_length(&dst) == termpty_backlog_length(&src));
+      assert(BACKLOG_ROW_GET(ty, 1)->w == 0);
+   }
+
+   _ty_test_shutdown(&src);
+   _ty_test_shutdown(&dst);
+   return 0;
 }
 
 /* Test: termpty_write() calls the hook when one is set, instead of

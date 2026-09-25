@@ -34,6 +34,8 @@ static struct {
 } _tytests[] = {
        { "dummy", tytest_dummy },
        { "write_hook", tytest_write_hook},
+       { "backlog_hook", tytest_backlog_hook},
+       { "backlog_hook_wrap_replay", tytest_backlog_hook_wrap_replay},
        { "simd_parity", tytest_simd_parity},
        { "rgb_to_palette", tytest_rgb_to_palette},
        { "colors_is_dark", tytest_colors_is_dark},

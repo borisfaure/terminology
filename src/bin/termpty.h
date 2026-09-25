@@ -254,6 +254,10 @@ struct tag_Termpty
       void *data;
    } write_hook;
    struct {
+      void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w);
+      void *data;
+   } backlog_hook;
+   struct {
       int curid;
       Eina_Hash *blocks;
       Eina_Hash *chid_map;
@@ -441,6 +445,17 @@ termpty_write_buffer_len(const Termpty *ty)
 void       termpty_write_hook_set(Termpty *ty,
                                    Eina_Bool (*func) (void *data, Termpty *ty, const char *input, int len),
                                    void *data);
+
+/* Called every time termpty_text_save_top() saves a row into the backlog,
+ * whether it starts a new backlog entry or extends the wrapped entry
+ * already at its top. CELLS/W are the row exactly as passed to
+ * termpty_text_save_top() (after autowrap marking), not the possibly wider
+ * merged Termsave it ends up part of: replaying every call through
+ * termpty_text_save_top() again reproduces the same backlog, and each call
+ * is at most the screen width wide. A NULL FUNC clears the hook. */
+void       termpty_backlog_hook_set(Termpty *ty,
+                                    void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w),
+                                    void *data);
 
 void       termpty_resize(Termpty *ty, int new_w, int new_h);
 /* store the cell size in pixels; the winsize follows on the next resize */
