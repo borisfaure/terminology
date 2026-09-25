@@ -1366,6 +1366,15 @@ termpty_cell_get(Termpty *ty, int y_requested, int x_requested)
 }
 
 void
+termpty_write_hook_set(Termpty *ty,
+                        Eina_Bool (*func) (void *data, Termpty *ty, const char *input, int len),
+                        void *data)
+{
+   ty->write_hook.func = func;
+   ty->write_hook.data = data;
+}
+
+void
 termpty_write(Termpty *ty, const char *input, int len)
 {
    int res;
@@ -1391,6 +1400,10 @@ termpty_write(Termpty *ty, const char *input, int len)
    return;
 # endif
 #endif
+   if (ty->write_hook.func &&
+       ty->write_hook.func(ty->write_hook.data, ty, input, len))
+     return;
+
    res = ty_sb_add(&ty->write_buffer, input, len);
 
    if (res < 0)
@@ -5008,5 +5021,43 @@ tytest_backlog_row_get_args(void)
    return 0;
 }
 #endif
+
+static Eina_Bool
+_ty_write_hook_capture(void *data, Termpty *ty EINA_UNUSED, const char *input, int len)
+{
+   struct ty_sb *captured = data;
+
+   ty_sb_add(captured, input, len);
+   return EINA_TRUE;
+}
+
+/* Test: termpty_write() calls the hook when one is set, instead of
+ * queuing the data for the real pty fd, and falls through to the real
+ * pty write buffer once the hook is cleared. */
+int
+tytest_write_hook(void)
+{
+   Termpty ty;
+   struct ty_sb captured;
+
+   _ty_test_init(&ty, 10, 5);
+   memset(&captured, 0, sizeof(captured));
+
+   termpty_write_hook_set(&ty, _ty_write_hook_capture, &captured);
+   termpty_write(&ty, "hooked", 6);
+   assert(ty.write_buffer.len == 0);
+   assert(captured.len == 6);
+   assert(!memcmp(captured.buf, "hooked", 6));
+
+   termpty_write_hook_set(&ty, NULL, NULL);
+   termpty_write(&ty, "direct", 6);
+   assert(ty.write_buffer.len == 6);
+   assert(!memcmp(ty.write_buffer.buf, "direct", 6));
+
+   ty_sb_free(&captured);
+   ty_sb_free(&ty.write_buffer);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
 
 #endif /* BINARY_TYFUZZ || BINARY_TYTEST */

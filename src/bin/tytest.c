@@ -33,6 +33,7 @@ static struct {
      tytest_func func;
 } _tytests[] = {
        { "dummy", tytest_dummy },
+       { "write_hook", tytest_write_hook},
        { "simd_parity", tytest_simd_parity},
        { "rgb_to_palette", tytest_rgb_to_palette},
        { "colors_is_dark", tytest_colors_is_dark},
