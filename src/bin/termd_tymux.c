@@ -11,6 +11,7 @@
 #include "config.h"
 #include "termpty.h"
 #include "termsrv.h"
+#include "backlog.h"
 #include "termd_tymux.h"
 
 _Static_assert(sizeof(Termcell) == sizeof(TermSrvCell),
@@ -40,6 +41,14 @@ typedef enum
  * is detached rather than allowed to grow it without limit. */
 #define CLIENT_IN_MAX (1 << 20)
 
+/* Above this many queued bytes, a client stops receiving TSRV_MSG_BACKLOG
+ * (NOTIFY and screen updates keep flowing) instead of being dropped: a
+ * scrollback flood is not worth losing a healthy but slow reader over. */
+#define CLIENT_BACKLOG_HIGH (CLIENT_OUT_MAX / 4)
+/* Once the queue drains back under this, the client gets a
+ * TSRV_MSG_BACKLOG_RESET and a fresh snapshot to replace what it missed. */
+#define CLIENT_BACKLOG_LOW  (CLIENT_OUT_MAX / 16)
+
 typedef struct
 {
    int               fd;
@@ -52,6 +61,9 @@ typedef struct
    double            last_progress; /* last time the socket took bytes */
    Eina_Bool         dispatching : 1;
    Eina_Bool         dead : 1;
+   /* TSRV_MSG_BACKLOG is being withheld until the queue drains, see
+    * CLIENT_BACKLOG_HIGH/LOW */
+   Eina_Bool         backlog_out_of_sync : 1;
 } Client;
 
 struct tag_TermDTymux
@@ -65,6 +77,9 @@ struct tag_TermDTymux
    Eina_List        *paused;
    Ecore_Animator   *notify_anim;
    Ecore_Timer      *queue_timer;
+   /* lines that entered the backlog since the last TSRV_MSG_BACKLOG
+    * broadcast, packed with termsrv_backlog_line_append() */
+   Eina_Binbuf      *backlog_pending;
    Eina_Bool         dirty : 1;
 };
 
@@ -96,6 +111,34 @@ _screen_flush(TermDTymux *td)
 
 static void _client_del(Client *client);
 static void _client_free(Client *client);
+static void _client_attach_backlog_send(Client *client);
+static Eina_Bool _client_send(Client *client, TermSrvMsgType type,
+                              const void *payload, uint32_t size);
+static void _backlog_pending_flush(TermDTymux *td);
+
+/* Called once a client's queue has drained back under CLIENT_BACKLOG_LOW
+ * after it had fallen behind on TSRV_MSG_BACKLOG: tell it to discard its
+ * now-stale shadow backlog and give it a fresh snapshot, the same one a
+ * client attaching right now would get. */
+static void
+_client_backlog_resync(Client *client)
+{
+   /* Lines still sitting in td->backlog_pending are already part of
+    * ty->back, so the snapshot below would include them: flush them to the
+    * other clients first (client is still marked out of sync, so
+    * _broadcast_backlog() skips it here) or the next ordinary flush would
+    * hand them to this client a second time, right after its snapshot. */
+   _backlog_pending_flush(client->td);
+   client->backlog_out_of_sync = EINA_FALSE;
+   if (!_client_send(client, TSRV_MSG_BACKLOG_RESET, NULL, 0))
+     {
+        _client_del(client);
+        return;
+     }
+   if (client->dead)
+     return;
+   _client_attach_backlog_send(client);
+}
 
 /* For a client that missed a message, when it cannot be deleted right away:
  * its fd handler sees the end of file and deletes it. */
@@ -131,6 +174,10 @@ _client_flush(Client *client)
      }
    ecore_main_fd_handler_active_set(client->handler,
                                     ECORE_FD_READ | (len ? ECORE_FD_WRITE : 0));
+
+   if (client->backlog_out_of_sync && len <= CLIENT_BACKLOG_LOW)
+     _client_backlog_resync(client);
+
    return EINA_TRUE;
 }
 
@@ -169,6 +216,55 @@ _broadcast(TermDTymux *td, TermSrvMsgType type,
      }
 }
 
+/* Like _broadcast(), but for TSRV_MSG_BACKLOG: a client whose queue is
+ * already past CLIENT_BACKLOG_HIGH is not sent this message (and not
+ * dropped for it), and is instead marked out of sync so that
+ * _client_flush() resyncs it with a TSRV_MSG_BACKLOG_RESET and a fresh
+ * snapshot once it catches up. NOTIFY and screen updates go through the
+ * ordinary _broadcast() and are unaffected. */
+static void
+_broadcast_backlog(TermDTymux *td, const void *payload, uint32_t size)
+{
+   Eina_List *l, *l_next;
+   Client *client;
+
+   EINA_LIST_FOREACH_SAFE(td->clients, l, l_next, client)
+     {
+        if (client->role == CLIENT_PENDING)
+          continue;
+        if (client->backlog_out_of_sync)
+          continue;
+        if (eina_binbuf_length_get(client->out) > CLIENT_BACKLOG_HIGH)
+          {
+             client->backlog_out_of_sync = EINA_TRUE;
+             continue;
+          }
+        if (!_client_send(client, TSRV_MSG_BACKLOG, payload, size))
+          _client_del(client);
+     }
+}
+
+/* Broadcast whatever backlog lines piled up since the last flush, then
+ * empty the accumulator. Lines are pushed in already-framed
+ * (cols + cells) form by _cb_pty_backlog(), one TSRV_MSG_BACKLOG message
+ * for the lot: _cb_pty_backlog() never lets it grow past the payload cap,
+ * so it always fits in one message. */
+static void
+_backlog_pending_flush(TermDTymux *td)
+{
+   size_t len;
+
+   if (!td->backlog_pending)
+     return;
+   len = eina_binbuf_length_get(td->backlog_pending);
+   if (len == 0)
+     return;
+   _broadcast_backlog(td, eina_binbuf_string_get(td->backlog_pending),
+                      (uint32_t)len);
+   eina_binbuf_free(td->backlog_pending);
+   td->backlog_pending = NULL;
+}
+
 static void
 _flush_and_notify(TermDTymux *td)
 {
@@ -188,6 +284,10 @@ _flush_and_notify(TermDTymux *td)
         ecore_animator_del(td->notify_anim);
         td->notify_anim = NULL;
      }
+
+   /* lines that scrolled off before this frame so a client applies them to
+    * its backlog before the frame that no longer shows them */
+   _backlog_pending_flush(td);
 
    notify.write_seq = _screen_flush(td);
    _broadcast(td, TSRV_MSG_NOTIFY, &notify, sizeof(notify));
@@ -217,6 +317,65 @@ _cb_pty_change(void *data)
      return;
    if (!td->notify_anim)
      td->notify_anim = ecore_animator_add(_cb_notify_anim, td);
+}
+
+/* Whether any client has attached (or is still waiting for its own
+ * TSRV_MSG_BACKLOG snapshot flow -- CLIENT_PENDING clients get theirs from
+ * _client_attach_backlog_send(), not from here) so that keeping
+ * td->backlog_pending fed is worth the cost. With no client at all, as in
+ * the default tybenchd workload, _cb_pty_backlog() should cost nothing. */
+static Eina_Bool
+_td_has_backlog_client(TermDTymux *td)
+{
+   Eina_List *l;
+   Client *client;
+
+   EINA_LIST_FOREACH(td->clients, l, client)
+     if (client->role != CLIENT_PENDING)
+       return EINA_TRUE;
+   return EINA_FALSE;
+}
+
+/* Called synchronously whenever a line permanently enters the daemon's own
+ * backlog (termpty_text_save_top()), i.e. potentially many times between
+ * two animator ticks under a flood such as `seq 1 1000000`. Pack it
+ * straight into td->backlog_pending (no intermediate copy: CELLS is
+ * exactly TermSrvCell laid out, per the _Static_assert above), flushing
+ * what is there first if the line would not fit in one TSRV_MSG_BACKLOG
+ * payload, so the accumulator never grows past TERMSRV_MAX_MSG_PAYLOAD and
+ * a flood cannot build up an unbounded amount of memory or a single
+ * oversized send. Older lines that get flushed this way are still
+ * recoverable: they are already in ty->back and get sent to any client
+ * attaching afterwards (see _client_attach_backlog_send()). W is at most
+ * ty->w (see termpty_backlog_hook_set()'s contract), itself capped to
+ * TERMSRV_MAX_COLS by _client_resize(), so it always fits in one message
+ * on its own. */
+static void
+_cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+{
+   TermDTymux *td = data;
+   uint32_t off, cols = (uint32_t)w;
+   uint64_t need = sizeof(cols) + (uint64_t)cols * sizeof(TermSrvCell);
+
+   if (!_td_has_backlog_client(td))
+     return;
+
+   if (!td->backlog_pending)
+     td->backlog_pending = eina_binbuf_new();
+   if (!td->backlog_pending)
+     return;
+
+   off = (uint32_t)eina_binbuf_length_get(td->backlog_pending);
+   if (need > TERMSRV_MAX_MSG_PAYLOAD)
+     return;
+   if (off + need > TERMSRV_MAX_MSG_PAYLOAD)
+     _backlog_pending_flush(td);
+
+   eina_binbuf_append_length(td->backlog_pending,
+                             (const unsigned char *)&cols, sizeof(cols));
+   eina_binbuf_append_length(td->backlog_pending,
+                             (const unsigned char *)cells,
+                             cols * sizeof(TermSrvCell));
 }
 
 static void
@@ -250,6 +409,150 @@ _cb_pty_exited(void *data)
    ecore_main_loop_quit();
 }
 
+/* Where the chunk of a backlog entry that starts at from ends. An entry is
+ * as wide as the line it holds was before it wrapped, so it can be wider
+ * than TERMSRV_MAX_COLS, which one wire line cannot carry. The client trims
+ * the empty cells off the end of what it receives, with the same
+ * termpty_line_length() used here, and that would take the wrap flag of the
+ * chunk with them: the chunk ends on a cell that is not empty. */
+static uint32_t
+_backlog_chunk_end(const TermSrvCell *cells, uint32_t from, uint32_t total)
+{
+   ssize_t used;
+
+   if (total - from <= TERMSRV_MAX_COLS)
+     return total;
+   used = termpty_line_length((const Termcell *)(cells + from),
+                              TERMSRV_MAX_COLS);
+   return from + (used > 0 ? used : TERMSRV_MAX_COLS);
+}
+
+/* Bytes the entry takes on the wire, in as many chunks as it needs */
+static uint64_t
+_backlog_entry_size(const Termsave *ts)
+{
+   const TermSrvCell *cells = (const TermSrvCell *)ts->cells;
+   uint64_t size = 0;
+   uint32_t from = 0, end;
+
+   do
+     {
+        end = _backlog_chunk_end(cells, from, ts->w);
+        size += sizeof(uint32_t) + (uint64_t)(end - from) * sizeof(*cells);
+        from = end;
+     }
+   while (from < ts->w);
+   return size;
+}
+
+/* Send the daemon's existing backlog to a client that just attached, oldest
+ * first, so it can rebuild the same scrollback a client that had been there
+ * all along would have. At most TERMD_TYMUX_ATTACH_BACKLOG_MAX lines, and no
+ * more than CLIENT_BACKLOG_HIGH bytes: the most recent ones are kept. A
+ * snapshot that filled the queue would get the client dropped before it
+ * showed anything. The lines are packed into as few TSRV_MSG_BACKLOG
+ * messages as the payload cap allows, and one wider than TERMSRV_MAX_COLS
+ * is cut into chunks, all but the last flagged as wrapping onto the next so
+ * that the client's backlog joins them again, the way it joins the rows a
+ * long line wrapped over. Called synchronously while handling ATTACH, so it
+ * always lands before any NOTIFY: the daemon does not send frames from
+ * inside message handling, only from the animator. */
+static void
+_client_attach_backlog_send(Client *client)
+{
+   Termpty *ty = client->td->pty;
+   ssize_t length = termpty_backlog_length(ty);
+   ssize_t start, first = 0;
+   int64_t budget;
+   Eina_Binbuf *buf;
+
+   if (length <= 0)
+     return;
+   /* length counts screen rows, which is at least the number of entries
+    * and can pass the size of the ring, where BACKLOG_ROW_GET() wraps */
+   if (length > (ssize_t)ty->backsize - 1)
+     length = (ssize_t)ty->backsize - 1;
+   if (length > TERMD_TYMUX_ATTACH_BACKLOG_MAX)
+     length = TERMD_TYMUX_ATTACH_BACKLOG_MAX;
+
+   /* the headers of the messages the lines are packed into */
+   budget = (int64_t)CLIENT_BACKLOG_HIGH -
+      (int64_t)eina_binbuf_length_get(client->out) -
+      64 * (int64_t)sizeof(TermSrvMsgHdr);
+   /* backlog_y counts back from 1 (most recent line) */
+   for (start = 1; start <= length; start++)
+     {
+        const Termsave *ts = BACKLOG_ROW_GET(ty, start);
+        uint64_t size;
+
+        if (!ts->cells)
+          continue;
+        size = _backlog_entry_size(ts);
+        if (budget < 0 || size > (uint64_t)budget)
+          break;
+        budget -= size;
+        first = start;
+     }
+   if (first == 0)
+     return;
+
+   buf = eina_binbuf_new();
+   if (!buf)
+     return;
+
+   for (start = first; start >= 1; start--)
+     {
+        const Termsave *ts = BACKLOG_ROW_GET(ty, start);
+        const TermSrvCell *cells = (const TermSrvCell *)ts->cells;
+        uint32_t from = 0, end;
+
+        if (!cells)
+          continue;
+        do
+          {
+             unsigned char stage[sizeof(uint32_t) +
+                                 TERMSRV_MAX_COLS * sizeof(TermSrvCell)];
+             uint32_t stage_off = 0;
+             size_t cur = eina_binbuf_length_get(buf);
+
+             end = _backlog_chunk_end(cells, from, ts->w);
+             if (termsrv_backlog_line_append(stage, sizeof(stage), &stage_off,
+                                             end - from, cells + from) < 0)
+               break;
+             if (end < ts->w)
+               {
+                  unsigned char *last = stage + stage_off - sizeof(*cells);
+                  TermSrvCell cell;
+
+                  memcpy(&cell, last, sizeof(cell));
+                  cell.att.autowrapped = 1;
+                  memcpy(last, &cell, sizeof(cell));
+               }
+             if (cur + stage_off > TERMSRV_MAX_MSG_PAYLOAD)
+               {
+                  if (!_client_send(client, TSRV_MSG_BACKLOG,
+                                    eina_binbuf_string_get(buf),
+                                    (uint32_t)cur))
+                    {
+                       _client_del(client);
+                       eina_binbuf_free(buf);
+                       return;
+                    }
+                  eina_binbuf_reset(buf);
+               }
+             eina_binbuf_append_length(buf, stage, stage_off);
+             from = end;
+          }
+        while (from < ts->w);
+     }
+   if (eina_binbuf_length_get(buf) > 0 &&
+       !_client_send(client, TSRV_MSG_BACKLOG,
+                     eina_binbuf_string_get(buf),
+                     (uint32_t)eina_binbuf_length_get(buf)))
+     _client_del(client);
+   eina_binbuf_free(buf);
+}
+
 static void
 _client_attach(Client *client, TermSrvAttachMode mode)
 {
@@ -264,6 +567,15 @@ _client_attach(Client *client, TermSrvAttachMode mode)
         _client_del(client);
         return;
      }
+   /* Lines still sitting in td->backlog_pending are already part of
+    * ty->back, so the snapshot below would include them: flush them to the
+    * already-attached clients first (client is still CLIENT_PENDING, so
+    * _broadcast_backlog() skips it) or it would get them twice, once in
+    * its snapshot and again in the next flush. */
+   _backlog_pending_flush(td);
+   _client_attach_backlog_send(client);
+   if (client->dead)
+     return;
 
    switch (mode)
      {
@@ -536,6 +848,7 @@ termd_tymux_new(const char *name, const char *cmd)
    td->pty->cb.bell.data = td;
    td->pty->cb.exited.func = _cb_pty_exited;
    td->pty->cb.exited.data = td;
+   termpty_backlog_hook_set(td->pty, _cb_pty_backlog, td);
 
    td->queue_timer = ecore_timer_add(1.0, _cb_queue_check, td);
 
@@ -558,6 +871,8 @@ termd_tymux_free(TermDTymux *td)
      ecore_animator_del(td->notify_anim);
    if (td->queue_timer)
      ecore_timer_del(td->queue_timer);
+   if (td->backlog_pending)
+     eina_binbuf_free(td->backlog_pending);
    EINA_LIST_FREE(td->clients, client)
      {
         struct timeval timeout = { .tv_sec = 0, .tv_usec = 200 * 1000 };

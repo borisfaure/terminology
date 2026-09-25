@@ -3,6 +3,10 @@
 
 typedef struct tag_TermDTymux TermDTymux;
 
+/* Most backlog lines sent to a client attaching mid-stream, bounding how
+ * much a slow client is asked to catch up on. */
+#define TERMD_TYMUX_ATTACH_BACKLOG_MAX 2000
+
 /* Start the shell (cmd, or the user's shell if NULL) on a new pty whose
  * screen is published in shared memory. The main loop is quit when the
  * shell exits. Returns NULL on failure. */

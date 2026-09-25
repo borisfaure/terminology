@@ -332,6 +332,372 @@ def main():
     a.send("echo alive-$((6+6))\r")
     check(a.expect("alive-12"), "the primary still works")
 
+    # a native client's backlog: a raw socket plays the wire protocol
+    # directly since the CLI proxy has no scrollback of its own to check.
+    NAME4 = "k%d" % os.getpid()
+    b = Client(["new", NAME4])
+    check(b.expect("$ "), "backlog: new session shell prompt shown")
+    b.send("seq 1 100\r")
+    check(b.expect("100"), "backlog: seq output is drawn")
+    b.idle(0.5)
+
+    path4 = os.path.join(XDG, "terminology", "tymux", NAME4 + ".sock")
+    raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    raw.connect(path4)
+    raw.send(struct.pack("=IIB", 1, 1, 2))  # ATTACH, readonly
+    msg, fds, _, _ = socket.recv_fds(raw, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+          "backlog: ATTACHED is received")
+
+    def recv_msg(sock, buf, timeout=5):
+        end = time.time() + timeout
+        while True:
+            if len(buf) >= 8:
+                mtype, msize = struct.unpack_from("=II", bytes(buf))
+                if len(buf) >= 8 + msize:
+                    payload = bytes(buf[8:8 + msize])
+                    del buf[:8 + msize]
+                    return mtype, payload
+            if time.time() > end:
+                return None
+            ready, _, _ = select.select([sock], [], [], 0.2)
+            if ready:
+                data = sock.recv(65536)
+                if not data:
+                    return None
+                buf.extend(data)
+
+    # sizeof(TermSrvCell): a uint32_t codepoint and a 12 byte TermSrvAtt
+    cell_size = 16
+
+    def backlog_lines(payload):
+        lines = []
+        off = 0
+        while off < len(payload):
+            (cols,) = struct.unpack_from("=I", payload, off)
+            off += 4
+            cells = []
+            for _ in range(cols):
+                cp = struct.unpack_from("<I", payload, off)[0]
+                cells.append(cp)
+                off += cell_size
+            lines.append("".join(chr(c) if c else " " for c in cells)
+                        .rstrip())
+        return lines
+
+    # the shell is idle after the seq: nothing dirties the screen, so no
+    # NOTIFY is due yet. Only the backlog sent right after ATTACHED can
+    # show up in this window.
+    buf = bytearray()
+    seen_before_notify = []
+    end = time.time() + 2
+    while time.time() < end:
+        got = recv_msg(raw, buf, timeout=max(0.1, end - time.time()))
+        if got is None:
+            break
+        mtype, payload = got
+        if mtype == 12:  # BACKLOG
+            seen_before_notify += backlog_lines(payload)
+    check("1" in seen_before_notify,
+          "backlog: the existing backlog is sent to a client on attach")
+
+    # Do not assert on b's own rendered screen here: with two clients
+    # attached, exactly how many of its frames termio's diff renderer
+    # coalesces before drawing is not deterministic enough to match
+    # against literal digits with a scroll this fast. The daemon's
+    # backlog stream, read below, is the ground truth for this test.
+    b.send("seq 101 200\r")
+    b.idle(1)
+    seen_after_attach = []
+    end = time.time() + 5
+    while time.time() < end and "101" not in seen_after_attach:
+        got = recv_msg(raw, buf, timeout=max(0.1, end - time.time()))
+        if got is None:
+            break
+        mtype, payload = got
+        if mtype == 12:
+            seen_after_attach += backlog_lines(payload)
+    check("101" in seen_after_attach,
+          "backlog: lines that scroll off after attach are streamed too")
+
+    raw.close()
+    tymux("kill", NAME4)
+    check(b.wait() is not None, "backlog: killing the session detaches it")
+
+    def attach_raw(name):
+        """attach read-only, returns (socket, bytes received so far)"""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(os.path.join(XDG, "terminology", "tymux", name + ".sock"))
+        sock.send(struct.pack("=IIB", 1, 1, 2))
+        msg, fds, _, _ = socket.recv_fds(sock, 20, 1)
+        for fd in fds:
+            os.close(fd)
+        return sock
+
+    def snapshot_read(sock, duration=3):
+        """the BACKLOG lines received for duration seconds, as lists of
+        (codepoint, autowrapped), and whether the daemon hung up"""
+        lines = []
+        buf = bytearray()
+        end = time.time() + duration
+        while time.time() < end:
+            ready, _, _ = select.select([sock], [], [], 0.2)
+            if not ready:
+                continue
+            data = sock.recv(1 << 20)
+            if not data:
+                return lines, True
+            buf.extend(data)
+            while len(buf) >= 8:
+                mtype, msize = struct.unpack_from("=II", bytes(buf))
+                if len(buf) < 8 + msize:
+                    break
+                payload = bytes(buf[8:8 + msize])
+                del buf[:8 + msize]
+                if mtype != 12:
+                    continue
+                off = 0
+                while off < len(payload):
+                    (cols,) = struct.unpack_from("=I", payload, off)
+                    off += 4
+                    cells = []
+                    for _ in range(cols):
+                        cp = struct.unpack_from("<I", payload, off)[0]
+                        # autowrapped is the first flag of the third word of
+                        # the attributes, after the codepoint
+                        wrapped = payload[off + 12] & 1
+                        cells.append((cp, wrapped))
+                        off += cell_size
+                    lines.append(cells)
+        return lines, False
+
+    # a client attaching gets the 2000 most recent lines, not all of them
+    NAME9 = "n%d" % os.getpid()
+    nr = Client(["new", NAME9])
+    check(nr.expect("$ "), "narrow: new session shell prompt shown")
+    nr.send("seq 1 5000; echo done-$((1+2))\r")
+    check(nr.expect("done-3"), "narrow: the lines are printed")
+    nr.idle(1)
+    narrow = attach_raw(NAME9)
+    lines, hung_up = snapshot_read(narrow)
+    numbers = [int(t) for t in ("".join(chr(c) if c else " " for c, _ in l)
+                                .strip() for l in lines) if t.isdigit()]
+    check(not hung_up and len(numbers) == 2000,
+          "narrow: the snapshot holds 2000 lines (%d)" % len(numbers))
+    check(numbers == list(range(numbers[0], numbers[0] + len(numbers)))
+          and numbers[-1] >= 4950,
+          "narrow: they are the most recent ones, in order (last: %d)"
+          % (numbers[-1] if numbers else 0))
+    narrow.close()
+    tymux("kill", NAME9)
+    nr.wait()
+
+    # a full backlog of wide lines does not fit the output queue of a client:
+    # attaching to it must not get the client dropped, and it gets the most
+    # recent lines
+    NAME7 = "w%d" % os.getpid()
+    w = Client(["new", NAME7], rows=24, cols=200)
+    check(w.expect("$ "), "wide: new session shell prompt shown")
+    w.send("seq 1 3000 | awk '{printf \"%s %0176d\\n\", $1, 0}';"
+           " echo done-$((1+2))\r")
+    check(w.expect("done-3"), "wide: the lines are printed")
+    w.idle(2)
+    wide = attach_raw(NAME7)
+    lines, hung_up = snapshot_read(wide)
+    check(not hung_up, "wide: a client attaching to a wide backlog is not"
+          " dropped")
+    numbers = [int("".join(chr(c) for c, _ in l).split()[0])
+               for l in lines if l and l[0][0]]
+    check(len(numbers) > 0 and max(numbers) >= 2950,
+          "wide: the snapshot ends with the most recent lines")
+    check(numbers == sorted(numbers) and len(numbers) < 3000,
+          "wide: the snapshot is in order and limited")
+    check(NAME7 in tymux("list").stdout, "wide: the session is still running")
+    wide.close()
+    tymux("kill", NAME7)
+    w.wait()
+
+    # a line wrapped over more rows than TERMSRV_MAX_COLS cells is sent in
+    # chunks that the client joins through the autowrapped flag
+    NAME8 = "l%d" % os.getpid()
+    lg = Client(["new", NAME8])
+    check(lg.expect("$ "), "long line: new session shell prompt shown")
+    lg.send("printf '%03000d\\n' 0; seq 1 60; echo done-$((1+2))\r")
+    check(lg.expect("done-3"), "long line: the line is printed")
+    lg.idle(1)
+    longline = attach_raw(NAME8)
+    lines, hung_up = snapshot_read(longline)
+    texts = ["".join(chr(c) if c else " " for c, _ in l) for l in lines]
+    chunks = [i for i, l in enumerate(lines) if l and set(c for c, _ in l)
+              == {ord("0")}]
+    joined = "".join(texts[i] for i in chunks)
+    check(joined == "0" * 3000,
+          "long line: the 3000 cells arrive (%d)" % len(joined))
+    check(len(chunks) >= 2 and all(lines[i][-1][1] for i in chunks[:-1])
+          and not lines[chunks[-1]][-1][1],
+          "long line: the chunks are flagged to be joined again")
+    longline.close()
+    tymux("kill", NAME8)
+    lg.wait()
+
+    # a chunk cannot end on a concealed cell: the client would trim it, and
+    # with it the flag that joins the next chunk. 79 columns so that the
+    # concealed cell, the 1920th of the line, is not at the end of a row,
+    # where it would be trimmed before being saved.
+    NAME10 = "c%d" % os.getpid()
+    cn = Client(["new", NAME10], cols=79)
+    check(cn.expect("$ "), "concealed: new session shell prompt shown")
+    cn.send("printf '%01919d\\033[8mX\\033[0m%01080d\\n' 0 0; seq 1 60;"
+            " echo done-$((1+2))\r")
+    check(cn.expect("done-3"), "concealed: the line is printed")
+    cn.idle(1)
+    concealed = attach_raw(NAME10)
+    lines, hung_up = snapshot_read(concealed)
+    wide_lines = [l for l in lines if len(l) > 100]
+    check(len(wide_lines) == 2 and len(wide_lines[0]) == 1919
+          and wide_lines[0][-1][1] and len(wide_lines[1]) == 1081,
+          "concealed: the first chunk ends before the concealed cell (%s)"
+          % [len(l) for l in wide_lines])
+    concealed.close()
+    tymux("kill", NAME10)
+    cn.wait()
+
+    # a client attaching in the middle of a flood must not see any backlog
+    # line twice: the daemon has to flush what it was about to broadcast to
+    # the already-attached clients before it snapshots ty->back for the new
+    # one, or the snapshot and the next flush both carry the same lines.
+    NAME5 = "p%d" % os.getpid()
+    c = Client(["new", NAME5])
+    check(c.expect("$ "), "dup: new session shell prompt shown")
+    path5 = os.path.join(XDG, "terminology", "tymux", NAME5 + ".sock")
+    c.send("seq 1 60000\r")
+    raw2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    raw2.connect(path5)
+    raw2.send(struct.pack("=IIB", 1, 1, 2))  # ATTACH, readonly, no idle:
+    # racing the flood is the point of this test.
+    msg, fds, _, _ = socket.recv_fds(raw2, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+          "dup: ATTACHED is received during a flood")
+
+    # A resync (see the slow-reader test below) legitimately re-sends a
+    # window of lines the client already had: it always starts with a
+    # TSRV_MSG_BACKLOG_RESET, on which a real client discards its shadow
+    # backlog before applying what follows. Do the same here, or a resync
+    # racing this test's own reader -- which, being Python, can lag behind
+    # a 60000-line flood enough to trigger the same flow control a slow
+    # native client would -- would look like a duplicate.
+    numbers = []
+    got_reset = False
+    buf2 = bytearray()
+    end = time.time() + 15
+    while time.time() < end:
+        got = recv_msg(raw2, buf2, timeout=max(0.1, end - time.time()))
+        if got is None:
+            break
+        mtype, payload = got
+        if mtype == 13:  # BACKLOG_RESET
+            numbers = []
+            got_reset = True
+        elif mtype == 12:
+            numbers += [int(n) for n in backlog_lines(payload)
+                       if n and n.isdigit()]
+        if numbers and numbers[-1] == 60000:
+            break
+    raw2.close()
+    check(c.expect("$ "), "dup: seq finished")
+    check(len(numbers) == len(set(numbers)),
+          "dup: no backlog line is delivered twice to a client that"
+          " attached mid-flood (%d lines, %d unique%s)"
+          % (len(numbers), len(set(numbers)),
+             ", after a resync" if got_reset else ""))
+    check(numbers == sorted(numbers),
+          "dup: backlog lines arrive in order")
+
+    tymux("kill", NAME5)
+
+    # a client too slow to keep up with a scrollback flood is not dropped
+    # for it: it stops receiving TSRV_MSG_BACKLOG for a while instead, and
+    # is caught back up with a TSRV_MSG_BACKLOG_RESET plus a fresh snapshot
+    # once its queue has drained.
+    NAME6 = "q%d" % os.getpid()
+    d = Client(["new", NAME6])
+    check(d.expect("$ "), "slow: new session shell prompt shown")
+    path6 = os.path.join(XDG, "terminology", "tymux", NAME6 + ".sock")
+    raw3 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    raw3.connect(path6)
+    raw3.send(struct.pack("=IIB", 1, 1, 2))
+    msg, fds, _, _ = socket.recv_fds(raw3, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+          "slow: ATTACHED is received")
+
+    resets = 0
+    tail_numbers = []
+    buf3 = bytearray()
+
+    def take(data):
+        nonlocal resets, tail_numbers
+        buf3.extend(data)
+        while len(buf3) >= 8:
+            mtype, msize = struct.unpack_from("=II", bytes(buf3))
+            if len(buf3) < 8 + msize:
+                break
+            payload = bytes(buf3[8:8 + msize])
+            del buf3[:8 + msize]
+            if mtype == 12:
+                nums = [int(n) for n in backlog_lines(payload)
+                        if n and n.isdigit()]
+                tail_numbers = (tail_numbers + nums)[-200:]
+            elif mtype == 13:  # BACKLOG_RESET
+                resets += 1
+                tail_numbers = []
+
+    d.send("seq 1 300000\r")
+    end = time.time() + 8
+    while time.time() < end:
+        # a slow reader: read whatever is queued, then back off, instead of
+        # draining the socket as fast as tymuxd can fill it.
+        time.sleep(0.3)
+        ready, _, _ = select.select([raw3], [], [], 0)
+        if not ready:
+            continue
+        data = raw3.recv(8192)
+        if not data:
+            break
+        take(data)
+    check(d.expect("$ ", timeout=30), "slow: seq finished")
+    d.send("echo alive-$((3+4))\r")
+    check(d.expect("alive-7"), "slow: the reader was not dropped")
+    # then it catches up, however long the flood took on this machine: what
+    # it was sent ends with the last lines of the flood
+    end = time.time() + 60
+    while time.time() < end and not (tail_numbers and
+                                     tail_numbers[-1] >= 299000):
+        ready, _, _ = select.select([raw3], [], [], 0.5)
+        if ready:
+            data = raw3.recv(65536)
+            if not data:
+                break
+            take(data)
+    try:
+        raw3.getpeername()
+        still_open = True
+    except OSError:
+        still_open = False
+    check(still_open, "slow: the reader's socket is still open")
+    check(tail_numbers == sorted(set(tail_numbers)),
+          "slow: the tail of the replayed backlog has no duplicates")
+    check(bool(tail_numbers) and tail_numbers[-1] >= 299000,
+          "slow: the reader's backlog ends near the end of the flood"
+          " (last seen: %d)" % (tail_numbers[-1] if tail_numbers else 0))
+    raw3.close()
+    tymux("kill", NAME6)
+
     # a client stalling in the middle of a message costs tymuxd nothing
     path = os.path.join(XDG, "terminology", "tymux", NAME + ".sock")
     pending = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
