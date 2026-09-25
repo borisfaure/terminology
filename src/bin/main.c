@@ -446,6 +446,7 @@ main_ipc_new(Ipc_Instance *inst)
 #else
                    , NULL
 #endif
+                   , TSRV_ATTACH_HIJACK
                   );
    if (!term)
      {
@@ -646,6 +647,7 @@ _start(Ipc_Instance *instance, Eina_Bool need_scale_wizard)
 #else
                    , NULL
 #endif
+                   , TSRV_ATTACH_HIJACK
                   );
    if (!term)
      {

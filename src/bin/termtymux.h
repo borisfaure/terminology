@@ -98,10 +98,16 @@ Eina_Bool termtymux_paused_get(const TermTymux *ts);
  *   ";NAME"   -> TSRV_ATTACH_HIJACK
  *   "s;NAME"  -> TSRV_ATTACH_SHARED
  *   "r;NAME"  -> TSRV_ATTACH_READONLY
+ * "n<variant>;NAME" asks for a new tab attached to NAME instead of
+ * switching the current terminal (see tymux.c's --new-tab option):
+ *   "n;NAME"  -> TSRV_ATTACH_HIJACK, new_tab
+ *   "ns;NAME" -> TSRV_ATTACH_SHARED, new_tab
+ *   "nr;NAME" -> TSRV_ATTACH_READONLY, new_tab
  * NAME is validated with termsrv_name_check(). On success, name points
- * into arg (no copy) and mode is set; returns EINA_FALSE and leaves
- * both untouched for a malformed variant or an invalid name. */
+ * into arg (no copy), mode and new_tab are set; returns EINA_FALSE and
+ * leaves all three untouched for a malformed variant or an invalid name. */
 Eina_Bool termtymux_attach_escape_parse(const char *arg, const char **name,
-                                        TermSrvAttachMode *mode);
+                                        TermSrvAttachMode *mode,
+                                        Eina_Bool *new_tab);
 
 #endif

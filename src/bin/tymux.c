@@ -747,11 +747,14 @@ _native_handoff_allowed(void)
 }
 
 /* Emits Terminology's private native hand-off escape and returns true if
- * it was sent: the caller must exit without running the inline proxy, as
- * Terminology receiving it replaces this process's controlling terminal
- * with a shadow pty and closing our pty master will end us via SIGHUP. */
+ * it was sent. For new_tab == false, the caller must exit without running
+ * the inline proxy, as Terminology receiving it replaces this process's
+ * controlling terminal with a shadow pty and closing our pty master will
+ * end us via SIGHUP. For new_tab == true this process's own terminal is
+ * left untouched (Terminology opens a new tab instead), so the caller
+ * exits normally once the escape is sent. */
 static bool
-_native_handoff_try(const char *name, TermSrvAttachMode mode)
+_native_handoff_try(const char *name, TermSrvAttachMode mode, bool new_tab)
 {
    char esc[128];
    const char *variant;
@@ -761,9 +764,15 @@ _native_handoff_try(const char *name, TermSrvAttachMode mode)
 
    switch (mode)
      {
-      case TSRV_ATTACH_SHARED:   variant = "ats;"; break;
-      case TSRV_ATTACH_READONLY: variant = "atr;"; break;
-      default:                   variant = "at;"; break;
+      case TSRV_ATTACH_SHARED:
+        variant = new_tab ? "atns;" : "ats;";
+        break;
+      case TSRV_ATTACH_READONLY:
+        variant = new_tab ? "atnr;" : "atr;";
+        break;
+      default:
+        variant = new_tab ? "atn;" : "at;";
+        break;
      }
    n = snprintf(esc, sizeof(esc), "\033}%s%s", variant, name);
    if (n <= 0 || (size_t)n >= sizeof(esc)) return false;
@@ -775,7 +784,7 @@ _native_handoff_try(const char *name, TermSrvAttachMode mode)
 }
 
 static int
-_attach(const char *name, TermSrvAttachMode mode)
+_attach(const char *name, TermSrvAttachMode mode, bool new_tab)
 {
    const char *current = getenv("TYMUX_NAME");
    uint8_t mode_byte = mode;
@@ -791,10 +800,22 @@ _attach(const char *name, TermSrvAttachMode mode)
      }
    /* Checked liveness above so we never hand off a session that does not
     * exist; Terminology has no way to report that failure back to us. */
-   if (_native_handoff_try(name, mode))
+   if (_native_handoff_try(name, mode, new_tab))
      {
         close(sock);
         return 0;
+     }
+   if (new_tab)
+     {
+        /* Opening a new tab only makes sense as a hand-off to a running
+         * Terminology: the inline proxy below takes over *this* terminal,
+         * which is the opposite of what --new-tab asked for. Fail loudly
+         * instead of silently falling back to a plain attach. */
+        fprintf(stderr,
+                "tymux: --new-tab only works inside Terminology"
+                " (see tymux(1))\n");
+        close(sock);
+        return 1;
      }
    if (termsrv_msg_send(sock, TSRV_MSG_ATTACH, &mode_byte, 1) < 0)
      {
@@ -817,6 +838,7 @@ _cmd_attach(int argc, char **argv)
 {
    TermSrvAttachMode mode = TSRV_ATTACH_HIJACK;
    const char *name = NULL;
+   bool new_tab = false;
    int i;
 
    for (i = 2; i < argc; i++)
@@ -825,6 +847,8 @@ _cmd_attach(int argc, char **argv)
           mode = TSRV_ATTACH_SHARED;
         else if (!strcmp(argv[i], "-r") || !strcmp(argv[i], "--readonly"))
           mode = TSRV_ATTACH_READONLY;
+        else if (!strcmp(argv[i], "--new-tab"))
+          new_tab = true;
         else if (argv[i][0] == '-' || name)
           {
              fprintf(stderr, "tymux attach: unexpected argument '%s'\n",
@@ -836,10 +860,12 @@ _cmd_attach(int argc, char **argv)
      }
    if (!name)
      {
-        fprintf(stderr, "Usage: tymux attach [--shared|--readonly] NAME\n");
+        fprintf(stderr,
+                "Usage: tymux attach [--shared|--readonly] [--new-tab]"
+                " NAME\n");
         return 1;
      }
-   return _attach(name, mode);
+   return _attach(name, mode, new_tab);
 }
 
 static int
@@ -868,7 +894,7 @@ _cmd_new(int argc, char **argv)
         fprintf(stderr, "tymux: could not start tymuxd for '%s'\n", name);
         return 1;
      }
-   return _attach(name, TSRV_ATTACH_HIJACK);
+   return _attach(name, TSRV_ATTACH_HIJACK, false);
 }
 
 static int
@@ -956,6 +982,8 @@ _usage(const char *argv0)
           "                        terminal it was attached to\n"
           "    -s, --shared        Type along with the other terminals\n"
           "    -r, --readonly      Only watch\n"
+          "    --new-tab           Open a new tab instead (only works\n"
+          "                        inside Terminology)\n"
           "  list                  List the running shells\n"
           "  kill NAME             Hang up the shell called NAME\n"
           "\n"

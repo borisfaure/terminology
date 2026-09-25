@@ -2,6 +2,9 @@
 #define TERMINOLOGY_WIN_H_ 1
 
 #include "config.h"
+/* EFL-free (see its own header comment), so safe to include here even in
+ * a build without HAVE_TYMUX, just for the TermSrvAttachMode type below. */
+#include "termsrv.h"
 
 typedef struct tag_Win   Win;
 typedef struct tag_Term  Term;
@@ -38,10 +41,13 @@ void windows_free(void);
 void windows_update(void);
 
 /* tymux_name, when set, shows that tymux session instead of spawning cmd:
- * see termio_add(). NULL for a normal terminal. */
+ * see termio_add(). NULL for a normal terminal, in which case tymux_mode
+ * is ignored. Returns NULL, having torn down anything it allocated, if
+ * termio_add() fails (e.g. attaching to tymux_name did). */
 Term *term_new(Win *wn, Config *config, const char *cmd,
                Eina_Bool login_shell, const char *cd, int size_w, int size_h,
-               Eina_Bool hold, const char *title, const char *tymux_name);
+               Eina_Bool hold, const char *title, const char *tymux_name,
+               TermSrvAttachMode tymux_mode);
 int win_term_set(Win *wn, Term *term);
 
 Eina_List *

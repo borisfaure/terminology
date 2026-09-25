@@ -231,7 +231,7 @@ static void _term_media_update(Term *term, const Config *config);
 static void _term_miniview_check(Term *term);
 static void _popmedia_queue_process(Term *term);
 static void _cb_size_hint(void *data, Evas *_e EINA_UNUSED, Evas_Object *obj, void *_event EINA_UNUSED);
-static void _tab_new_cb(void *data, Evas_Object *_obj EINA_UNUSED, void *_event_info EINA_UNUSED);
+static void _tab_new_with(Tabs *tabs, const char *tymux_name, TermSrvAttachMode tymux_mode);
 static Tab_Item* tab_item_new(Tabs *tabs, Term_Container *child);
 static void _tabs_recreate(Tabs *tabs);
 static void _tab_drag_free(void);
@@ -536,11 +536,11 @@ _solo_close(Term_Container *tc,
 }
 
 static void
-_solo_tabs_new(Term_Container *tc)
+_solo_tabs_new(Term_Container *tc, const char *tymux_name, TermSrvAttachMode tymux_mode)
 {
    if (tc->parent->type != TERM_CONTAINER_TYPE_TABS)
      _tabs_new(tc, tc->parent);
-   _tab_new_cb(tc->parent, NULL, NULL);
+   _tab_new_with((Tabs *)tc->parent, tymux_name, tymux_mode);
 }
 
 static void
@@ -1678,7 +1678,7 @@ _win_split(Term_Container *tc, Term_Container *child,
           }
         tm_new = term_new(wn, wn->config,
                           cmd, wn->config->login_shell, wdir,
-                          80, 24, EINA_FALSE, NULL, NULL);
+                          80, 24, EINA_FALSE, NULL, NULL, TSRV_ATTACH_HIJACK);
         tc_solo_new = _solo_new(tm_new, wn);
         evas_object_data_set(tm_new->termio, "sizedone", tm_new->termio);
 
@@ -3100,7 +3100,7 @@ _split_split(Term_Container *tc, Term_Container *child,
      }
    tm_new = term_new(wn, wn->config,
                      cmd, wn->config->login_shell, wdir,
-                     80, 24, EINA_FALSE, NULL, NULL);
+                     80, 24, EINA_FALSE, NULL, NULL, TSRV_ATTACH_HIJACK);
    tc_solo_new = _solo_new(tm_new, wn);
    evas_object_data_set(tm_new->termio, "sizedone", tm_new->termio);
 
@@ -5281,12 +5281,11 @@ _tabs_swallow(Term_Container *tc, Term_Container *orig,
 }
 
 
+/* tymux_name, when set, opens the new tab already attached to that
+ * session (see term_new()) instead of spawning a shell. */
 static void
-_tab_new_cb(void *data,
-            Evas_Object *_obj EINA_UNUSED,
-            void *_event_info EINA_UNUSED)
+_tab_new_with(Tabs *tabs, const char *tymux_name, TermSrvAttachMode tymux_mode)
 {
-   Tabs *tabs = data;
    Term_Container *tc = (Term_Container*) tabs,
                   *tc_new;
    Term *tm_new;
@@ -5308,7 +5307,16 @@ _tab_new_cb(void *data,
 
    tm_new = term_new(wn, wn->config,
                      NULL, wn->config->login_shell, wdir,
-                     80, 24, EINA_FALSE, NULL, NULL);
+                     80, 24, EINA_FALSE, NULL, tymux_name, tymux_mode);
+   if (!tm_new)
+     {
+        /* term_new() already logged why (termio_add() failing to attach
+         * to tymux_name is the only realistic cause here, cmd is NULL).
+         * Nothing was attached to tabs yet, so there is no half-built tab
+         * to undo. */
+        ERR(_("Could not create new tab"));
+        return;
+     }
    tc_new = _solo_new(tm_new, wn);
    evas_object_data_set(tm_new->termio, "sizedone", tm_new->termio);
 
@@ -5325,7 +5333,7 @@ _cb_new(void *data,
 
    assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
 
-   _solo_tabs_new(tc);
+   _solo_tabs_new(tc, NULL, TSRV_ATTACH_HIJACK);
    _focus_validator();
 }
 
@@ -5349,6 +5357,45 @@ main_new(Evas_Object *term)
    if (!tm) return;
 
    _cb_new(tm, term, NULL);
+}
+
+/* Opens a new tab next to termio, already attached to the tymux session
+ * tymux_name (tymux_mode is a TermSrvAttachMode), for the "atn"/"atns"/
+ * "atnr" native hand-off escape.
+ *
+ * This mirrors _cb_new() (the ordinary "new tab" action, keyboard
+ * shortcut/menu/tab-bar "+") exactly, tymux arguments aside: term's own
+ * container (term->container) is *always* TERM_CONTAINER_TYPE_SOLO no
+ * matter where that terminal sits (_solo_new() is the only place that
+ * sets Term::container, so this holds whether the terminal is a lone
+ * solo, already in a tab, alone in a split with no tab bar, or a split
+ * pane inside a tab), so _solo_tabs_new() alone already handles all of
+ * those layouts by only ever looking at tc->parent's type: it wraps just
+ * this SOLO leaf in a fresh Tabs when tc->parent isn't one already
+ * (whatever tc->parent is — the window itself, or the SPLIT this pane
+ * lives in — that call is what "new tab" always does to a split pane),
+ * or reuses tc->parent directly when it is. There is deliberately no
+ * separate tree-walk here: reusing the exact call _cb_new() makes keeps
+ * this path exercised by ordinary interactive use instead of adding a
+ * second, untested way to create a tab.
+ *
+ * Called from an ecore_job (see termio.c's _termio_tymux_newtab_job()),
+ * never from inside the escape parser: it may replace termio's tab
+ * layout (_tabs_new()) and that must not happen while termio is still on
+ * the call stack that delivered the escape to it. */
+void
+main_new_tymux(Evas_Object *term, const char *tymux_name, TermSrvAttachMode tymux_mode)
+{
+   Term *tm;
+   Term_Container *tc;
+
+   tm = evas_object_data_get(term, "term");
+   if (!tm) return;
+   tc = tm->container;
+   assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
+
+   _solo_tabs_new(tc, tymux_name, tymux_mode);
+   _focus_validator();
 }
 
 static void
@@ -7854,7 +7901,7 @@ Term *
 term_new(Win *wn, Config *config, const char *cmd,
          Eina_Bool login_shell, const char *cd,
          int size_w, int size_h, Eina_Bool hold,
-         const char *title, const char *tymux_name)
+         const char *title, const char *tymux_name, TermSrvAttachMode tymux_mode)
 {
    Term *term;
    Evas_Object *o;
@@ -7909,7 +7956,8 @@ term_new(Win *wn, Config *config, const char *cmd,
    _term_trans(term);
 
    term->termio = o = termio_add(wn->win, config, cmd, login_shell, cd,
-                                 size_w, size_h, term, title, tymux_name);
+                                 size_w, size_h, term, title, tymux_name,
+                                 tymux_mode);
    if (!o)
      {
         /* termio_add() already logged why (e.g. a tymux attach failure);

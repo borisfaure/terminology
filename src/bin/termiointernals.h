@@ -125,6 +125,9 @@ struct tag_Termio
    const char *tymux_pending;      /* eina_stringshare; deferred switch target */
    TermSrvAttachMode tymux_pending_mode;
    Ecore_Job *tymux_switch_job;
+   const char *tymux_newtab_pending; /* eina_stringshare; deferred new-tab target */
+   TermSrvAttachMode tymux_newtab_pending_mode;
+   Ecore_Job *tymux_newtab_job;
 #endif
    Ecore_Animator *anim;
    Ecore_Timer *delayed_size_timer;

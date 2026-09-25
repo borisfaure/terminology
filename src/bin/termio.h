@@ -9,13 +9,18 @@
 #include "win.h"
 #endif
 #include "termiointernals.h"
+/* EFL-free (see its own header comment), so safe to include here even in
+ * a build without HAVE_TYMUX, just for the TermSrvAttachMode type below. */
+#include "termsrv.h"
 
 /* tymux_name, when set, attaches to that tymux session instead of spawning
  * cmd: a shadow pty mirrors the session's screen and forwards input to it.
- * NULL for a normal terminal. */
+ * NULL for a normal terminal, in which case tymux_mode is ignored. */
 Evas_Object *termio_add(Evas_Object *parent, Config *config, const char *cmd,
                         Eina_Bool login_shell, const char *cd, int w, int h,
-                        Term *term, const char *title, const char *tymux_name);
+                        Term *term, const char *title, const char *tymux_name,
+                        TermSrvAttachMode tymux_mode);
+
 /* Whether obj's pty is a tymux shadow pty currently hijacked by another
  * client. Always EINA_FALSE for a normal terminal or when built without
  * HAVE_TYMUX. */

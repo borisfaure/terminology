@@ -2,9 +2,12 @@
 # shellcheck source=tests/utils.sh
 . "$(dirname "$0")/utils.sh"
 
-# Terminology's private native tymux hand-off escape ("\033}at[s|r];NAME\0",
-# emitted by 'tymux attach'/'tymux new' when run inside Terminology, see
-# termtymux_attach_escape_parse() and _termio_tymux_switch() in termio.c).
+# Terminology's private native tymux hand-off escape
+# ("\033}at[n][s|r];NAME\0", emitted by 'tymux attach'/'tymux new' when
+# run inside Terminology, see termtymux_attach_escape_parse() and
+# _termio_tymux_switch()/_termio_tymux_newtab() in termio.c). The 'n'
+# variants (atn;/atns;/atnr;) ask for a new tab instead of switching the
+# current terminal (see 'tymux attach --new-tab' in tymux(1)).
 #
 # tytest has no termio object, so ty->cb.command.func is never set and
 # these sequences are always swallowed by _handle_esc_terminology() without
@@ -40,7 +43,22 @@ printf 'E'
 printf '\033}atx;work\000'
 printf 'F'
 
-# atn (new-tab) prefix: not a hand-off form, must still be swallowed
-# rather than acted on or mis-parsed
+# new-tab, hijack
 printf '\033}atn;work\000'
 printf 'G'
+
+# new-tab, shared
+printf '\033}atns;work\000'
+printf 'H'
+
+# new-tab, readonly
+printf '\033}atnr;work\000'
+printf 'I'
+
+# new-tab, empty name
+printf '\033}atn;\000'
+printf 'J'
+
+# new-tab, unknown variant letter after 'n'
+printf '\033}atnx;work\000'
+printf 'K'
