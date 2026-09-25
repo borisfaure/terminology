@@ -193,6 +193,14 @@ Examples:
   * `ap[on/true/yes/off/false/no]`
     set the terminal alpha state to be on, or off permanently
 
+  * `at;[NAME]`, `ats;[NAME]`, `atr;[NAME]`
+    native tymux hand-off: replace this terminal's pty with a shadow pty
+    mirroring the tymux session `NAME`, as hijack, shared or readonly
+    respectively (see `tymux(1)`). Like every other command on this list,
+    it is only recognized when Terminology escapes are enabled. A value
+    with no `;` (e.g. `atoff`) is the alpha command above, not a hand-off;
+    an unrecognized or malformed hand-off is ignored.
+
   * `qs`
   query grid and font size. stdin will have written to it:
     `W;H;FW;FH\n`

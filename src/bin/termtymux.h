@@ -77,4 +77,15 @@ void termtymux_resize(TermTymux *ts, int cols, int rows);
  * The shadow pty's own ty->pid is always -1: it has no local process. */
 pid_t termtymux_shell_pid_get(const TermTymux *ts);
 
+/* Parses the argument of Terminology's private native hand-off escape,
+ * "\033}at<variant>;NAME\0", where arg points right after "at":
+ *   ";NAME"   -> TSRV_ATTACH_HIJACK
+ *   "s;NAME"  -> TSRV_ATTACH_SHARED
+ *   "r;NAME"  -> TSRV_ATTACH_READONLY
+ * NAME is validated with termsrv_name_check(). On success, name points
+ * into arg (no copy) and mode is set; returns EINA_FALSE and leaves
+ * both untouched for a malformed variant or an invalid name. */
+Eina_Bool termtymux_attach_escape_parse(const char *arg, const char **name,
+                                        TermSrvAttachMode *mode);
+
 #endif

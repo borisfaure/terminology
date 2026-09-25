@@ -3948,6 +3948,8 @@ _smart_del(Evas_Object *obj)
    if (sd->cursor.blink_timer) ecore_timer_del(sd->cursor.blink_timer);
    eina_stringshare_del(sd->font.name);
 #ifdef HAVE_TYMUX
+   if (sd->tymux_switch_job) ecore_job_del(sd->tymux_switch_job);
+   eina_stringshare_del(sd->tymux_pending);
    if (sd->tymux) termtymux_free(sd->tymux); /* also frees sd->pty */
    else if (sd->pty) termpty_free(sd->pty);
 #else
@@ -4273,6 +4275,116 @@ _handle_query_esc(Termio *sd)
      }
 }
 
+#ifdef HAVE_TYMUX
+static void _smart_pty_command(void *data);
+
+/* Deferred tymux hand-off, run on the next main loop iteration so we are
+ * not still inside the read handler of the pty we are about to free
+ * (_handle_read -> termpty_handle_buf -> _handle_esc -> _smart_pty_command).
+ * Freeing sd->pty from within that call stack would leave dangling
+ * pointers up the chain. */
+static void
+_termio_tymux_switch_job(void *data)
+{
+   Evas_Object *obj = data;
+   Termio *sd = evas_object_smart_data_get(obj);
+   Termpty *spty = NULL;
+   TermTymux *tymux = NULL;
+   const char *tymux_name;
+   TermSrvAttachMode mode;
+
+   if (!sd) return;
+   sd->tymux_switch_job = NULL;
+   tymux_name = sd->tymux_pending;
+   if (!tymux_name) return;
+   sd->tymux_pending = NULL;
+   mode = sd->tymux_pending_mode;
+
+   /* Connect first, swap second: on failure we must leave the existing
+    * pty running and sd->pty valid, not NULL, since every other code
+    * path (the animator, a resize, key input, ...) dereferences it
+    * unconditionally between now and the next escape. */
+   tymux = termtymux_new(tymux_name, sd->grid.w, sd->grid.h, sd->config,
+                         mode, &spty);
+   if (!tymux)
+     {
+        ERR(_("Could not attach to tymux session '%s'"), tymux_name);
+        eina_stringshare_del(tymux_name);
+        return;
+     }
+   eina_stringshare_del(tymux_name);
+
+   /* Only now drop the pty being replaced. If it is a plain shell (the
+    * one that ran the 'tymux attach' helper which emitted this escape),
+    * closing its pty master sends it SIGHUP like any other terminal exit;
+    * nothing needs to be kept alive for it. */
+   if (sd->tymux)
+     {
+        termtymux_free(sd->tymux); /* also frees the old sd->pty */
+        sd->tymux = NULL;
+        sd->pty = NULL;
+     }
+   else if (sd->pty)
+     {
+        termpty_free(sd->pty);
+        sd->pty = NULL;
+     }
+
+   sd->pty = spty;
+   sd->pty->obj = obj;
+   sd->tymux = tymux;
+
+   sd->pty->cb.change.func = _smart_pty_change;
+   sd->pty->cb.change.data = obj;
+   sd->pty->cb.set_title.func = _smart_pty_title;
+   sd->pty->cb.set_title.data = obj;
+   sd->pty->cb.set_icon.func = _smart_pty_icon;
+   sd->pty->cb.set_icon.data = obj;
+   sd->pty->cb.cancel_sel.func = _smart_pty_cancel_sel;
+   sd->pty->cb.cancel_sel.data = obj;
+   sd->pty->cb.exited.func = _smart_pty_exited;
+   sd->pty->cb.exited.data = obj;
+   sd->pty->cb.bell.func = _smart_pty_bell;
+   sd->pty->cb.bell.data = obj;
+   sd->pty->cb.command.func = _smart_pty_command;
+   sd->pty->cb.command.data = obj;
+
+   /* The old pty's view-layer state (link hover, selection, scroll
+    * position) does not belong to the new one. termio_remove_links() is
+    * the established helper for dropping link hover state (used on
+    * resize/scroll/content-change elsewhere in this file); the
+    * have_sel/sel_str clear below mirrors _lost_selection()'s own reset
+    * of the same fields. Selection state that lives on the Termpty
+    * itself (pty->selection) needs no action: it was freed with the old
+    * pty and the new one starts zeroed. */
+   termio_remove_links(sd);
+   if (sd->have_sel)
+     {
+        eina_stringshare_del(sd->sel_str);
+        sd->sel_str = NULL;
+        termio_sel_set(sd, EINA_FALSE);
+        sd->have_sel = EINA_FALSE;
+     }
+   sd->scroll = 0;
+
+   termtymux_resize(tymux, sd->grid.w, sd->grid.h);
+   _smart_apply(obj);
+}
+
+/* Native hand-off: 'tymux attach'/'tymux new', when run inside this very
+ * terminal, ask Terminology to replace the plain shell pty with a shadow
+ * pty mirroring the session directly, instead of proxying the daemon's
+ * frames through a nested process. See tymux.c for the escape emitted. */
+static void
+_termio_tymux_switch(Evas_Object *obj, Termio *sd, const char *tymux_name,
+                     TermSrvAttachMode mode)
+{
+   eina_stringshare_replace(&sd->tymux_pending, tymux_name);
+   sd->tymux_pending_mode = mode;
+   if (!sd->tymux_switch_job)
+     sd->tymux_switch_job = ecore_job_add(_termio_tymux_switch_job, obj);
+}
+#endif
 
 static void
 _smart_pty_command(void *data)
@@ -4296,6 +4408,33 @@ _smart_pty_command(void *data)
 
    if (!config->ty_escapes)
      return;
+
+#ifdef HAVE_TYMUX
+   /* at;NAME / ats;NAME / atr;NAME - native tymux hand-off, gated by
+    * ty_escapes like every other private command family below (alpha,
+    * images, popmedia, background, sendfile): untrusted output (a `cat`
+    * of a file, an ssh MOTD, a CI log) must not be able to switch the
+    * terminal to a tymux session and SIGHUP its shell when the user has
+    * Terminology escapes turned off.
+    *
+    * cur_cmd[0..1] == "at" also matches the pre-existing 'at[on/true/…]'
+    * temporary-alpha command (see win.c _cb_command()), so only consume
+    * the escape here when it actually parses as a hand-off (its argument
+    * always has a ';' where an alpha value never does); anything else,
+    * including malformed hand-offs and the atn* new-tab family (not yet
+    * implemented), falls through to the normal handling below. */
+   if (ty->cur_cmd[0] == 'a' && ty->cur_cmd[1] == 't')
+     {
+        const char *name;
+        TermSrvAttachMode mode;
+
+        if (termtymux_attach_escape_parse(&ty->cur_cmd[2], &name, &mode))
+          {
+             _termio_tymux_switch(obj, sd, name, mode);
+             return;
+          }
+     }
+#endif
 
    if (ty->cur_cmd[0] == 'i')
      {
