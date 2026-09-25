@@ -312,4 +312,11 @@ if benchmarks
              include_directories: config_dir,
              c_args: ['-DBINARY_TYFUZZ=1', '-DBINARY_TYBENCH=1'],
              dependencies: terminology_dependencies)
+  if host_os == 'linux'
+    tybenchd = executable('tybenchd',
+                          ['tybenchd.c', 'termsrv.c', 'termsrv.h'],
+                          install: false,
+                          include_directories: config_dir,
+                          dependencies: [eina_dep, ecore_dep])
+  endif
 endif

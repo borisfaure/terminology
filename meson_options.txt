@@ -15,7 +15,7 @@ option('tests',
 option('benchmarks',
        type: 'boolean',
        value: false,
-       description: 'Enable generating tybench, used to benchmark the pty intake path. (default=false)')
+       description: 'Enable generating tybench and tybenchd, used to benchmark the pty intake path and tymuxd. (default=false)')
 option('nls',
        type: 'boolean',
        value: true,

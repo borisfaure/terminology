@@ -148,4 +148,11 @@ if benchmarks
                    bench_corpus_dir / 'strings'],
             depends: bench_corpus,
             timeout: 600)
+  if host_os == 'linux'
+    benchmark('tymuxd-throughput',
+              tybenchd,
+              args: ['-i', '5', '1000000'],
+              depends: tymuxd,
+              timeout: 600)
+  endif
 endif
