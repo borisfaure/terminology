@@ -9,6 +9,7 @@
 
 #include "termtymux.h"
 #include "termptyops.h"
+#include "backlog.h"
 
 /* ── pure helpers, unit tested at the bottom of this file ───────────── */
 
@@ -78,6 +79,37 @@ termtymux_frame_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
         *cells = grown;
         *capacity = (size_t)frame->cols * frame->rows;
      }
+}
+
+/* Append every line packed in payload/size (a TSRV_MSG_BACKLOG payload) to
+ * ty's own backlog, in order, through the same termpty_text_save_top() a
+ * locally spawned terminal uses when a line scrolls off its screen: no
+ * separate backlog storage or accessor is needed for a tymux-attached
+ * terminal, and scrolling, selection, search, resize reflow and the
+ * miniview all keep working unchanged. A cell width above TERMSRV_MAX_COLS
+ * or past the end of payload stops the walk and returns EINA_FALSE, the
+ * lines before it having been applied already. */
+Eina_Bool
+termtymux_backlog_apply(Termpty *ty, const void *payload, uint32_t size)
+{
+   uint32_t off = 0, cols;
+   const TermSrvCell *cells;
+   int ret;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(ty, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(payload, EINA_FALSE);
+
+   while ((ret = termsrv_backlog_line_next(payload, size, &off,
+                                           &cols, &cells)) == 1)
+     {
+        if (cols > TERMSRV_MAX_COLS)
+          return EINA_FALSE;
+        /* termpty_text_save_top() only reads/marks up to w_max cells and
+         * may flip the last cell's autowrapped bit: cells points into the
+         * caller's own copy of the message payload, safe to touch. */
+        termpty_text_save_top(ty, (Termcell *)cells, (ssize_t)cols);
+     }
+   return ret == 0;
 }
 
 void
@@ -162,6 +194,14 @@ _shadow_pty_new(int cols, int rows, Config *config)
    termpty_reset_state(ty);
    ty->circular_offset = 0;
 
+   /* Backed by a real backlog, filled from TSRV_MSG_BACKLOG with
+    * termtymux_backlog_apply(), so scrolling, selection, search and the
+    * miniview work exactly as on a locally spawned terminal. Without a
+    * config (unit tests building a bare shadow pty) it is left at 0,
+    * matching the pre-existing default. */
+   if (config && config->scrollback > 0)
+     termpty_backlog_size_set(ty, config->scrollback);
+
    return ty;
 }
 
@@ -227,6 +267,16 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
            if (ty->cb.set_title.func)
              ty->cb.set_title.func(ty->cb.set_title.data);
         }
+        break;
+      case TSRV_MSG_BACKLOG:
+        termtymux_backlog_apply(ty, payload, size);
+        break;
+      case TSRV_MSG_BACKLOG_RESET:
+        /* The daemon withheld TSRV_MSG_BACKLOG from us for a while because
+         * we fell behind: our backlog is stale relative to the daemon's.
+         * Discard it; a fresh snapshot follows as ordinary TSRV_MSG_BACKLOG
+         * messages, the same ones a client attaching right now would get. */
+        termpty_clear_backlog(ty);
         break;
       case TSRV_MSG_BELL:
         if (ty->cb.bell.func) ty->cb.bell.func(ty->cb.bell.data);
@@ -778,6 +828,98 @@ tytest_termtymux_attach_escape_parse(void)
    /* a bare numeric alpha value, e.g. from a future extension */
    assert(!termtymux_attach_escape_parse("128", &name, &mode));
 
+   return 0;
+}
+
+/* Test: termtymux_backlog_apply() pushes every line of a TSRV_MSG_BACKLOG
+ * payload into ty's backlog, in order, through the ordinary
+ * termpty_text_save_top() path. */
+int
+tytest_termtymux_backlog_apply(void)
+{
+   Termpty *ty = _tt_test_pty_new(4, 2);
+   unsigned char payload[256];
+   TermSrvCell line1[4], line2[4];
+   uint32_t off = 0;
+
+   assert(ty);
+   termpty_backlog_size_set(ty, 10);
+
+   memset(line1, 0, sizeof(line1));
+   line1[0].codepoint = '1';
+   memset(line2, 0, sizeof(line2));
+   line2[0].codepoint = '2';
+
+   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
+                                      4, line1) == 0);
+   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
+                                      4, line2) == 0);
+
+   assert(termtymux_backlog_apply(ty, payload, off));
+   assert(termpty_backlog_length(ty) == 2);
+
+   {
+        const Termsave *oldest = BACKLOG_ROW_GET(ty, 2);
+        const Termsave *newest = BACKLOG_ROW_GET(ty, 1);
+
+        assert(oldest->cells[0].codepoint == '1');
+        assert(newest->cells[0].codepoint == '2');
+   }
+
+   /* a line the daemon cut because it was wider than TERMSRV_MAX_COLS comes
+    * as chunks, all but the last ending on a cell that flags the wrap, and
+    * is one entry again */
+   {
+        TermSrvCell wide[6], rest[3];
+
+        memset(wide, 0, sizeof(wide));
+        memset(rest, 0, sizeof(rest));
+        wide[0].codepoint = 'a';
+        wide[5].codepoint = 'f';
+        wide[5].att.autowrapped = 1;
+        rest[0].codepoint = 'g';
+        rest[2].codepoint = 'i';
+        off = 0;
+        assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
+                                           6, wide) == 0);
+        assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
+                                           3, rest) == 0);
+        assert(termtymux_backlog_apply(ty, payload, off));
+        {
+             const Termsave *joined = BACKLOG_ROW_GET(ty, 1);
+
+             assert(joined->w == 9);
+             assert(joined->cells[0].codepoint == 'a');
+             assert(joined->cells[5].codepoint == 'f');
+             assert(joined->cells[6].codepoint == 'g');
+             assert(joined->cells[8].codepoint == 'i');
+             assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == '2');
+        }
+   }
+
+   /* a blank line is saved like any other and does not stop the lines
+    * after it */
+   off = 0;
+   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
+                                      0, line1) == 0);
+   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
+                                      4, line2) == 0);
+   assert(termtymux_backlog_apply(ty, payload, off));
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == '2');
+   assert(BACKLOG_ROW_GET(ty, 2)->w == 0);
+
+   /* a width past TERMSRV_MAX_COLS is rejected */
+   off = 0;
+   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
+                                      4, line1) == 0);
+   {
+        uint32_t bad_cols = TERMSRV_MAX_COLS + 1;
+
+        memcpy(payload, &bad_cols, sizeof(bad_cols));
+   }
+   assert(!termtymux_backlog_apply(ty, payload, off));
+
+   termpty_free(ty);
    return 0;
 }
 

@@ -42,8 +42,9 @@ multiplexer, they hand the session over to Terminology natively instead of
 proxying it: Terminology replaces the terminal's shell with a direct view
 of the session, with full input forwarding, and
 .B tymux
-exits immediately rather than staying attached. It still has no scrollback
-of its own (see \fBBUGS\fP). See \fBNATIVE HAND\-OFF\fP.
+exits immediately rather than staying attached. It has its own scrollback,
+fed from the daemon as lines scroll off (see \fBBUGS\fP for what the inline
+proxy still lacks). See \fBNATIVE HAND\-OFF\fP.
 .SH COMMANDS
 .TP
 .BR new " [" \fINAME\fP ]
@@ -150,10 +151,22 @@ Terminology window, which then switches to a
 tymux session of the same name \(en not the remote one the command was
 meant to operate on. \fBTYMUX_NO_NATIVE\fP avoids this.
 .SH BUGS
-The attached terminal has no scrollback of its own, in either mode: the
-shadow pty a native hand-off (see \fBNATIVE HAND\-OFF\fP) installs keeps
-no backlog either, and neither does the inline proxy. A shared backlog
-fed from the daemon is planned but not implemented yet.
+A terminal a native hand-off (see \fBNATIVE HAND\-OFF\fP) attaches to has
+its own scrollback: the daemon streams every line as it scrolls off its
+screen, and the terminal saves it the same way it would save a line of its
+own, so scrolling, selection, search and the miniview work on it like on
+any other terminal. Hyperlinks in that backlog are not: the daemon does
+not send the link targets, only inert text. A terminal that attaches gets
+the most recent lines of the daemon's backlog: at most 2000 lines, a line
+that wrapped counting once, and about 256 KiB of them, so fewer when they are
+wide. The newest lines are taken first and the rest stop at the first one
+that does not fit, so a line larger than that is not sent, nor are the ones
+before it. A client too slow to keep up
+with a burst of new lines is not dropped for falling behind on scrollback
+alone: it stops receiving it for a while, then has it replaced with a
+fresh copy once it catches up, so its scrollback stays consistent at the
+cost of a short gap in what got attached to it in the meantime. The
+inline proxy still has no scrollback of its own.
 .PP
 When proxied (not natively handed off), the attached terminal is also
 only redrawn from the shell's screen, and mouse reporting, bracketed

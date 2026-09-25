@@ -46,6 +46,13 @@ Eina_Bool termtymux_frame_apply(Termpty *ty, const TermSrvFrame *frame,
 int termtymux_frame_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
                          TermSrvCell **cells, size_t *capacity);
 
+/* Apply the lines packed in a TSRV_MSG_BACKLOG payload to ty's backlog, in
+ * order, through termpty_text_save_top(). Returns EINA_FALSE if payload is
+ * malformed (a bad width, or truncated); ty may already hold some of the
+ * lines from before the bad one. */
+Eina_Bool termtymux_backlog_apply(Termpty *ty, const void *payload,
+                                  uint32_t size);
+
 /* Mirror the input encoding modes carried by a NOTIFY onto ty, so that
  * keys and mouse events termio encodes locally match what the
  * application running in the tymux session requested. */
