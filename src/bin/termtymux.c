@@ -518,17 +518,21 @@ termtymux_paused_get(const TermTymux *ts)
  * pre-existing 'at[on/true/yes/off/false/no]' temporary-alpha command
  * (win.c _cb_command(), values "on"/"true"/"yes"/"off"/"false"/"no")
  * lives: none of those values contain ';', so requiring one right after
- * the optional 's'/'r' variant letter is what tells the two apart. Do
+ * the optional 'n'/'s'/'r' variant letters is what tells the two apart. Do
  * not relax this without checking that set of alpha values first. */
 Eina_Bool
 termtymux_attach_escape_parse(const char *arg, const char **name,
-                              TermSrvAttachMode *mode)
+                              TermSrvAttachMode *mode, Eina_Bool *new_tab)
 {
    TermSrvAttachMode m = TSRV_ATTACH_HIJACK;
+   Eina_Bool nt = EINA_FALSE;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(arg, EINA_FALSE);
    EINA_SAFETY_ON_NULL_RETURN_VAL(name, EINA_FALSE);
    EINA_SAFETY_ON_NULL_RETURN_VAL(mode, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(new_tab, EINA_FALSE);
+
+   if (*arg == 'n') { nt = EINA_TRUE; arg++; }
 
    if (*arg == 's') { m = TSRV_ATTACH_SHARED; arg++; }
    else if (*arg == 'r') { m = TSRV_ATTACH_READONLY; arg++; }
@@ -539,6 +543,7 @@ termtymux_attach_escape_parse(const char *arg, const char **name,
 
    *name = arg;
    *mode = m;
+   *new_tab = nt;
    return EINA_TRUE;
 }
 
@@ -820,46 +825,71 @@ tytest_termtymux_input_chunks_send(void)
    return 0;
 }
 
-/* Test: the "at"/"ats"/"atr" hand-off escape argument parses to the right
- * name and mode, and malformed or invalid variants are rejected. */
+/* Test: the "at"/"ats"/"atr" hand-off escape argument, and its "atn"/
+ * "atns"/"atnr" new-tab variants, parse to the right name, mode and
+ * new_tab flag, and malformed or invalid variants are rejected. */
 int
 tytest_termtymux_attach_escape_parse(void)
 {
    const char *name;
    TermSrvAttachMode mode;
+   Eina_Bool new_tab;
 
-   assert(termtymux_attach_escape_parse(";work", &name, &mode));
+   assert(termtymux_attach_escape_parse(";work", &name, &mode, &new_tab));
    assert(!strcmp(name, "work"));
    assert(mode == TSRV_ATTACH_HIJACK);
+   assert(!new_tab);
 
-   assert(termtymux_attach_escape_parse("s;work", &name, &mode));
+   assert(termtymux_attach_escape_parse("s;work", &name, &mode, &new_tab));
    assert(!strcmp(name, "work"));
    assert(mode == TSRV_ATTACH_SHARED);
+   assert(!new_tab);
 
-   assert(termtymux_attach_escape_parse("r;work", &name, &mode));
+   assert(termtymux_attach_escape_parse("r;work", &name, &mode, &new_tab));
    assert(!strcmp(name, "work"));
    assert(mode == TSRV_ATTACH_READONLY);
+   assert(!new_tab);
+
+   /* new-tab variants */
+   assert(termtymux_attach_escape_parse("n;work", &name, &mode, &new_tab));
+   assert(!strcmp(name, "work"));
+   assert(mode == TSRV_ATTACH_HIJACK);
+   assert(new_tab);
+
+   assert(termtymux_attach_escape_parse("ns;work", &name, &mode, &new_tab));
+   assert(!strcmp(name, "work"));
+   assert(mode == TSRV_ATTACH_SHARED);
+   assert(new_tab);
+
+   assert(termtymux_attach_escape_parse("nr;work", &name, &mode, &new_tab));
+   assert(!strcmp(name, "work"));
+   assert(mode == TSRV_ATTACH_READONLY);
+   assert(new_tab);
 
    /* missing ';' */
-   assert(!termtymux_attach_escape_parse("work", &name, &mode));
+   assert(!termtymux_attach_escape_parse("work", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("nwork", &name, &mode, &new_tab));
    /* empty name */
-   assert(!termtymux_attach_escape_parse(";", &name, &mode));
+   assert(!termtymux_attach_escape_parse(";", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("n;", &name, &mode, &new_tab));
    /* unknown variant letter */
-   assert(!termtymux_attach_escape_parse("x;work", &name, &mode));
+   assert(!termtymux_attach_escape_parse("x;work", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("nx;work", &name, &mode, &new_tab));
    /* invalid name (path traversal) */
-   assert(!termtymux_attach_escape_parse(";../x", &name, &mode));
+   assert(!termtymux_attach_escape_parse(";../x", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("n;../x", &name, &mode, &new_tab));
 
    /* the pre-existing 'at[on/true/yes/off/false/no]' alpha command (see
     * win.c _cb_command()) must never be taken for a hand-off: none of its
     * values contain ';' */
-   assert(!termtymux_attach_escape_parse("on", &name, &mode));
-   assert(!termtymux_attach_escape_parse("true", &name, &mode));
-   assert(!termtymux_attach_escape_parse("yes", &name, &mode));
-   assert(!termtymux_attach_escape_parse("off", &name, &mode));
-   assert(!termtymux_attach_escape_parse("false", &name, &mode));
-   assert(!termtymux_attach_escape_parse("no", &name, &mode));
+   assert(!termtymux_attach_escape_parse("on", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("true", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("yes", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("off", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("false", &name, &mode, &new_tab));
+   assert(!termtymux_attach_escape_parse("no", &name, &mode, &new_tab));
    /* a bare numeric alpha value, e.g. from a future extension */
-   assert(!termtymux_attach_escape_parse("128", &name, &mode));
+   assert(!termtymux_attach_escape_parse("128", &name, &mode, &new_tab));
 
    return 0;
 }

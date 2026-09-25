@@ -8,6 +8,7 @@ tymux \- keep shells running in the background and use them from any terminal
 .br
 .B tymux attach
 .RB [ \-s | \-r ]
+.RB [ \-\-new\-tab ]
 .I NAME
 .br
 .B tymux list
@@ -57,7 +58,7 @@ A name may not start with \fB\-\fP, contain \fB/\fP or be longer than 64
 bytes.
 .
 .TP
-.BR attach " [" \-s | \-r "] \fINAME\fP"
+.BR attach " [" \-s | \-r "] [" \-\-new\-tab "] \fINAME\fP"
 Attach the current terminal to \fINAME\fP, pausing the terminal that was in
 control.
 .RS
@@ -67,6 +68,14 @@ Do not take over: type along with the terminal in control.
 .TP
 .B \-r, \-\-readonly
 Only watch: what is typed is ignored.
+.TP
+.B \-\-new\-tab
+Open a new tab attached to \fINAME\fP instead of switching the current
+terminal, which is left running whatever it was running. Only works as a
+native hand-off (see \fBNATIVE HAND\-OFF\fP): outside Terminology, or with
+\fBTYMUX_NO_NATIVE\fP set, there is no tab to open into, so
+.B tymux
+fails instead of falling back to the inline proxy.
 .RE
 .
 .TP
@@ -140,6 +149,12 @@ take the hand-off the session is left unattached. Set \fBTYMUX_NO_NATIVE\fP
 if this is a concern, e.g. when scripting
 .B tymux attach
 from a context where that cannot be guaranteed.
+.PP
+.B \-\-new\-tab
+asks Terminology to open a new tab instead of replacing the current
+terminal's shell; the terminal that ran
+.B tymux attach \-\-new\-tab
+is left untouched and does not receive \fBSIGHUP\fP.
 .PP
 Since a hand-off targets whatever terminal reads standard output, running
 .B tymux attach

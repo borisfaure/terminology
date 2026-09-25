@@ -3970,6 +3970,8 @@ _smart_del(Evas_Object *obj)
 #ifdef HAVE_TYMUX
    if (sd->tymux_switch_job) ecore_job_del(sd->tymux_switch_job);
    eina_stringshare_del(sd->tymux_pending);
+   if (sd->tymux_newtab_job) ecore_job_del(sd->tymux_newtab_job);
+   eina_stringshare_del(sd->tymux_newtab_pending);
    if (sd->tymux) termtymux_free(sd->tymux); /* also frees sd->pty */
    else if (sd->pty) termpty_free(sd->pty);
 #else
@@ -4524,6 +4526,45 @@ _termio_tymux_switch(Evas_Object *obj, Termio *sd, const char *tymux_name,
    if (!sd->tymux_switch_job)
      sd->tymux_switch_job = ecore_job_add(_termio_tymux_switch_job, obj);
 }
+
+/* Deferred new-tab hand-off, run on the next main loop iteration for the
+ * same reason as _termio_tymux_switch_job(): we are called from deep
+ * inside this terminal's own read handling, and win.c's tab creation
+ * must not run from within it. Unlike the plain hand-off, the terminal
+ * that received the escape is left untouched; a new tab is opened next
+ * to it already attached to the session. */
+static void
+_termio_tymux_newtab_job(void *data)
+{
+   Evas_Object *obj = data;
+   Termio *sd = evas_object_smart_data_get(obj);
+   const char *tymux_name;
+   TermSrvAttachMode mode;
+
+   if (!sd) return;
+   sd->tymux_newtab_job = NULL;
+   tymux_name = sd->tymux_newtab_pending;
+   if (!tymux_name) return;
+   sd->tymux_newtab_pending = NULL;
+   mode = sd->tymux_newtab_pending_mode;
+
+   main_new_tymux(obj, tymux_name, mode);
+   eina_stringshare_del(tymux_name);
+}
+
+/* Native new-tab hand-off: 'tymux attach --new-tab'/'tymux new', when run
+ * inside this terminal, ask Terminology to open a new tab attached to the
+ * session directly instead of switching this terminal. See tymux.c for
+ * the escape emitted. */
+static void
+_termio_tymux_newtab(Evas_Object *obj, Termio *sd, const char *tymux_name,
+                     TermSrvAttachMode mode)
+{
+   eina_stringshare_replace(&sd->tymux_newtab_pending, tymux_name);
+   sd->tymux_newtab_pending_mode = mode;
+   if (!sd->tymux_newtab_job)
+     sd->tymux_newtab_job = ecore_job_add(_termio_tymux_newtab_job, obj);
+}
 #endif
 
 static void
@@ -4550,27 +4591,34 @@ _smart_pty_command(void *data)
      return;
 
 #ifdef HAVE_TYMUX
-   /* at;NAME / ats;NAME / atr;NAME - native tymux hand-off, gated by
+   /* at;NAME / ats;NAME / atr;NAME - native tymux hand-off, and its
+    * atn;NAME / atns;NAME / atnr;NAME new-tab variants (open a new tab
+    * attached to NAME instead of switching this terminal), gated by
     * ty_escapes like every other private command family below (alpha,
     * images, popmedia, background, sendfile): untrusted output (a `cat`
     * of a file, an ssh MOTD, a CI log) must not be able to switch the
-    * terminal to a tymux session and SIGHUP its shell when the user has
-    * Terminology escapes turned off.
+    * terminal to a tymux session and SIGHUP its shell, nor open new tabs,
+    * when the user has Terminology escapes turned off.
     *
     * cur_cmd[0..1] == "at" also matches the pre-existing 'at[on/true/…]'
     * temporary-alpha command (see win.c _cb_command()), so only consume
     * the escape here when it actually parses as a hand-off (its argument
     * always has a ';' where an alpha value never does); anything else,
-    * including malformed hand-offs and the atn* new-tab family (not yet
-    * implemented), falls through to the normal handling below. */
+    * including malformed hand-offs, falls through to the normal handling
+    * below. */
    if (ty->cur_cmd[0] == 'a' && ty->cur_cmd[1] == 't')
      {
         const char *name;
         TermSrvAttachMode mode;
+        Eina_Bool new_tab;
 
-        if (termtymux_attach_escape_parse(&ty->cur_cmd[2], &name, &mode))
+        if (termtymux_attach_escape_parse(&ty->cur_cmd[2], &name, &mode,
+                                          &new_tab))
           {
-             _termio_tymux_switch(obj, sd, name, mode);
+             if (new_tab)
+               _termio_tymux_newtab(obj, sd, name, mode);
+             else
+               _termio_tymux_switch(obj, sd, name, mode);
              return;
           }
      }
@@ -5035,7 +5083,7 @@ Evas_Object *
 termio_add(Evas_Object *win, Config *config,
            const char *cmd, Eina_Bool login_shell, const char *cd,
            int w, int h, Term *term, const char *title,
-           const char *tymux_name)
+           const char *tymux_name, TermSrvAttachMode tymux_mode)
 {
    Evas *e;
    Evas_Object *obj, *g;
@@ -5044,6 +5092,7 @@ termio_add(Evas_Object *win, Config *config,
 
 #ifndef HAVE_TYMUX
    (void)tymux_name;
+   (void)tymux_mode;
 #endif
    EINA_SAFETY_ON_NULL_RETURN_VAL(win, NULL);
    e = evas_object_evas_get(win);
@@ -5093,7 +5142,7 @@ termio_add(Evas_Object *win, Config *config,
    if (tymux_name)
      {
         sd->tymux = termtymux_new(tymux_name, w, h, config,
-                                  TSRV_ATTACH_HIJACK, &sd->pty);
+                                  tymux_mode, &sd->pty);
         if (!sd->tymux)
           {
              ERR(_("Could not attach to tymux session '%s'"), tymux_name);

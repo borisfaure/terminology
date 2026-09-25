@@ -972,9 +972,42 @@ def main():
           result.stdout == b"\033}at;" + NAME3.encode() + b"\0",
           "hand-off: 'tymux new' also hands off the freshly created session")
 
+    # --new-tab: same variants, with an 'n' inserted right after "at".
+    result = subprocess.run([TYMUX, "attach", "--new-tab", NAME2],
+                            env=term_env, capture_output=True, timeout=10)
+    check(result.returncode == 0 and
+          result.stdout == b"\033}atn;" + NAME2.encode() + b"\0",
+          "hand-off: --new-tab emits the atn; variant")
+
+    result = subprocess.run(
+        [TYMUX, "attach", "--new-tab", "--readonly", NAME2],
+        env=term_env, capture_output=True, timeout=10)
+    check(result.stdout == b"\033}atnr;" + NAME2.encode() + b"\0",
+          "hand-off: --new-tab --readonly emits the atnr; variant")
+
+    result = subprocess.run(
+        [TYMUX, "attach", "--new-tab", "--shared", NAME2],
+        env=term_env, capture_output=True, timeout=10)
+    check(result.stdout == b"\033}atns;" + NAME2.encode() + b"\0",
+          "hand-off: --new-tab --shared emits the atns; variant")
+
+    # Outside Terminology, --new-tab cannot work (there is no tab to open
+    # into): it must fail loudly instead of silently proxying.
+    result = subprocess.run([TYMUX, "attach", "--new-tab", NAME2], env=ENV,
+                            capture_output=True, timeout=10)
+    check(result.returncode == 1 and result.stdout == b"" and
+          b"--new-tab" in result.stderr,
+          "--new-tab outside Terminology fails instead of proxying")
+
     # TYMUX_NO_NATIVE is the escape hatch: even with TERMINOLOGY set, the
-    # inline proxy runs as if nothing was set.
+    # inline proxy runs as if nothing was set. It also defeats --new-tab,
+    # which must then fail loudly rather than fall back to the proxy.
     noenv = dict(term_env, TYMUX_NO_NATIVE="1")
+    result = subprocess.run([TYMUX, "attach", "--new-tab", NAME2],
+                            env=noenv, capture_output=True, timeout=10)
+    check(result.returncode == 1 and b"--new-tab" in result.stderr,
+          "--new-tab with TYMUX_NO_NATIVE fails instead of proxying")
+
     forced = Client(["attach", NAME2], env=noenv)
     check(forced.expect("$ "), "hand-off: TYMUX_NO_NATIVE forces the proxy")
     forced.send("\x02d")

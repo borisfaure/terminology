@@ -198,6 +198,12 @@ Examples:
     with no `;` (e.g. `atoff`) is the alpha command above, not a hand-off;
     an unrecognized or malformed hand-off is ignored.
 
+  * `atn;[NAME]`, `atns;[NAME]`, `atnr;[NAME]`
+    native tymux new-tab hand-off: like `at;`/`ats;`/`atr;` above, but
+    opens a new tab already attached to `NAME` instead of replacing this
+    terminal's pty, which is left running whatever it was running (see
+    `tymux attach --new-tab` in `tymux(1)`).
+
   * `qs`
   query grid and font size. stdin will have written to it:
     `W;H;FW;FH\n`
