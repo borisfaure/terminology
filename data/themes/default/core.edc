@@ -104,5 +104,37 @@ group { name: "terminology/core";
             offscale;
          }
       }
+      ////////////////////////////////////////////////////////////////////
+      // dims the terminal while a tymux session running in it has been
+      // hijacked by another client (see termtymux.c's TSRV_MSG_PAUSE);
+      // mouse_events: 0 so it never steals clicks/selection from the
+      // content below it, and no text: this theme has no precedent for
+      // UI text drawn over the terminal content itself (unlike tab
+      // labels or popmedia, which are separate chrome), so an icon-less
+      // dim is the minimal, in-style way to say "not live".
+      part { name: "terminology.pause"; type: RECT;
+         mouse_events: 0;
+         description { state: "default" 0.0;
+            rel1.to: "terminology.content";
+            rel2.to: "terminology.content";
+            color: 0 0 0 0;
+         }
+         description { state: "visible" 0.0;
+            inherit: "default" 0.0;
+            color: 0 0 0 110;
+         }
+      }
+      program {
+         signal: "pause,on"; source: "terminology";
+         action: STATE_SET "visible" 0.0;
+         target: "terminology.pause";
+         transition: LINEAR 0.15;
+      }
+      program {
+         signal: "pause,off"; source: "terminology";
+         action: STATE_SET "default" 0.0;
+         target: "terminology.pause";
+         transition: LINEAR 0.15;
+      }
    }
 }

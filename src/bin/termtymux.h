@@ -28,6 +28,11 @@ struct _TermTymux
    size_t            frame_cells_cap; /* cells frame_cells holds */
    pid_t             shell_pid;   /* daemon-side shell pid, -1 if unknown */
    Eina_Bool         paused;      /* another client hijacked the session */
+   struct
+     {
+        void (*func) (void *data, Eina_Bool paused);
+        void *data;
+     } cb_pause;                  /* fires whenever ->paused changes */
 };
 
 /* Resize ty's screen buffers to frame->cols x frame->rows if they differ,
@@ -83,6 +88,10 @@ void termtymux_resize(TermTymux *ts, int cols, int rows);
 /* The daemon-side shell's pid (for /proc/<pid>/cwd), or -1 if unknown.
  * The shadow pty's own ty->pid is always -1: it has no local process. */
 pid_t termtymux_shell_pid_get(const TermTymux *ts);
+
+/* Whether another client currently holds the session (TSRV_MSG_PAUSE was
+ * received and no TSRV_MSG_RESUME followed yet). EINA_FALSE for ts == NULL. */
+Eina_Bool termtymux_paused_get(const TermTymux *ts);
 
 /* Parses the argument of Terminology's private native hand-off escape,
  * "\033}at<variant>;NAME\0", where arg points right after "at":
