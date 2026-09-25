@@ -34,9 +34,20 @@ _cb_client_connect(void *data EINA_UNUSED,
 }
 
 static Eina_Bool
-_cb_signal_exit(void *data EINA_UNUSED, int type EINA_UNUSED,
-                void *event EINA_UNUSED)
+_cb_signal_exit(void *data EINA_UNUSED, int type EINA_UNUSED, void *event)
 {
+   Ecore_Event_Signal_Exit *ev = event;
+   int exit_code = 128 + (ev ? ev->data.si_signo : SIGTERM);
+
+   /* Tell every attached client the session ended, the same way it would
+    * if the shell had exited on its own: without this a client only sees
+    * its socket close (EOF, no EXIT), indistinguishable from a detach.
+    * termd_tymux_free(), called after ecore_main_loop_begin() returns
+    * below, still gives each client's queue - this EXIT included - a
+    * bounded chance to reach the socket, and its termpty_free() still
+    * SIGHUPs (then escalates against) the shell exactly as it always does
+    * when this daemon shuts down. */
+   termd_tymux_signal_exit(_tymux, exit_code);
    ecore_main_loop_quit();
    return ECORE_CALLBACK_DONE;
 }

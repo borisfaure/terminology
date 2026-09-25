@@ -461,16 +461,34 @@ _cb_pty_bell(void *data)
    _broadcast(td, TSRV_MSG_BELL, NULL, 0);
 }
 
+/* Broadcasts TSRV_MSG_EXIT to every attached client, flushing first so
+ * they see the session's final screen; shared by _cb_pty_exited() (the
+ * shell exited on its own) and termd_tymux_signal_exit() (the daemon is
+ * being killed). */
 static void
-_cb_pty_exited(void *data)
+_exit_broadcast(TermDTymux *td, int exit_code)
 {
-   TermDTymux *td = data;
-   TermSrvMsgExit msg_exit = { .exit_code = td->pty->exit_code };
+   TermSrvMsgExit msg_exit = { .exit_code = exit_code };
 
    if (td->dirty)
      _flush_and_notify(td);
    _broadcast(td, TSRV_MSG_EXIT, &msg_exit, sizeof(msg_exit));
+}
+
+static void
+_cb_pty_exited(void *data)
+{
+   TermDTymux *td = data;
+
+   _exit_broadcast(td, td->pty->exit_code);
    ecore_main_loop_quit();
+}
+
+void
+termd_tymux_signal_exit(TermDTymux *td, int exit_code)
+{
+   if (!td) return;
+   _exit_broadcast(td, exit_code);
 }
 
 /* Where the chunk of a backlog entry that starts at from ends. An entry is

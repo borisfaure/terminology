@@ -306,6 +306,15 @@ def main():
     check(result.returncode == 0, "kill succeeds")
     for client in (a, readonly, shared):
         check(client.wait() is not None, "kill detaches every client")
+    # tymuxd now broadcasts TSRV_MSG_EXIT (see the raw-socket check further
+    # down) instead of just closing the socket, so the CLI proxy applies a
+    # real exit status instead of the 0 a plain EOF used to leave it with
+    # (_msg_handle() in tymux.c already applies whatever TSRV_MSG_EXIT
+    # carries to proxy.exit_code; nothing in tymux.c itself changed).
+    for client in (a, readonly, shared):
+        check(client.status == 128 + signal.SIGTERM,
+              "kill: the CLI proxy's exit status reflects the signal"
+              " (128+SIGTERM), not just 0 from a plain EOF")
     check(tymux("list").stdout == "", "list is empty after kill")
     check(not daemons(), "kill stops tymuxd")
     check(not os.path.exists(os.path.join(XDG, "terminology", "tymux",
@@ -1026,6 +1035,44 @@ def main():
 
     tymux("kill", NAME2)
     tymux("kill", NAME3)
+
+    # tymuxd broadcasts TSRV_MSG_EXIT to every attached client when it is
+    # killed (SIGTERM, as 'tymux kill' sends it), not only when the
+    # session's own shell exits: otherwise a client sees a plain EOF,
+    # indistinguishable from a detach, and a terminal created directly on
+    # the session (see man/tymux.1) would wrongly respawn a shell instead
+    # of closing. A raw socket is used since a native client's shadow pty
+    # is not available from this test; the CLI proxy's own reaction to the
+    # exit code this now carries is exercised above ("kill: the CLI
+    # proxy's exit status reflects the signal").
+    NAME8 = "z%d" % os.getpid()
+    e = Client(["new", NAME8])
+    check(e.expect("$ "), "kill-exit: new session shell prompt shown")
+    path8 = os.path.join(XDG, "terminology", "tymux", NAME8 + ".sock")
+    raw4 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    raw4.connect(path8)
+    raw4.send(struct.pack("=IIB", 1, 1, 2))  # ATTACH, readonly
+    msg, fds, _, _ = socket.recv_fds(raw4, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+          "kill-exit: ATTACHED is received")
+
+    result = tymux("kill", NAME8)
+    check(result.returncode == 0, "kill-exit: kill succeeds")
+
+    buf4 = bytearray()
+    got = recv_msg(raw4, buf4, timeout=5)
+    check(got is not None and got[0] == 9,
+          "kill-exit: a raw client sees TSRV_MSG_EXIT, not just EOF, when"
+          " tymuxd is killed")
+    if got is not None and got[0] == 9:
+        (code,) = struct.unpack_from("=i", got[1])
+        check(code == 128 + signal.SIGTERM,
+              "kill-exit: the exit code reflects the signal (128+SIGTERM,"
+              " got %d)" % code)
+    raw4.close()
+    check(e.wait() is not None, "kill-exit: the shell is hung up too")
 
 
 try:
