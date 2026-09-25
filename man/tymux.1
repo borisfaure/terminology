@@ -175,6 +175,23 @@ in its own key input, the same chord the inline proxy uses (see
 Ctrl+b followed by any other key, including a second Ctrl+b, is sent to the
 session untouched. Pasted or dropped text is never scanned for the chord,
 even if it contains a literal Ctrl+b: only an actual key press can detach.
+.PP
+Leaving the session, whether by that chord, by
+.BR "tymux kill" ,
+or because its shell exited, never closes a terminal that was switched into
+it from a local shell: a fresh shell replaces the session right there, in
+the directory the terminal was in at the time of the hand-off, the same way
+detaching in
+.B tmux
+returns you to your own shell. A terminal opened directly on a session
+(\fBterminology \-\-tymux\fP=\fINAME\fP, or a new tab from \fB\-\-new\-tab\fP)
+has no earlier local shell to return to: detaching still replaces it with a
+plain shell, so the window stays usable, but the session's own shell
+exiting (typing
+.B exit ,
+or
+.BR "tymux kill" )
+closes the terminal, like any other terminal whose shell exited.
 .SH BUGS
 A terminal a native hand-off (see \fBNATIVE HAND\-OFF\fP) attaches to has
 its own scrollback: the daemon streams every line as it scrolls off its
@@ -224,6 +241,13 @@ index in the daemon, not their target, so they cannot be followed.
 .PP
 The size of a session is capped at 1920 columns by 1280 rows in both
 modes: a larger terminal leaves the excess blank.
+.PP
+When tymuxd is killed, the message telling each attached client that the
+session ended is delivered best-effort: during shutdown every client's
+pending output gets one bounded chance to reach its socket. A client
+that misses it only sees its socket close, cannot distinguish that from
+a detach, and so treats the session as detached rather than ended, with
+the consequences described above for a terminal opened directly on one.
 .SH SEE ALSO
 .BR terminology (1)
 .SH AUTHOR

@@ -128,6 +128,14 @@ struct tag_Termio
    const char *tymux_newtab_pending; /* eina_stringshare; deferred new-tab target */
    TermSrvAttachMode tymux_newtab_pending_mode;
    Ecore_Job *tymux_newtab_job;
+   /* Set only while sd->tymux replaced a local shell (the escape hand-off,
+    * _termio_tymux_switch_job()): tymux_launch_cwd is that shell's cwd,
+    * snapshotted before its pty was freed, so leaving the session can
+    * start a fresh shell right back where the user was. Unset for a
+    * terminal created directly on a session (termio_add()'s tymux_name,
+    * or a new tab), which has no such shell to return to. */
+   Eina_Bool tymux_switched_in;
+   const char *tymux_launch_cwd; /* eina_stringshare */
 #endif
    Ecore_Animator *anim;
    Ecore_Timer *delayed_size_timer;

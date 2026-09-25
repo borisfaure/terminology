@@ -41,6 +41,7 @@ static Eina_List *terms = NULL;
 
 static void _smart_apply(Evas_Object *obj);
 static void _smart_size(Evas_Object *obj, int w, int h, Eina_Bool force);
+static void _termio_pty_cb_wire(Evas_Object *obj, Termio *sd);
 static void _smart_calculate(Evas_Object *obj);
 static Eina_Bool _mouse_in_selection(Termio *sd, int cx, int cy);
 
@@ -3976,6 +3977,7 @@ _smart_del(Evas_Object *obj)
    eina_stringshare_del(sd->tymux_pending);
    if (sd->tymux_newtab_job) ecore_job_del(sd->tymux_newtab_job);
    eina_stringshare_del(sd->tymux_newtab_pending);
+   eina_stringshare_del(sd->tymux_launch_cwd);
    if (sd->tymux) termtymux_free(sd->tymux); /* also frees sd->pty */
    else if (sd->pty) termpty_free(sd->pty);
 #else
@@ -4244,12 +4246,84 @@ _smart_pty_cancel_sel(void *data)
      }
 }
 
+#ifdef HAVE_TYMUX
+/* Replaces sd->tymux's shadow pty with a fresh local shell in the same
+ * Termio, instead of closing the terminal: called instead of term_close()
+ * from _smart_pty_exited() when leaving the session should keep the
+ * terminal around (see there for which cases those are). Reuses
+ * termio_add()'s own plain-pty creation and callback wiring
+ * (_termio_pty_cb_wire()) rather than duplicating it. */
+static void
+_termio_tymux_leave(Evas_Object *obj, Termio *sd)
+{
+   const char *cwd = sd->tymux_switched_in ? sd->tymux_launch_cwd : NULL;
+   Ecore_Window window_id = elm_win_window_id_get(sd->win);
+
+   /* termtymux_free() sends DETACH before closing the socket; on this
+    * path the send is redundant - the chord already sent it, or the
+    * daemon is gone or quitting without reading it - and its result is
+    * ignored either way. */
+   termtymux_free(sd->tymux); /* also frees the shadow pty */
+   sd->tymux = NULL;
+   sd->pty = NULL;
+
+   sd->pty = termpty_new(NULL, sd->config->login_shell, cwd,
+                         sd->grid.w, sd->grid.h, sd->font.chw, sd->font.chh,
+                         sd->config, NULL, window_id);
+   if (!sd->pty)
+     {
+        ERR(_("Could not allocate termpty"));
+        term_close(sd->win, sd->self, EINA_TRUE);
+        return;
+     }
+   _termio_pty_cb_wire(obj, sd);
+
+   eina_stringshare_replace(&sd->tymux_launch_cwd, NULL);
+   sd->tymux_switched_in = EINA_FALSE;
+
+   termio_remove_links(sd);
+   if (sd->have_sel)
+     {
+        eina_stringshare_del(sd->sel_str);
+        sd->sel_str = NULL;
+        termio_sel_set(sd, EINA_FALSE);
+        sd->have_sel = EINA_FALSE;
+     }
+   sd->scroll = 0;
+
+   term_tymux_pause_apply(obj); /* clears the pause overlay */
+   _smart_apply(obj);
+}
+#endif
+
 static void
 _smart_pty_exited(void *data)
 {
-   Termio *sd = evas_object_smart_data_get(data);
+   Evas_Object *obj = data;
+   Termio *sd = evas_object_smart_data_get(obj);
 
    EINA_SAFETY_ON_NULL_RETURN(sd);
+
+#ifdef HAVE_TYMUX
+   if (sd->tymux)
+     {
+        /* Detaching (our own native chord, tymux.c's, or the daemon going
+         * away) always leaves the terminal running with a fresh local
+         * shell, the same way tmux returns you to your shell on detach.
+         * When the session's own shell exits instead, a terminal switched
+         * in from a local shell (the escape hand-off) gets that shell
+         * back, in its original directory; one created directly on the
+         * session (termio_add()'s tymux_name, a new tab) has no such
+         * shell to return to, so it closes like any other terminal whose
+         * shell exited. */
+        if (termtymux_end_reason_get(sd->tymux) == TERMTYMUX_END_DETACHED ||
+            sd->tymux_switched_in)
+          {
+             _termio_tymux_leave(obj, sd);
+             return;
+          }
+     }
+#endif
 
    if (sd->event)
      {
@@ -4458,7 +4532,12 @@ _termio_tymux_switch_job(void *data)
    /* Only now drop the pty being replaced. If it is a plain shell (the
     * one that ran the 'tymux attach' helper which emitted this escape),
     * closing its pty master sends it SIGHUP like any other terminal exit;
-    * nothing needs to be kept alive for it. */
+    * nothing needs to be kept alive for it, beyond its cwd: leaving the
+    * session later starts a fresh shell right back where this one was
+    * (_termio_tymux_leave()). A hand-off straight from one session to
+    * another leaves that cwd, and tymux_switched_in, as they already are:
+    * this terminal's local shell, if it has one to go back to, is further
+    * back than the session being replaced. */
    if (sd->tymux)
      {
         termtymux_free(sd->tymux); /* also frees the old sd->pty */
@@ -4467,30 +4546,18 @@ _termio_tymux_switch_job(void *data)
      }
    else if (sd->pty)
      {
+        char cwd[PATH_MAX];
+
+        if (termio_cwd_get(obj, cwd, sizeof(cwd)))
+          eina_stringshare_replace(&sd->tymux_launch_cwd, cwd);
+        sd->tymux_switched_in = EINA_TRUE;
         termpty_free(sd->pty);
         sd->pty = NULL;
      }
 
    sd->pty = spty;
-   sd->pty->obj = obj;
    sd->tymux = tymux;
-
-   sd->pty->cb.change.func = _smart_pty_change;
-   sd->pty->cb.change.data = obj;
-   sd->pty->cb.set_title.func = _smart_pty_title;
-   sd->pty->cb.set_title.data = obj;
-   sd->pty->cb.set_icon.func = _smart_pty_icon;
-   sd->pty->cb.set_icon.data = obj;
-   sd->pty->cb.set_pointer.func = _smart_pty_pointer;
-   sd->pty->cb.set_pointer.data = obj;
-   sd->pty->cb.cancel_sel.func = _smart_pty_cancel_sel;
-   sd->pty->cb.cancel_sel.data = obj;
-   sd->pty->cb.exited.func = _smart_pty_exited;
-   sd->pty->cb.exited.data = obj;
-   sd->pty->cb.bell.func = _smart_pty_bell;
-   sd->pty->cb.bell.data = obj;
-   sd->pty->cb.command.func = _smart_pty_command;
-   sd->pty->cb.command.data = obj;
+   _termio_pty_cb_wire(obj, sd);
    sd->tymux->cb_pause.func = _termio_tymux_pause;
    sd->tymux->cb_pause.data = obj;
 
@@ -4949,6 +5016,37 @@ _smart_pty_command(void *data)
    evas_object_smart_callback_call(obj, "command", (void *)ty->cur_cmd);
 }
 
+/* Wires sd->pty's callbacks the same way for every pty termio ever owns:
+ * the one termio_add() starts with, one a tymux hand-off switches sd->pty
+ * to (_termio_tymux_switch_job()), and the local shell that replaces a
+ * tymux shadow pty when its session is detached or left
+ * (_termio_tymux_leave()). */
+static void
+_termio_pty_cb_wire(Evas_Object *obj, Termio *sd)
+{
+   sd->pty->obj = obj;
+   sd->pty->cb.change.func = _smart_pty_change;
+   sd->pty->cb.change.data = obj;
+   sd->pty->cb.set_title.func = _smart_pty_title;
+   sd->pty->cb.set_title.data = obj;
+   sd->pty->cb.set_icon.func = _smart_pty_icon;
+   sd->pty->cb.set_icon.data = obj;
+   sd->pty->cb.set_pointer.func = _smart_pty_pointer;
+   sd->pty->cb.set_pointer.data = obj;
+   sd->pty->cb.cancel_sel.func = _smart_pty_cancel_sel;
+   sd->pty->cb.cancel_sel.data = obj;
+   sd->pty->cb.exited.func = _smart_pty_exited;
+   sd->pty->cb.exited.data = obj;
+   sd->pty->cb.bell.func = _smart_pty_bell;
+   sd->pty->cb.bell.data = obj;
+   sd->pty->cb.command.func = _smart_pty_command;
+   sd->pty->cb.command.data = obj;
+   sd->pty->cb.progress.func = _smart_pty_progress;
+   sd->pty->cb.progress.data = obj;
+   sd->pty->cb.program_status.func = _smart_pty_program_status;
+   sd->pty->cb.program_status.data = obj;
+}
+
 static void
 _smart_cb_drag_enter(void *_data EINA_UNUSED, Evas_Object *_o EINA_UNUSED)
 {
@@ -5172,27 +5270,7 @@ termio_add(Evas_Object *win, Config *config,
         evas_object_del(obj);
         return NULL;
      }
-   sd->pty->obj = obj;
-   sd->pty->cb.change.func = _smart_pty_change;
-   sd->pty->cb.change.data = obj;
-   sd->pty->cb.set_title.func = _smart_pty_title;
-   sd->pty->cb.set_title.data = obj;
-   sd->pty->cb.set_icon.func = _smart_pty_icon;
-   sd->pty->cb.set_icon.data = obj;
-   sd->pty->cb.set_pointer.func = _smart_pty_pointer;
-   sd->pty->cb.set_pointer.data = obj;
-   sd->pty->cb.cancel_sel.func = _smart_pty_cancel_sel;
-   sd->pty->cb.cancel_sel.data = obj;
-   sd->pty->cb.exited.func = _smart_pty_exited;
-   sd->pty->cb.exited.data = obj;
-   sd->pty->cb.bell.func = _smart_pty_bell;
-   sd->pty->cb.bell.data = obj;
-   sd->pty->cb.command.func = _smart_pty_command;
-   sd->pty->cb.command.data = obj;
-   sd->pty->cb.progress.func = _smart_pty_progress;
-   sd->pty->cb.progress.data = obj;
-   sd->pty->cb.program_status.func = _smart_pty_program_status;
-   sd->pty->cb.program_status.data = obj;
+   _termio_pty_cb_wire(obj, sd);
    _smart_size(obj, w, h, EINA_TRUE);
    return obj;
 }

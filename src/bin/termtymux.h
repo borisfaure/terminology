@@ -16,6 +16,18 @@
 
 typedef struct _TermTymux TermTymux;
 
+/* Why the session stopped being mirrored, as far as the caller of
+ * termtymux_new()'s ty_out->cb.exited can tell: no TSRV_MSG_EXIT ever
+ * distinguishes "we asked to detach" from "the daemon went away", both of
+ * which look like the socket closing with nothing more to read; either way
+ * the session itself is assumed to still be running, unlike an actual
+ * exit. */
+typedef enum
+{
+   TERMTYMUX_END_DETACHED, /* our own chord, or the daemon/connection gone */
+   TERMTYMUX_END_EXITED    /* TSRV_MSG_EXIT: the session's shell exited */
+} TermTymuxEndReason;
+
 struct _TermTymux
 {
    int               sock_fd;
@@ -30,6 +42,7 @@ struct _TermTymux
    Eina_Bool         paused;      /* another client hijacked the session */
    TermSrvChord      chord;       /* native Ctrl+b d detach chord state */
    Eina_Binbuf      *chord_out;   /* reused across _write_hook() calls */
+   TermTymuxEndReason end_reason; /* valid once ty_out->cb.exited fires */
    struct
      {
         void (*func) (void *data, Eina_Bool paused);
@@ -94,6 +107,10 @@ pid_t termtymux_shell_pid_get(const TermTymux *ts);
 /* Whether another client currently holds the session (TSRV_MSG_PAUSE was
  * received and no TSRV_MSG_RESUME followed yet). EINA_FALSE for ts == NULL. */
 Eina_Bool termtymux_paused_get(const TermTymux *ts);
+
+/* Why ts's session stopped being mirrored, valid once its shadow pty's
+ * cb.exited fires. TERMTYMUX_END_DETACHED for ts == NULL. */
+TermTymuxEndReason termtymux_end_reason_get(const TermTymux *ts);
 
 /* Parses the argument of Terminology's private native hand-off escape,
  * "\033}at<variant>;NAME\0", where arg points right after "at":

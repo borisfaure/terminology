@@ -290,7 +290,8 @@ _write_hook(void *data, Termpty *ty, const char *input, int len)
           * client once it sees DETACH (termd_tymux.c
           * _client_msg_handle()) instead of answering, so the detach is
           * only complete once the socket closes: _cb_fd() then sees EOF
-          * and fires cb.exited. */
+          * and fires cb.exited with end_reason left at its default,
+          * TERMTYMUX_END_DETACHED. */
          if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_DETACH, NULL, 0) < 0)
            {
               /* Same reasoning as the FORWARD case below: the non-blocking
@@ -381,6 +382,7 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
         break;
       case TSRV_MSG_EXIT:
         ty->pid = -1;
+        ts->end_reason = TERMTYMUX_END_EXITED;
         if (size == sizeof(TermSrvMsgExit))
           ty->exit_code = ((TermSrvMsgExit *)payload)->exit_code;
         return EINA_TRUE;
@@ -606,6 +608,13 @@ termtymux_paused_get(const TermTymux *ts)
 {
    if (!ts) return EINA_FALSE;
    return ts->paused;
+}
+
+TermTymuxEndReason
+termtymux_end_reason_get(const TermTymux *ts)
+{
+   if (!ts) return TERMTYMUX_END_DETACHED;
+   return ts->end_reason;
 }
 
 /* arg is everything after "at" in ty->cur_cmd, which is also where the
@@ -1300,6 +1309,33 @@ tytest_termtymux_pause_callback(void)
    assert(ts.paused == EINA_FALSE);
    assert(record.calls == 2);
    assert(record.paused == EINA_FALSE);
+
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: termtymux_end_reason_get() reports TERMTYMUX_END_DETACHED for a
+ * NULL ts and for a ts whose session simply went away (the default), and
+ * _msg_handle() switches it to TERMTYMUX_END_EXITED on TSRV_MSG_EXIT,
+ * along with the pty's pid and exit code. */
+int
+tytest_termtymux_end_reason(void)
+{
+   Termpty *ty = _tt_test_pty_new(80, 24);
+   TermTymux ts = { .shadow_pty = ty, .sock_fd = -1 };
+   TermSrvMsgExit msg_exit = { .exit_code = 42 };
+
+   assert(ty);
+
+   assert(termtymux_end_reason_get(NULL) == TERMTYMUX_END_DETACHED);
+   assert(termtymux_end_reason_get(&ts) == TERMTYMUX_END_DETACHED);
+
+   assert(_msg_handle(&ts, TSRV_MSG_EXIT, &msg_exit,
+                      sizeof(msg_exit)) == EINA_TRUE);
+   assert(ts.end_reason == TERMTYMUX_END_EXITED);
+   assert(termtymux_end_reason_get(&ts) == TERMTYMUX_END_EXITED);
+   assert(ty->pid == -1);
+   assert(ty->exit_code == 42);
 
    termpty_free(ty);
    return 0;

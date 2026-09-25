@@ -224,8 +224,68 @@ def newtab_uses_real_geometry(root):
         kill_session_shell(shell_pid, log_path)
 
 
+def switched_in_terminal_survives_session_end(root):
+    """A terminal switched into a session via the hand-off escape gets a
+    fresh local shell when the session ends (daemon killed), instead of
+    closing like a terminal created directly on the session."""
+    run_dir = os.path.join(root, "run")
+    os.makedirs(run_dir)
+    name = "life%d" % os.getpid()
+    daemon_env = dict(os.environ, XDG_RUNTIME_DIR=run_dir, SHELL="/bin/sh")
+    daemon = subprocess.Popen([TYMUXD, name], env=daemon_env,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, start_new_session=True)
+    terminology = None
+    try:
+        socket_path = os.path.join(run_dir, "terminology", "tymux",
+                                   name + ".sock")
+        deadline = time.monotonic() + 5
+        while not os.path.exists(socket_path):
+            if daemon.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("tymuxd did not create its socket")
+            time.sleep(0.05)
+
+        env = terminology_env(root, run_dir, "lifecycle")
+        env.pop("ELM_ENGINE")
+        env["ELM_DISPLAY"] = "buffer"
+        # Switch the current terminal into the session (at; = hijack, same
+        # tab), then sleep to keep the original shell alive across the
+        # hand-off (it gets SIGHUP'd once the switch completes).
+        command = r"printf '\033}at;%s\000'; sleep 30" % name
+        terminology = start_terminology(env, command)
+
+        # Wait for the hand-off to complete: the daemon sees the client
+        # attach and the original shell is SIGHUP'd.
+        time.sleep(2)
+        if terminology.poll() is not None:
+            stderr = terminology.stderr.read()
+            raise RuntimeError(
+                "Terminology exited during hand-off (rc=%d)\n%s" %
+                (terminology.returncode, stderr.decode(errors="replace")))
+
+        # Kill the daemon: it broadcasts TSRV_MSG_EXIT before quitting, so
+        # the client sees end_reason == TERMTYMUX_END_EXITED. A switched-in
+        # terminal must replace the session with a fresh shell, not close.
+        daemon.terminate()
+        daemon.wait(timeout=5)
+
+        time.sleep(2)
+        if terminology.poll() is not None:
+            stderr = terminology.stderr.read()
+            raise RuntimeError(
+                "Terminology exited after session end (rc=%d); a "
+                "switched-in terminal should stay alive with a fresh "
+                "shell\n%s" %
+                (terminology.returncode, stderr.decode(errors="replace")))
+    finally:
+        if terminology is not None:
+            stop_process(terminology)
+        stop_process(daemon)
+
+
 def main():
-    tests = [attach_failure_preserves_source, newtab_uses_real_geometry]
+    tests = [attach_failure_preserves_source, newtab_uses_real_geometry,
+             switched_in_terminal_survives_session_end]
     failures = 0
     for test in tests:
         root = tempfile.mkdtemp(prefix="terminology-newtab-ui-")
