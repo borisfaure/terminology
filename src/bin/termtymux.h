@@ -28,6 +28,8 @@ struct _TermTymux
    size_t            frame_cells_cap; /* cells frame_cells holds */
    pid_t             shell_pid;   /* daemon-side shell pid, -1 if unknown */
    Eina_Bool         paused;      /* another client hijacked the session */
+   TermSrvChord      chord;       /* native Ctrl+b d detach chord state */
+   Eina_Binbuf      *chord_out;   /* reused across _write_hook() calls */
    struct
      {
         void (*func) (void *data, Eina_Bool paused);

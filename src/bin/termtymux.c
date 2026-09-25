@@ -218,26 +218,109 @@ _write_chunk_send(void *data, const char *buf, int len)
    return EINA_TRUE;
 }
 
+typedef enum
+{
+   TERMTYMUX_INPUT_FORWARD, /* write the bytes to the session */
+   TERMTYMUX_INPUT_DROP,    /* another client hijacked the session */
+   TERMTYMUX_INPUT_DETACH   /* the chord completed */
+} TermTymuxInputAction;
+
+/* The decision between forwarding, dropping and detaching, as a pure
+ * function of whether the chord just completed and whether the session is
+ * currently hijacked by another client (ts->paused), so it can be unit
+ * tested without a socket or a Termpty. The chord always wins over a
+ * pause: Ctrl+b d must detach a hijacked native terminal exactly as it
+ * does tymux.c's proxy (_input_handle() there runs the same filter before
+ * checking ->paused); only ordinary forwarded input is dropped while
+ * paused. */
+static TermTymuxInputAction
+_input_action_get(Eina_Bool paused, Eina_Bool chord_done)
+{
+   if (chord_done) return TERMTYMUX_INPUT_DETACH;
+   if (paused) return TERMTYMUX_INPUT_DROP;
+   return TERMTYMUX_INPUT_FORWARD;
+}
+
+/* The core of _write_hook(), pure other than mutating *chord and appending
+ * to out: decides what to forward for one termpty_write() of input/len and
+ * whether the detach chord completed, independent of ts->paused
+ * (_input_action_get() layers that on top) and of any socket or Termpty,
+ * so it is directly unit testable. out is an Eina_Binbuf the caller resets
+ * before the call.
+ *
+ * paste_active input is never run through termsrv_chord_filter(): a held
+ * Ctrl+b was actually typed and still has to reach the application, but
+ * nothing in a paste can complete "Ctrl+b d" (see termpty.h paste_active),
+ * so it is flushed on its own, ahead of the paste, with
+ * termsrv_chord_flush() instead - never left pending across it, and never
+ * scanning the pasted bytes themselves. Returns EINA_TRUE (the chord
+ * completed) only for non-paste input; paste never detaches. */
 static Eina_Bool
-_write_hook(void *data, Termpty *ty EINA_UNUSED, const char *input, int len)
+_input_filter(TermSrvChord *chord, Eina_Bool paste_active,
+             const char *input, int len, Eina_Binbuf *out)
+{
+   if (paste_active)
+     {
+        termsrv_chord_flush(chord, out);
+        if (len > 0) eina_binbuf_append_length(out, (const unsigned char *)input,
+                                               (size_t)len);
+        return EINA_FALSE;
+     }
+   return termsrv_chord_filter(chord, input, len, out);
+}
+
+static Eina_Bool
+_write_hook(void *data, Termpty *ty, const char *input, int len)
 {
    TermTymux *ts = data;
+   Eina_Bool chord_done;
 
-   /* Another client hijacked the session: drop input instead of queueing
-    * it, as tymux.c does while paused. termio shows the pause overlay
-    * (cb_pause, wired in termio.c), the frames the daemon still sends
-    * keep being shown underneath it. */
-   if (ts->paused) return EINA_TRUE;
+   eina_binbuf_reset(ts->chord_out);
 
-   if (!termtymux_input_chunks_send(input, len, _write_chunk_send, ts))
+   /* ty->paste_active is set by termio.c around a paste or drop, the only
+    * other source of a termpty_write() on this pty. */
+   chord_done = _input_filter(&ts->chord, ty->paste_active, input, len,
+                              ts->chord_out);
+
+   switch (_input_action_get(ts->paused, chord_done))
      {
-        /* The socket is non-blocking and the send failed, possibly after
-         * writing part of the message, so the stream is out of step (see
-         * termsrv_msg_send()). Hang up instead of dropping the input: the
-         * fd handler then reads the end of file and fires cb.exited, and
-         * the terminal detaches. */
-        WRN("termtymux: send INPUT: %s", strerror(errno));
-        shutdown(ts->sock_fd, SHUT_RDWR);
+      case TERMTYMUX_INPUT_DETACH:
+         /* Matches tymux.c's _detach(): whatever preceded the chord within
+          * this same call is not forwarded either. The daemon drops this
+          * client once it sees DETACH (termd_tymux.c
+          * _client_msg_handle()) instead of answering, so the detach is
+          * only complete once the socket closes: _cb_fd() then sees EOF
+          * and fires cb.exited. */
+         if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_DETACH, NULL, 0) < 0)
+           {
+              /* Same reasoning as the FORWARD case below: the non-blocking
+               * send failed, so the stream is out of step. Hang up so the
+               * fd handler sees EOF and fires cb.exited rather than leaving
+               * the user stuck in a session with no way to detach. */
+              WRN("termtymux: send DETACH: %s", strerror(errno));
+              shutdown(ts->sock_fd, SHUT_RDWR);
+           }
+         break;
+      case TERMTYMUX_INPUT_DROP:
+         /* termio shows the pause overlay (cb_pause, wired in termio.c);
+          * the frames the daemon still sends keep being shown underneath
+          * it. */
+         break;
+      case TERMTYMUX_INPUT_FORWARD:
+         if (!termtymux_input_chunks_send(
+                (const char *)eina_binbuf_string_get(ts->chord_out),
+                (int)eina_binbuf_length_get(ts->chord_out),
+                _write_chunk_send, ts))
+           {
+              /* The socket is non-blocking and the send failed, possibly
+               * after writing part of the message, so the stream is out of
+               * step (see termsrv_msg_send()). Hang up instead of dropping
+               * the input: the fd handler then reads the end of file and
+               * fires cb.exited, and the terminal detaches. */
+              WRN("termtymux: send INPUT: %s", strerror(errno));
+              shutdown(ts->sock_fd, SHUT_RDWR);
+           }
+         break;
      }
    return EINA_TRUE;
 }
@@ -452,6 +535,15 @@ termtymux_new(const char *name, int cols, int rows, Config *config,
         close(sock);
         return NULL;
      }
+   ts->chord_out = eina_binbuf_new();
+   if (!ts->chord_out)
+     {
+        free(ts);
+        termpty_free(ty);
+        munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
+        close(sock);
+        return NULL;
+     }
    ts->sock_fd = sock;
    ts->shm = shm;
    ts->shadow_pty = ty;
@@ -467,6 +559,7 @@ termtymux_new(const char *name, int cols, int rows, Config *config,
                                            _cb_fd, ts, NULL, NULL);
    if (!ts->handler)
      {
+        eina_binbuf_free(ts->chord_out);
         free(ts);
         termpty_free(ty);
         munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
@@ -496,6 +589,7 @@ termtymux_free(TermTymux *ts)
    if (ts->shm) munmap(ts->shm, TERMSRV_SHM_TOTAL_SIZE);
    termsrv_reader_clear(&ts->reader);
    free(ts->frame_cells);
+   eina_binbuf_free(ts->chord_out);
    if (ts->shadow_pty) termpty_free(ts->shadow_pty);
    free(ts);
 }
@@ -576,6 +670,91 @@ static Termpty *
 _tt_test_pty_new(int w, int h)
 {
    return _shadow_pty_new(w, h, NULL);
+}
+
+/* Test: _input_action_get() detaches whenever the chord completed,
+ * regardless of ->paused, and only drops ordinary input while paused. */
+int
+tytest_termtymux_input_action_get(void)
+{
+   assert(_input_action_get(EINA_FALSE, EINA_FALSE) == TERMTYMUX_INPUT_FORWARD);
+   assert(_input_action_get(EINA_TRUE, EINA_FALSE) == TERMTYMUX_INPUT_DROP);
+   assert(_input_action_get(EINA_FALSE, EINA_TRUE) == TERMTYMUX_INPUT_DETACH);
+   assert(_input_action_get(EINA_TRUE, EINA_TRUE) == TERMTYMUX_INPUT_DETACH);
+
+   return 0;
+}
+
+/* Longer than any single key press, so the test covers writes of any
+ * length rather than only typed keys. */
+#define _CHORD_TEST_LONG_MAX 64
+
+/* Test: _input_filter() resolves a Ctrl+b held from an earlier call
+ * whatever comes next: a long typed write, which it precedes or completes
+ * the chord with, or a paste, ahead of which it is forwarded. It is never
+ * lost nor left pending. */
+int
+tytest_termtymux_input_filter_long(void)
+{
+   TermSrvChord chord;
+   Eina_Binbuf *out = eina_binbuf_new();
+   char big_in[_CHORD_TEST_LONG_MAX + 20];
+   int i;
+
+   assert(out);
+   for (i = 0; i < (int)sizeof(big_in); i++) big_in[i] = 'a' + (i % 26);
+
+   /* pending Ctrl+b, then a long typed write not starting with 'd': the
+    * held byte is released ahead of the whole write, state cleared */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(_input_filter(&chord, EINA_FALSE, "\x02", 1, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 0 && chord.prefix_pending);
+   assert(_input_filter(&chord, EINA_FALSE, big_in, (int)sizeof(big_in),
+                        out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == (size_t)sizeof(big_in) + 1);
+   assert(((const unsigned char *)eina_binbuf_string_get(out))[0] ==
+          TERMSRV_CHORD_PREFIX);
+   assert(!memcmp((const char *)eina_binbuf_string_get(out) + 1,
+                  big_in, sizeof(big_in)));
+   assert(!chord.prefix_pending);
+
+   /* pending Ctrl+b, then a long typed write starting with 'd': detaches,
+    * consistent with a short write doing the same */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(_input_filter(&chord, EINA_FALSE, "\x02", 1, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 0 && chord.prefix_pending);
+   big_in[0] = 'd';
+   eina_binbuf_reset(out);
+   assert(_input_filter(&chord, EINA_FALSE, big_in, (int)sizeof(big_in),
+                        out) == EINA_TRUE);
+   assert(eina_binbuf_length_get(out) == 0);
+   assert(!chord.prefix_pending);
+
+   /* pending Ctrl+b, then a paste: the held byte is forwarded ahead of the
+    * paste (never scanned as part of it), state cleared, so a later 'd'
+    * does not spuriously detach */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(_input_filter(&chord, EINA_FALSE, "\x02", 1, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 0 && chord.prefix_pending);
+   big_in[0] = 'a';
+   assert(_input_filter(&chord, EINA_TRUE, big_in, (int)sizeof(big_in),
+                        out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == (size_t)sizeof(big_in) + 1);
+   assert(((const unsigned char *)eina_binbuf_string_get(out))[0] ==
+          TERMSRV_CHORD_PREFIX);
+   assert(!memcmp((const char *)eina_binbuf_string_get(out) + 1,
+                  big_in, sizeof(big_in)));
+   assert(!chord.prefix_pending);
+   eina_binbuf_reset(out);
+   assert(_input_filter(&chord, EINA_FALSE, "d", 1, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 1 &&
+          ((const char *)eina_binbuf_string_get(out))[0] == 'd');
+
+   eina_binbuf_free(out);
+   return 0;
 }
 
 /* Test: termtymux_frame_apply() copies cells and cursor for a frame with
@@ -1008,6 +1187,8 @@ tytest_termtymux_write_hook_shutdown(void)
    assert(ts);
    ts->sock_fd = sv[0];
    ts->shadow_pty = ty;
+   ts->chord_out = eina_binbuf_new();
+   assert(ts->chord_out);
    termpty_write_hook_set(ty, _write_hook, ts);
 
    /* fill the socket buffer so the next send fails with EAGAIN */
@@ -1031,6 +1212,7 @@ tytest_termtymux_write_hook_shutdown(void)
 
    close(sv[1]);
    termsrv_reader_clear(&ts->reader);
+   eina_binbuf_free(ts->chord_out);
    termpty_free(ty);
    free(ts);
    return 0;
@@ -1120,6 +1302,59 @@ tytest_termtymux_pause_callback(void)
    assert(record.paused == EINA_FALSE);
 
    termpty_free(ty);
+   return 0;
+}
+
+/* Test: when the non-blocking socket cannot take the DETACH message, the
+ * write hook shuts the socket down instead of leaving the user stuck in
+ * the session. Same reasoning as tytest_termtymux_write_hook_shutdown()
+ * for the INPUT path: a failed send may have written part of the message,
+ * so hanging up lets the fd handler read EOF and fire cb.exited. */
+int
+tytest_termtymux_write_hook_detach_shutdown(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   int sv[2];
+   char buf[65536], rbuf[4096];
+   ssize_t n;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   ty = _tt_test_pty_new(80, 24);
+   assert(ty);
+   ts = calloc(1, sizeof(*ts));
+   assert(ts);
+   ts->sock_fd = sv[0];
+   ts->shadow_pty = ty;
+   ts->chord_out = eina_binbuf_new();
+   assert(ts->chord_out);
+   termpty_write_hook_set(ty, _write_hook, ts);
+
+   /* fill the socket buffer so the next send fails with EAGAIN */
+   assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+   do
+     n = send(sv[0], buf, sizeof(buf), MSG_NOSIGNAL);
+   while (n > 0);
+   assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+   /* Ctrl+b d completes the chord in a single write */
+   termpty_write(ty, "\x02" "d", 2);
+   /* the input was consumed by the hook, not queued for a pty fd */
+   assert(ty->write_buffer.len == 0);
+
+   /* the hook shut the socket down: the peer reads what was buffered,
+    * then end of file */
+   assert(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+   do
+     n = recv(sv[1], rbuf, sizeof(rbuf), 0);
+   while (n > 0);
+   assert(n == 0);
+
+   close(sv[1]);
+   termsrv_reader_clear(&ts->reader);
+   eina_binbuf_free(ts->chord_out);
+   termpty_free(ty);
+   free(ts);
    return 0;
 }
 

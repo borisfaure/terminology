@@ -154,6 +154,9 @@ int tytest_termtymux_write_hook_shutdown(void);
 int tytest_termtymux_resume_resends_size(void);
 int tytest_termtymux_pause_callback(void);
 int tytest_backlog_flush_reentrant(void);
+int tytest_termtymux_input_action_get(void);
+int tytest_termtymux_input_filter_long(void);
+int tytest_termtymux_write_hook_detach_shutdown(void);
 #endif
 
 #endif

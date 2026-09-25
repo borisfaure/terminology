@@ -324,6 +324,11 @@ struct tag_Termpty
    unsigned int mouse_mode : 3;
    unsigned int mouse_ext  : 2;
    unsigned int bracketed_paste : 1;
+   /* Set by termio.c around a termpty_write() carrying pasted or dropped
+    * text, so a tymux write hook can tell that input apart from a single
+    * typed key: the native detach chord (Ctrl+b d) must not fire from
+    * text a paste happens to contain. */
+   unsigned int paste_active : 1;
    unsigned int decoding_error : 1;
    unsigned int focus_reporting : 1;
    unsigned int color_scheme_reporting : 1;

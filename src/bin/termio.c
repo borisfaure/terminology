@@ -1592,7 +1592,11 @@ _getsel_cb(void *data,
    if (ev->format == ELM_SEL_FORMAT_TEXT)
      {
         if (ev->len > 0)
-          termpty_paste_write(sd->pty, ev->data, (int)ev->len);
+          {
+             sd->pty->paste_active = 1;
+             termpty_paste_write(sd->pty, ev->data, (int)ev->len);
+             sd->pty->paste_active = 0;
+          }
      }
    else
      {
@@ -4979,6 +4983,10 @@ _smart_cb_drop(void *data,
    if (ev->action != ELM_XDND_ACTION_COPY)
      return EINA_TRUE;
 
+   /* Set for the whole drop, like the selection-paste path in _getsel_cb():
+    * a tymux write hook must not mistake dropped text for typed keys. */
+   sd->pty->paste_active = 1;
+
    if (strchr(ev->data, '\n'))
      {
         char *buf = alloca(strlen(ev->data) + 1);
@@ -5058,6 +5066,7 @@ _smart_cb_drop(void *data,
                termpty_write(sd->pty, "\x1b[201~", sizeof("\x1b[201~") - 1);
           }
      }
+   sd->pty->paste_active = 0;
    return EINA_TRUE;
 }
 

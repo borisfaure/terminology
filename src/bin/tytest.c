@@ -196,6 +196,9 @@ static struct {
        { "termtymux_resume_resends_size", tytest_termtymux_resume_resends_size},
        { "termtymux_pause_callback", tytest_termtymux_pause_callback},
        { "backlog_flush_reentrant", tytest_backlog_flush_reentrant},
+       { "termtymux_input_action_get", tytest_termtymux_input_action_get},
+       { "termtymux_input_filter_long", tytest_termtymux_input_filter_long},
+       { "termtymux_write_hook_detach_shutdown", tytest_termtymux_write_hook_detach_shutdown},
 #endif
        { NULL, NULL},
 };

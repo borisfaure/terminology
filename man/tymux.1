@@ -167,6 +167,14 @@ Terminology window, which then switches to a
 .I local
 tymux session of the same name \(en not the remote one the command was
 meant to operate on. \fBTYMUX_NO_NATIVE\fP avoids this.
+.PP
+A natively attached terminal recognizes
+.B Ctrl+b d
+in its own key input, the same chord the inline proxy uses (see
+.BR KEYS );
+Ctrl+b followed by any other key, including a second Ctrl+b, is sent to the
+session untouched. Pasted or dropped text is never scanned for the chord,
+even if it contains a literal Ctrl+b: only an actual key press can detach.
 .SH BUGS
 A terminal a native hand-off (see \fBNATIVE HAND\-OFF\fP) attaches to has
 its own scrollback: the daemon streams every line as it scrolls off its
