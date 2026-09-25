@@ -176,6 +176,7 @@ static struct {
        { "termtymux_frame_apply_invalid", tytest_termtymux_frame_apply_invalid},
        { "termtymux_modes_apply", tytest_termtymux_modes_apply},
        { "termtymux_input_chunks_send", tytest_termtymux_input_chunks_send},
+       { "termtymux_attach_escape_parse", tytest_termtymux_attach_escape_parse},
 #endif
        { NULL, NULL},
 };

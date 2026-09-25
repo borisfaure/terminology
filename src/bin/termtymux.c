@@ -432,6 +432,34 @@ termtymux_shell_pid_get(const TermTymux *ts)
    return ts->shell_pid;
 }
 
+/* arg is everything after "at" in ty->cur_cmd, which is also where the
+ * pre-existing 'at[on/true/yes/off/false/no]' temporary-alpha command
+ * (win.c _cb_command(), values "on"/"true"/"yes"/"off"/"false"/"no")
+ * lives: none of those values contain ';', so requiring one right after
+ * the optional 's'/'r' variant letter is what tells the two apart. Do
+ * not relax this without checking that set of alpha values first. */
+Eina_Bool
+termtymux_attach_escape_parse(const char *arg, const char **name,
+                              TermSrvAttachMode *mode)
+{
+   TermSrvAttachMode m = TSRV_ATTACH_HIJACK;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(arg, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(name, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(mode, EINA_FALSE);
+
+   if (*arg == 's') { m = TSRV_ATTACH_SHARED; arg++; }
+   else if (*arg == 'r') { m = TSRV_ATTACH_READONLY; arg++; }
+
+   if (*arg != ';') return EINA_FALSE;
+   arg++;
+   if (termsrv_name_check(arg) < 0) return EINA_FALSE;
+
+   *name = arg;
+   *mode = m;
+   return EINA_TRUE;
+}
+
 void
 termtymux_resize(TermTymux *ts, int cols, int rows)
 {
@@ -668,6 +696,50 @@ tytest_termtymux_input_chunks_send(void)
    assert(rec.count == 1);
 
    free(big);
+   return 0;
+}
+
+/* Test: the "at"/"ats"/"atr" hand-off escape argument parses to the right
+ * name and mode, and malformed or invalid variants are rejected. */
+int
+tytest_termtymux_attach_escape_parse(void)
+{
+   const char *name;
+   TermSrvAttachMode mode;
+
+   assert(termtymux_attach_escape_parse(";work", &name, &mode));
+   assert(!strcmp(name, "work"));
+   assert(mode == TSRV_ATTACH_HIJACK);
+
+   assert(termtymux_attach_escape_parse("s;work", &name, &mode));
+   assert(!strcmp(name, "work"));
+   assert(mode == TSRV_ATTACH_SHARED);
+
+   assert(termtymux_attach_escape_parse("r;work", &name, &mode));
+   assert(!strcmp(name, "work"));
+   assert(mode == TSRV_ATTACH_READONLY);
+
+   /* missing ';' */
+   assert(!termtymux_attach_escape_parse("work", &name, &mode));
+   /* empty name */
+   assert(!termtymux_attach_escape_parse(";", &name, &mode));
+   /* unknown variant letter */
+   assert(!termtymux_attach_escape_parse("x;work", &name, &mode));
+   /* invalid name (path traversal) */
+   assert(!termtymux_attach_escape_parse(";../x", &name, &mode));
+
+   /* the pre-existing 'at[on/true/yes/off/false/no]' alpha command (see
+    * win.c _cb_command()) must never be taken for a hand-off: none of its
+    * values contain ';' */
+   assert(!termtymux_attach_escape_parse("on", &name, &mode));
+   assert(!termtymux_attach_escape_parse("true", &name, &mode));
+   assert(!termtymux_attach_escape_parse("yes", &name, &mode));
+   assert(!termtymux_attach_escape_parse("off", &name, &mode));
+   assert(!termtymux_attach_escape_parse("false", &name, &mode));
+   assert(!termtymux_attach_escape_parse("no", &name, &mode));
+   /* a bare numeric alpha value, e.g. from a future extension */
+   assert(!termtymux_attach_escape_parse("128", &name, &mode));
+
    return 0;
 }
 
