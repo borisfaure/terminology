@@ -4387,8 +4387,31 @@ _handle_query_esc(Termio *sd)
      }
 }
 
+Eina_Bool
+termio_tymux_paused_get(const Evas_Object *obj)
+{
+#ifdef HAVE_TYMUX
+   Termio *sd = evas_object_smart_data_get(obj);
+
+   if (!sd) return EINA_FALSE;
+   return termtymux_paused_get(sd->tymux);
+#else
+   (void)obj;
+   return EINA_FALSE;
+#endif
+}
+
 #ifdef HAVE_TYMUX
 static void _smart_pty_command(void *data);
+
+/* Fired by termtymux.c whenever another client hijacks or releases the
+ * session: shows or clears the pause overlay on the terminal's core edje
+ * object (see term_tymux_pause_apply(), win.c). data is the termio obj. */
+static void
+_termio_tymux_pause(void *data, Eina_Bool paused EINA_UNUSED)
+{
+   term_tymux_pause_apply(data);
+}
 
 /* Deferred tymux hand-off, run on the next main loop iteration so we are
  * not still inside the read handler of the pty we are about to free
@@ -4462,6 +4485,8 @@ _termio_tymux_switch_job(void *data)
    sd->pty->cb.bell.data = obj;
    sd->pty->cb.command.func = _smart_pty_command;
    sd->pty->cb.command.data = obj;
+   sd->tymux->cb_pause.func = _termio_tymux_pause;
+   sd->tymux->cb_pause.data = obj;
 
    /* The old pty's view-layer state (link hover, selection, scroll
     * position) does not belong to the new one. termio_remove_links() is
@@ -4482,6 +4507,7 @@ _termio_tymux_switch_job(void *data)
    sd->scroll = 0;
 
    termtymux_resize(tymux, sd->grid.w, sd->grid.h);
+   term_tymux_pause_apply(obj);
    _smart_apply(obj);
 }
 
@@ -5074,6 +5100,8 @@ termio_add(Evas_Object *win, Config *config,
              evas_object_del(obj);
              return NULL;
           }
+        sd->tymux->cb_pause.func = _termio_tymux_pause;
+        sd->tymux->cb_pause.data = obj;
      }
    else
 #endif

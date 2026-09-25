@@ -16,6 +16,11 @@
 Evas_Object *termio_add(Evas_Object *parent, Config *config, const char *cmd,
                         Eina_Bool login_shell, const char *cd, int w, int h,
                         Term *term, const char *title, const char *tymux_name);
+/* Whether obj's pty is a tymux shadow pty currently hijacked by another
+ * client. Always EINA_FALSE for a normal terminal or when built without
+ * HAVE_TYMUX. */
+Eina_Bool termio_tymux_paused_get(const Evas_Object *obj);
+
 Termio *termio_get_from_obj(Evas_Object *obj);
 void         termio_win_set(Evas_Object *obj, Evas_Object *win);
 void         termio_theme_set(Evas_Object *obj, Evas_Object *theme);

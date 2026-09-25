@@ -27,9 +27,11 @@ untouched: any terminal can attach to it again later.
 .PP
 Several terminals can be attached at the same time.
 By default, the last one to attach takes over: the terminal previously in
-control shows
+control shows it is paused until the new one detaches \(en the inline proxy
+prints
 .B PAUSED
-until the new one detaches.
+where the shell's screen was, and a terminal that took the session over
+natively (see \fBNATIVE HAND\-OFF\fP) dims it instead.
 .PP
 The size of the terminal in control is the size of the shell's screen.
 .PP

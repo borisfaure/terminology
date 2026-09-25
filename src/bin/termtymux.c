@@ -224,8 +224,9 @@ _write_hook(void *data, Termpty *ty EINA_UNUSED, const char *input, int len)
    TermTymux *ts = data;
 
    /* Another client hijacked the session: drop input instead of queueing
-    * it, as tymux.c does while paused; the frames the daemon still sends
-    * keep being shown. */
+    * it, as tymux.c does while paused. termio shows the pause overlay
+    * (cb_pause, wired in termio.c), the frames the daemon still sends
+    * keep being shown underneath it. */
    if (ts->paused) return EINA_TRUE;
 
    if (!termtymux_input_chunks_send(input, len, _write_chunk_send, ts))
@@ -302,12 +303,14 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
         return EINA_TRUE;
       case TSRV_MSG_PAUSE:
         ts->paused = EINA_TRUE;
+        if (ts->cb_pause.func) ts->cb_pause.func(ts->cb_pause.data, EINA_TRUE);
         break;
       case TSRV_MSG_RESUME:
         ts->paused = EINA_FALSE;
         /* the client that took over may have left the session at another
          * size: give ours back, as the inline proxy does on RESUME */
         termtymux_resize(ts, ty->w, ty->h);
+        if (ts->cb_pause.func) ts->cb_pause.func(ts->cb_pause.data, EINA_FALSE);
         break;
       default:
         break;
@@ -502,6 +505,13 @@ termtymux_shell_pid_get(const TermTymux *ts)
 {
    if (!ts) return -1;
    return ts->shell_pid;
+}
+
+Eina_Bool
+termtymux_paused_get(const TermTymux *ts)
+{
+   if (!ts) return EINA_FALSE;
+   return ts->paused;
 }
 
 /* arg is everything after "at" in ty->cur_cmd, which is also where the

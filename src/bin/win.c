@@ -7578,6 +7578,24 @@ _cb_tab_next(void *data,
 }
 
 
+/* Shows or clears the "pause,on"/"pause,off" overlay on termio's
+ * terminology/core edje object (data/themes/default/core.edc) to match
+ * whether its tymux session is currently hijacked by another client.
+ * Called from termio.c's pause/resume callback and from _term_bg_config()
+ * so the overlay survives a theme or config reload, which replaces
+ * term->core's edje object and so loses any signal state it held. */
+void
+term_tymux_pause_apply(Evas_Object *termio)
+{
+   Term *term = evas_object_data_get(termio, "term");
+
+   if (!term || !term->core) return;
+   if (termio_tymux_paused_get(termio))
+     elm_layout_signal_emit(term->core, "pause,on", "terminology");
+   else
+     elm_layout_signal_emit(term->core, "pause,off", "terminology");
+}
+
 static void
 _term_bg_config(Term *term)
 {
@@ -7656,6 +7674,7 @@ _term_bg_config(Term *term)
              break;
           }
      }
+   term_tymux_pause_apply(term->termio);
 
    DBG("is focused? tc:%p", term->container);
    if (term_is_focused(term) && (_win_is_focused(term->wn)))

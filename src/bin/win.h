@@ -19,6 +19,10 @@ Eina_Bool term_selection_read_ask(Term *term);
 void term_miniview_hide(Term *term);
 Eina_Bool term_tab_go(Term *term, int tnum);
 
+/* Shows or clears the tymux pause overlay on termio's terminal core edje
+ * object according to termio_tymux_paused_get(termio); see win.c. */
+void term_tymux_pause_apply(Evas_Object *termio);
+
 void split_horizontally(Evas_Object *term, const char *cmd);
 void split_vertically(Evas_Object *term, const char *cmd);
 
