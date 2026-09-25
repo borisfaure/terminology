@@ -200,6 +200,7 @@ static struct {
        { "termtymux_input_filter_long", tytest_termtymux_input_filter_long},
        { "termtymux_end_reason", tytest_termtymux_end_reason},
        { "termtymux_write_hook_detach_shutdown", tytest_termtymux_write_hook_detach_shutdown},
+       { "termtymux_title_compose", tytest_termtymux_title_compose},
 #endif
        { NULL, NULL},
 };

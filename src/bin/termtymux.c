@@ -627,6 +627,16 @@ termtymux_name_get(const TermTymux *ts)
    return ts->name;
 }
 
+Eina_Stringshare *
+termtymux_title_compose(const char *tymux_name, const char *title)
+{
+   if (!tymux_name || !*tymux_name) return NULL;
+
+   if (title && *title)
+     return eina_stringshare_printf("[%s] %s", tymux_name, title);
+   return eina_stringshare_printf("[%s]", tymux_name);
+}
+
 /* arg is everything after "at" in ty->cur_cmd, which is also where the
  * pre-existing 'at[on/true/yes/off/false/no]' temporary-alpha command
  * (win.c _cb_command(), values "on"/"true"/"yes"/"off"/"false"/"no")
@@ -1401,6 +1411,34 @@ tytest_termtymux_write_hook_detach_shutdown(void)
    eina_binbuf_free(ts->chord_out);
    termpty_free(ty);
    free(ts);
+   return 0;
+}
+
+/* Test: termtymux_title_compose() prefixes the session name in brackets,
+ * drops the title when it is empty, and returns NULL (no session to show)
+ * when tymux_name is NULL or empty, whatever title is. */
+int
+tytest_termtymux_title_compose(void)
+{
+   Eina_Stringshare *title;
+
+   title = termtymux_title_compose("work", "vim");
+   assert(!strcmp(title, "[work] vim"));
+   eina_stringshare_del(title);
+
+   title = termtymux_title_compose("work", NULL);
+   assert(!strcmp(title, "[work]"));
+   eina_stringshare_del(title);
+
+   title = termtymux_title_compose("work", "");
+   assert(!strcmp(title, "[work]"));
+   eina_stringshare_del(title);
+
+   assert(!termtymux_title_compose(NULL, "vim"));
+   assert(!termtymux_title_compose("", "vim"));
+   assert(!termtymux_title_compose(NULL, NULL));
+   assert(!termtymux_title_compose("", ""));
+
    return 0;
 }
 

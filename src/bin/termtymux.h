@@ -117,6 +117,14 @@ TermTymuxEndReason termtymux_end_reason_get(const TermTymux *ts);
  * termtymux_free(). */
 const char *termtymux_name_get(const TermTymux *ts);
 
+/* Composes the title shown in a tab or window for a terminal attached to
+ * tymux_name: "[tymux_name] title", or just "[tymux_name]" when title is
+ * NULL or empty. Returns NULL when tymux_name is NULL or empty (the caller
+ * then keeps using title as-is). Otherwise returns an Eina_Stringshare the
+ * caller must release with eina_stringshare_del(). */
+Eina_Stringshare *termtymux_title_compose(const char *tymux_name,
+                                          const char *title);
+
 /* Parses the argument of Terminology's private native hand-off escape,
  * "\033}at<variant>;NAME\0", where arg points right after "at":
  *   ";NAME"   -> TSRV_ATTACH_HIJACK

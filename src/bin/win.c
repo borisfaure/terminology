@@ -238,6 +238,7 @@ static void _tabs_recreate(Tabs *tabs);
 static void _tab_drag_free(void);
 static void _term_tabregion_free(Term *term);
 static void _imf_event_commit_cb(void *data, Ecore_IMF_Context *_ctx EINA_UNUSED, void *event);
+static const char *_term_display_title_get(Term *term, Eina_Stringshare **allocated);
 
 /* }}} */
 /* {{{ Utils */
@@ -763,6 +764,7 @@ _solo_program_status(Term_Container *tc, Term_Container *_child EINA_UNUSED)
    Termpty_Program_State state = TERMPTY_PROGRAM_STATE_NONE;
    int progress = -1;
    const char *title;
+   Eina_Stringshare *allocated;
 
    assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
    solo = (Solo*) tc;
@@ -786,9 +788,10 @@ _solo_program_status(Term_Container *tc, Term_Container *_child EINA_UNUSED)
    edje_object_message_signal_process(term->bg_edj);
 
    /* the title now carries a different status prefix */
-   title = termio_title_get(term->termio);
+   title = _term_display_title_get(term, &allocated);
    if (title)
      tc->set_title(tc, tc, title);
+   eina_stringshare_del(allocated);
 
    tc->parent->program_status(tc->parent, tc);
 }
@@ -823,12 +826,28 @@ _solo_unfocus(Term_Container *tc, Term_Container *relative)
      }
 }
 
+/* Title shown in a tab or window for term: its own title, prefixed with
+ * "[session]" when its terminal is attached to a tymux session (see
+ * termio_tymux_title_get()). *allocated is set to the stringshare to
+ * release with eina_stringshare_del() once the caller is done with the
+ * returned pointer, or to NULL when term->termio has no session and the
+ * returned pointer is term's own title, owned by termio. */
+static const char *
+_term_display_title_get(Term *term, Eina_Stringshare **allocated)
+{
+   const char *title = termio_title_get(term->termio);
+
+   *allocated = termio_tymux_title_get(term->termio, title);
+   return *allocated ? *allocated : title;
+}
+
 static void
 _solo_focus(Term_Container *tc, Term_Container *relative)
 {
    Solo *solo;
    Term *term;
    const char *title;
+   Eina_Stringshare *allocated;
 
    assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
    solo = (Solo*) tc;
@@ -864,9 +883,10 @@ _solo_focus(Term_Container *tc, Term_Container *relative)
    termio_event_feed_mouse_in(term->termio);
    termio_focus_in(term->termio);
 
-   title = termio_title_get(term->termio);
+   title = _term_display_title_get(term, &allocated);
    if (title)
-      tc->set_title(tc, tc, title);
+     tc->set_title(tc, tc, title);
+   eina_stringshare_del(allocated);
 
    if (term->missed_bell)
      term->missed_bell = EINA_FALSE;
@@ -7138,10 +7158,12 @@ _cb_title(void *data,
 {
    Term *term = data;
    Term_Container *tc = term->container;
-   const char *title = termio_title_get(term->termio);
+   Eina_Stringshare *allocated;
+   const char *title = _term_display_title_get(term, &allocated);
 
    if (title)
      tc->set_title(tc, tc, title);
+   eina_stringshare_del(allocated);
 }
 
 static void

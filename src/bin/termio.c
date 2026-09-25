@@ -4293,6 +4293,7 @@ _termio_tymux_leave(Evas_Object *obj, Termio *sd)
 
    term_tymux_pause_apply(obj); /* clears the pause overlay */
    term_tymux_indicator_apply(obj); /* clears the session indicator */
+   evas_object_smart_callback_call(obj, "title,change", NULL);
    _smart_apply(obj);
 }
 #endif
@@ -4496,6 +4497,18 @@ termio_tymux_name_get(const Evas_Object *obj)
 #endif
 }
 
+Eina_Stringshare *
+termio_tymux_title_get(const Evas_Object *obj, const char *title)
+{
+#ifdef HAVE_TYMUX
+   return termtymux_title_compose(termio_tymux_name_get(obj), title);
+#else
+   (void)obj;
+   (void)title;
+   return NULL;
+#endif
+}
+
 #ifdef HAVE_TYMUX
 static void _smart_pty_command(void *data);
 
@@ -4597,6 +4610,7 @@ _termio_tymux_switch_job(void *data)
    termtymux_resize(tymux, sd->grid.w, sd->grid.h);
    term_tymux_pause_apply(obj);
    term_tymux_indicator_apply(obj);
+   evas_object_smart_callback_call(obj, "title,change", NULL);
    _smart_apply(obj);
 }
 

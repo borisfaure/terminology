@@ -28,6 +28,14 @@ Eina_Bool termio_tymux_paused_get(const Evas_Object *obj);
  * whose hand-off is still pending, or a build without HAVE_TYMUX. */
 const char *termio_tymux_name_get(const Evas_Object *obj);
 
+/* Composes the title to display for obj given its own title: "[session]
+ * title" when obj is attached to a tymux session, NULL otherwise (the
+ * caller then keeps using title unchanged). See termtymux_title_compose()
+ * for how title is folded in. Returned string is an Eina_Stringshare the
+ * caller must release with eina_stringshare_del(). */
+Eina_Stringshare *termio_tymux_title_get(const Evas_Object *obj,
+                                         const char *title);
+
 Termio *termio_get_from_obj(Evas_Object *obj);
 void         termio_win_set(Evas_Object *obj, Evas_Object *win);
 void         termio_theme_set(Evas_Object *obj, Evas_Object *theme);
