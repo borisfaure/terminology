@@ -738,6 +738,48 @@ err:
    return -1;
 }
 
+Eina_Bool
+termsrv_chord_filter(TermSrvChord *chord, const char *in, int in_len,
+                     Eina_Binbuf *out)
+{
+   int i;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(chord, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(out, EINA_FALSE);
+   for (i = 0; i < in_len; i++)
+     {
+        unsigned char c = (unsigned char)in[i];
+
+        if (chord->prefix_pending)
+          {
+             unsigned char pair[2] = { TERMSRV_CHORD_PREFIX, c };
+
+             chord->prefix_pending = 0;
+             if (c == TERMSRV_CHORD_KEY)
+               return EINA_TRUE;
+             eina_binbuf_append_length(out, pair, sizeof(pair));
+          }
+        else if (c == TERMSRV_CHORD_PREFIX)
+          chord->prefix_pending = 1;
+        else
+          eina_binbuf_append_length(out, &c, 1);
+     }
+   return EINA_FALSE;
+}
+
+Eina_Bool
+termsrv_chord_flush(TermSrvChord *chord, Eina_Binbuf *out)
+{
+   unsigned char c = TERMSRV_CHORD_PREFIX;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(chord, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(out, EINA_FALSE);
+   if (!chord->prefix_pending) return EINA_FALSE;
+   chord->prefix_pending = 0;
+   eina_binbuf_append_length(out, &c, 1);
+   return EINA_TRUE;
+}
+
 #if defined(BINARY_TYTEST)
 #include <assert.h>
 #include <dirent.h>
@@ -746,6 +788,147 @@ err:
 #include <pthread.h>
 #include <Elementary.h>
 #include "termpty.h"
+
+/* Test: termsrv_chord_filter() forwards plain input untouched, drops the
+ * detach chord, forwards Ctrl+b followed by anything else, and recognizes
+ * a chord split across two calls. out is one Eina_Binbuf reused (and reset)
+ * across cases, as a real caller is expected to reuse one per client. */
+int
+tytest_termsrv_chord_filter(void)
+{
+   TermSrvChord chord;
+   Eina_Binbuf *out = eina_binbuf_new();
+
+   assert(out);
+
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "hi", 2, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 2 &&
+          !memcmp(eina_binbuf_string_get(out), "hi", 2));
+
+   /* Ctrl+b followed by anything but 'd' is forwarded whole */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "p\x02q", 3, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 3 &&
+          !memcmp(eina_binbuf_string_get(out), "p\x02q", 3));
+
+   /* Ctrl+b Ctrl+b forwards both bytes of the pair; only "Ctrl+b d"
+    * detaches, so the second Ctrl+b is treated as ruling out the chord,
+    * the same as any other non-'d' byte */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "\x02\x02", 2, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 2 &&
+          !memcmp(eina_binbuf_string_get(out), "\x02\x02", 2));
+   assert(!chord.prefix_pending);
+
+   /* the chord, in one call */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "x\x02" "d", 3, out) == EINA_TRUE);
+   assert(eina_binbuf_length_get(out) == 1 &&
+          ((const char *)eina_binbuf_string_get(out))[0] == 'x');
+
+   /* the chord, split across two calls: Ctrl+b at the end of one, 'd' at
+    * the start of the next */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "x\x02", 2, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 1 &&
+          ((const char *)eina_binbuf_string_get(out))[0] == 'x');
+   assert(chord.prefix_pending);
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "d", 1, out) == EINA_TRUE);
+   assert(eina_binbuf_length_get(out) == 0);
+
+   /* a trailing Ctrl+b held back, then ruled out by the next call's byte */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "x\x02", 2, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 1 &&
+          ((const char *)eina_binbuf_string_get(out))[0] == 'x');
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "q", 1, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 2 &&
+          !memcmp(eina_binbuf_string_get(out), "\x02q", 2));
+   assert(!chord.prefix_pending);
+
+   /* a long write with a Ctrl+b held from a previous call: nothing is
+    * dropped or truncated. The filtered output can be one byte longer
+    * than the input, since the held Ctrl+b is released ahead of it -
+    * which is why the filter appends to a caller-owned Eina_Binbuf
+    * rather than a fixed-size buffer. big_in is longer than any single
+    * key press, so writes of any length are covered. */
+   {
+      char big_in[100];
+      int i;
+
+      for (i = 0; i < (int)sizeof(big_in); i++) big_in[i] = 'a' + (i % 26);
+
+      memset(&chord, 0, sizeof(chord));
+      eina_binbuf_reset(out);
+      assert(termsrv_chord_filter(&chord, "\x02", 1, out) == EINA_FALSE);
+      assert(eina_binbuf_length_get(out) == 0 && chord.prefix_pending);
+      assert(termsrv_chord_filter(&chord, big_in, (int)sizeof(big_in),
+                                  out) == EINA_FALSE);
+      assert(eina_binbuf_length_get(out) == (size_t)sizeof(big_in) + 1);
+      assert(((const unsigned char *)eina_binbuf_string_get(out))[0] ==
+             TERMSRV_CHORD_PREFIX);
+      assert(!memcmp((const char *)eina_binbuf_string_get(out) + 1,
+                     big_in, sizeof(big_in)));
+      assert(!chord.prefix_pending);
+
+      /* the same held Ctrl+b, but this long call's first byte completes
+       * the chord instead of ruling it out */
+      memset(&chord, 0, sizeof(chord));
+      eina_binbuf_reset(out);
+      assert(termsrv_chord_filter(&chord, "\x02", 1, out) == EINA_FALSE);
+      assert(eina_binbuf_length_get(out) == 0 && chord.prefix_pending);
+      big_in[0] = 'd';
+      eina_binbuf_reset(out);
+      assert(termsrv_chord_filter(&chord, big_in, (int)sizeof(big_in),
+                                  out) == EINA_TRUE);
+      assert(eina_binbuf_length_get(out) == 0);
+      assert(!chord.prefix_pending);
+   }
+
+   eina_binbuf_free(out);
+   return 0;
+}
+
+/* Test: termsrv_chord_flush() releases a held Ctrl+b on its own and clears
+ * prefix_pending, or does nothing when none is held. */
+int
+tytest_termsrv_chord_flush(void)
+{
+   TermSrvChord chord;
+   Eina_Binbuf *out = eina_binbuf_new();
+
+   assert(out);
+
+   memset(&chord, 0, sizeof(chord));
+   assert(termsrv_chord_flush(&chord, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 0);
+
+   memset(&chord, 0, sizeof(chord));
+   assert(termsrv_chord_filter(&chord, "\x02", 1, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 0 && chord.prefix_pending);
+   assert(termsrv_chord_flush(&chord, out) == EINA_TRUE);
+   assert(eina_binbuf_length_get(out) == 1 &&
+          ((const unsigned char *)eina_binbuf_string_get(out))[0] ==
+          TERMSRV_CHORD_PREFIX);
+   assert(!chord.prefix_pending);
+
+   /* flushing again with nothing held is a no-op */
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_flush(&chord, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 0);
+
+   eina_binbuf_free(out);
+   return 0;
+}
 #include "unit_tests.h"
 
 int

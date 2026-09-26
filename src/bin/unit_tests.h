@@ -125,6 +125,8 @@ int tytest_fuzz_header(void);
 int tytest_fuzz_resize_max(void);
 #if defined(HAVE_TYMUX)
 int tytest_termsrv_name(void);
+int tytest_termsrv_chord_filter(void);
+int tytest_termsrv_chord_flush(void);
 int tytest_termsrv_socket_path(void);
 int tytest_termsrv_tymux_dir_ensure(void);
 int tytest_termsrv_daemon_kill(void);

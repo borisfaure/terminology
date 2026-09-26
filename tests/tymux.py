@@ -191,6 +191,17 @@ def main():
     a = Client(["attach", NAME])
     check(a.expect("hello-42"), "attach: the screen is drawn again")
 
+    # the detach chord split across two reads (Ctrl+b at the end of one,
+    # 'd' at the start of the next): termsrv_chord_filter() keeps the
+    # pending prefix in Proxy.chord between calls to _input_handle().
+    a.send("\x02")
+    a.idle(0.2)
+    a.send("d")
+    check(a.wait() == 0, "Ctrl+b d detaches even split across two reads")
+
+    a = Client(["attach", NAME])
+    check(a.expect("hello-42"), "attach: the screen is drawn again")
+
     readonly = Client(["attach", "--readonly", NAME])
     check(readonly.expect("hello-42"), "readonly: the screen is drawn")
     readonly.send("echo readonly-$((2+2))\r")

@@ -19,10 +19,6 @@
 #include <Ecore.h>
 #include "termsrv.h"
 
-/* Ctrl+b d, as in tmux */
-#define DETACH_PREFIX 0x02
-#define DETACH_KEY    'd'
-
 typedef struct
 {
    int                     sock;
@@ -33,7 +29,8 @@ typedef struct
    size_t                  cells_cap;
    bool                    prev_valid;
    uint32_t                prev_cols, prev_rows;
-   bool                    prefix_pending;
+   TermSrvChord            chord;
+   Eina_Binbuf            *chord_out; /* reused across _input_handle() calls */
    bool                    paused;
    bool                    running;
    TermSrvReader           reader;
@@ -432,15 +429,14 @@ _detach(Proxy *proxy)
    proxy->running = false;
 }
 
-/* Forward what was typed, minus the detach chord: a prefix not followed by
- * the detach key is sent along with that key. While paused, only the chord
- * is honored. */
+/* Forward what was typed, minus the detach chord (termsrv_chord_filter(),
+ * shared with the native client's key input in termtymux.c). While paused,
+ * only the chord is honored. */
 static void
 _input_handle(Proxy *proxy)
 {
-   char in[4096], out[sizeof(in) + 1];
-   size_t out_len = 0;
-   ssize_t n, i;
+   char in[4096];
+   ssize_t n;
 
    n = read(STDIN_FILENO, in, sizeof(in));
    if (n < 0 && errno == EINTR)
@@ -450,26 +446,16 @@ _input_handle(Proxy *proxy)
         _detach(proxy);
         return;
      }
-   for (i = 0; i < n; i++)
+   eina_binbuf_reset(proxy->chord_out);
+   if (termsrv_chord_filter(&proxy->chord, in, (int)n, proxy->chord_out))
      {
-        if (proxy->prefix_pending)
-          {
-             proxy->prefix_pending = false;
-             if (in[i] == DETACH_KEY)
-               {
-                  _detach(proxy);
-                  return;
-               }
-             out[out_len++] = DETACH_PREFIX;
-             out[out_len++] = in[i];
-          }
-        else if (in[i] == DETACH_PREFIX)
-          proxy->prefix_pending = true;
-        else
-          out[out_len++] = in[i];
+        _detach(proxy);
+        return;
      }
-   if (out_len > 0 && !proxy->paused &&
-       termsrv_msg_send(proxy->sock, TSRV_MSG_INPUT, out, out_len) < 0)
+   if (eina_binbuf_length_get(proxy->chord_out) > 0 && !proxy->paused &&
+       termsrv_msg_send(proxy->sock, TSRV_MSG_INPUT,
+                        eina_binbuf_string_get(proxy->chord_out),
+                        (uint32_t)eina_binbuf_length_get(proxy->chord_out)) < 0)
      proxy->running = false;
 }
 
@@ -654,12 +640,20 @@ _proxy_run(int sock)
         munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
         goto err_early;
      }
+   proxy.chord_out = eina_binbuf_new();
+   if (!proxy.chord_out)
+     {
+        perror("tymux: malloc");
+        munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
+        goto err_early;
+     }
 
    if (pipe2(proxy.winch_pipe, O_CLOEXEC | O_NONBLOCK) < 0)
      {
         perror("tymux: pipe");
         free(proxy.cur);
         free(proxy.prev);
+        eina_binbuf_free(proxy.chord_out);
         munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
         goto err_early;
      }
@@ -708,6 +702,7 @@ _proxy_run(int sock)
    _write_str("\033[0m\033[?25h\r\n");
    free(proxy.cur);
    free(proxy.prev);
+   eina_binbuf_free(proxy.chord_out);
    termsrv_reader_clear(&proxy.reader);
    munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
    eina_strbuf_free(_out_queue);

@@ -193,6 +193,44 @@ int termsrv_shm_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
 /* Returns 0 if name can be used as a tymux name, -1 otherwise. */
 int termsrv_name_check(const char *name);
 
+/* Ctrl+b d, as in tmux: the detach chord shared by every client that reads
+ * raw keyboard bytes on behalf of a user (the command line client in
+ * tymux.c, and the native client's key input in termtymux.c). */
+#define TERMSRV_CHORD_PREFIX 0x02
+#define TERMSRV_CHORD_KEY    'd'
+
+/* Holds a Ctrl+b seen at the end of one termsrv_chord_filter() call so a
+ * chord split across two calls (Ctrl+b at the end of one read or key,
+ * 'd' at the start of the next) is still recognized. Zero it before use. */
+typedef struct
+{
+   int prefix_pending;
+} TermSrvChord;
+
+/* Appends in[0..in_len) to out, an Eina_Binbuf the caller owns (and should
+ * reset before each call it wants to start fresh, to reuse one binbuf
+ * across many calls instead of allocating one per keystroke), leaving out
+ * the "Ctrl+b d" detach chord. A Ctrl+b followed by any other byte, Ctrl+b
+ * included, is forwarded with it, so Ctrl+b still reaches the application.
+ * A Ctrl+b ending in is held in *chord and resolved by the next call.
+ *
+ * Returns EINA_TRUE when the chord completed: out holds only the bytes
+ * before it, and the rest of in must be ignored, as it was typed after the
+ * detach. Returns EINA_FALSE otherwise, with out holding what to
+ * forward. */
+Eina_Bool termsrv_chord_filter(TermSrvChord *chord, const char *in,
+                               int in_len, Eina_Binbuf *out);
+
+/* Flushes a Ctrl+b held in *chord (chord->prefix_pending) by appending it
+ * to out, an Eina_Binbuf the caller owns, and clears prefix_pending; does
+ * nothing if none was held. For input that must never be scanned for the
+ * rest of the chord, such as pasted text: a held Ctrl+b was still actually
+ * typed and has to reach the application, but nothing in that other input
+ * can complete "Ctrl+b d", so it is forwarded on its own instead of being
+ * handed to termsrv_chord_filter() ahead of it. Returns EINA_TRUE if a
+ * byte was held, EINA_FALSE otherwise. */
+Eina_Bool termsrv_chord_flush(TermSrvChord *chord, Eina_Binbuf *out);
+
 /* Fill buf with $XDG_RUNTIME_DIR/terminology/tymux, or
  * /tmp/terminology/tymux when XDG_RUNTIME_DIR is unset.
  * Returns 0 on success, -1 if buf is too small. */

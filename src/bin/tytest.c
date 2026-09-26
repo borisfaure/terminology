@@ -167,6 +167,8 @@ static struct {
        { "fuzz_resize_max", tytest_fuzz_resize_max},
 #if defined(HAVE_TYMUX)
        { "termsrv_name", tytest_termsrv_name},
+       { "termsrv_chord_filter", tytest_termsrv_chord_filter},
+       { "termsrv_chord_flush", tytest_termsrv_chord_flush},
        { "termsrv_socket_path", tytest_termsrv_socket_path},
        { "termsrv_tymux_dir_ensure", tytest_termsrv_tymux_dir_ensure},
        { "termsrv_daemon_kill", tytest_termsrv_daemon_kill},
