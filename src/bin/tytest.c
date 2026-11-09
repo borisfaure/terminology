@@ -158,6 +158,7 @@ static struct {
        { "termsrv_name", tytest_termsrv_name},
        { "termsrv_socket_path", tytest_termsrv_socket_path},
        { "termsrv_tymux_dir_ensure", tytest_termsrv_tymux_dir_ensure},
+       { "termsrv_daemon_kill", tytest_termsrv_daemon_kill},
        { "termsrv_attach_mode", tytest_termsrv_attach_mode},
        { "termsrv_msg_round_trip", tytest_termsrv_msg_round_trip},
        { "termsrv_msg_invalid", tytest_termsrv_msg_invalid},

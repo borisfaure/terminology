@@ -780,8 +780,6 @@ static int
 _cmd_kill(int argc, char **argv)
 {
    const struct timespec delay = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
-   struct ucred cred;
-   socklen_t cred_len = sizeof(cred);
    int sock, i;
 
    if (argc != 3)
@@ -795,9 +793,7 @@ _cmd_kill(int argc, char **argv)
         fprintf(stderr, "tymux: no tymux named '%s'\n", argv[2]);
         return 1;
      }
-   /* identifies the process that listens: tymuxd */
-   if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0 ||
-       cred.uid != getuid() || kill(cred.pid, SIGTERM) < 0)
+   if (termsrv_daemon_kill(sock) < 0)
      {
         perror("tymux: kill");
         close(sock);

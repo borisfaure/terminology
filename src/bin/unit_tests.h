@@ -116,6 +116,7 @@ int tytest_fuzz_resize_max(void);
 int tytest_termsrv_name(void);
 int tytest_termsrv_socket_path(void);
 int tytest_termsrv_tymux_dir_ensure(void);
+int tytest_termsrv_daemon_kill(void);
 int tytest_termsrv_attach_mode(void);
 int tytest_termsrv_msg_round_trip(void);
 int tytest_termsrv_msg_invalid(void);

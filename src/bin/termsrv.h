@@ -205,6 +205,11 @@ int termsrv_ensure_tymux_dir(void);
  * removed. Returns the connected socket, or -1 with errno set. */
 int termsrv_connect(const char *name);
 
+/* Ask the tymuxd listening on sock, a socket termsrv_connect() returned,
+ * to end its session by sending it SIGTERM. Returns 0 on success, -1 on
+ * error with errno set, EPERM if the daemon belongs to another user. */
+int termsrv_daemon_kill(int sock);
+
 /* Start tymuxd for name in the background, detached from the calling
  * terminal, and wait until it accepts connections. The tymuxd installed
  * next to the running program is preferred over the one in $PATH so that

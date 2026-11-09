@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -180,6 +182,70 @@ termsrv_connect(const char *name)
         return -1;
      }
    return fd;
+}
+
+/* SO_PEERPIDFD and pidfd_send_signal() are Linux 6.5 and 5.1 additions that
+ * only the headers of a recent enough libc define, and whose numbers differ
+ * between architectures. */
+#if defined(SO_PEERPIDFD) && defined(SYS_pidfd_send_signal)
+# define TERMSRV_PIDFD 1
+#endif
+
+/* A pid of 0 or 1 is never signaled: kill(0, ...) would hit our own process
+ * group, and 0 is what a process in another PID namespace shows up as. kill()
+ * can name another process if the daemon exited and its number was reused. */
+static int
+_sigterm_pid_send(pid_t pid)
+{
+   if (pid <= 1)
+     {
+        errno = ESRCH;
+        return -1;
+     }
+   return kill(pid, SIGTERM);
+}
+
+int
+termsrv_daemon_kill(int sock)
+{
+   struct ucred cred;
+   socklen_t cred_len = sizeof(cred);
+
+   if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0)
+     return -1;
+   if (cred.uid != getuid())
+     {
+        errno = EPERM;
+        return -1;
+     }
+#if defined(TERMSRV_PIDFD)
+   {
+      /* The kernel resolves the pidfd from the same record as SO_PEERCRED,
+       * so it cannot name a process that reused the pid. Only a kernel
+       * that does not know the option, or the syscall, falls back to the
+       * pid: any other failure is the caller's to see. */
+      int pidfd = -1, ret, err;
+
+      cred_len = sizeof(pidfd);
+      if (getsockopt(sock, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &cred_len) < 0)
+        {
+           if (errno != ENOPROTOOPT && errno != EOPNOTSUPP)
+             return -1;
+        }
+      else
+        {
+           ret = (int)syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0);
+           err = errno;
+           close(pidfd);
+           if (ret == 0 || err != ENOSYS)
+             {
+                errno = err;
+                return ret;
+             }
+        }
+   }
+#endif
+   return _sigterm_pid_send(cred.pid);
 }
 
 static void
@@ -636,6 +702,101 @@ tytest_termsrv_tymux_dir_ensure(void)
    assert(rmdir(parent) == 0);
    assert(rmdir(base) == 0);
    unsetenv("XDG_RUNTIME_DIR");
+   return 0;
+}
+
+/* Test: termsrv_daemon_kill() sends SIGTERM to the process listening on
+ * the socket, here a forked stand-in for tymuxd, and _sigterm_pid_send()
+ * refuses the pids that would hit more than one process. */
+int
+tytest_termsrv_daemon_kill(void)
+{
+   char base[] = "/tmp/tytest-termsrv-XXXXXX";
+   char dir[4096], parent[4096];
+   struct sockaddr_un sa = { .sun_family = AF_UNIX };
+   char *old_runtime = getenv("XDG_RUNTIME_DIR");
+   char *saved_runtime = old_runtime ? strdup(old_runtime) : NULL;
+   int pass, ready[2], sock, status, waited;
+   char byte;
+   pid_t pid;
+
+   assert(mkdtemp(base));
+   setenv("XDG_RUNTIME_DIR", base, 1);
+   assert(termsrv_ensure_tymux_dir() == 0);
+   assert(termsrv_socket_path("kill", sa.sun_path, sizeof(sa.sun_path)) == 0);
+
+   /* would signal this very process group if it were not refused */
+   assert(_sigterm_pid_send(0) == -1 && errno == ESRCH);
+   assert(_sigterm_pid_send(1) == -1 && errno == ESRCH);
+
+   /* pass 0 goes through termsrv_daemon_kill(), which uses a pidfd where
+    * it was built for and the kernel has one; pass 1 signals the pid */
+   for (pass = 0; pass < 2; pass++)
+     {
+        assert(pipe(ready) == 0);
+        pid = fork();
+        assert(pid >= 0);
+        if (pid == 0)
+          {
+             sigset_t none;
+             int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+
+             /* the unit tests ran Ecore, which handles SIGTERM */
+             signal(SIGTERM, SIG_DFL);
+             sigemptyset(&none);
+             sigprocmask(SIG_SETMASK, &none, NULL);
+             if (listener < 0 ||
+                 bind(listener, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+                 listen(listener, 1) < 0 || write(ready[1], "r", 1) != 1)
+               _exit(1);
+             alarm(30);
+             for (;;) pause();
+          }
+        close(ready[1]);
+        if (read(ready[0], &byte, 1) != 1)
+          {
+             kill(pid, SIGKILL);
+             waitpid(pid, NULL, 0);
+             assert(!"stand-in daemon did not start");
+          }
+        close(ready[0]);
+
+        sock = termsrv_connect("kill");
+        if (sock < 0 ||
+            (pass == 0 ? termsrv_daemon_kill(sock) : _sigterm_pid_send(pid)) < 0)
+          {
+             kill(pid, SIGKILL);
+             waitpid(pid, NULL, 0);
+             assert(!"could not signal the stand-in daemon");
+          }
+        close(sock);
+
+        for (waited = 0; waited < 500; waited++)
+          {
+             if (waitpid(pid, &status, WNOHANG) == pid)
+               break;
+             usleep(10 * 1000);
+          }
+        if (waited == 500)
+          {
+             kill(pid, SIGKILL);
+             waitpid(pid, NULL, 0);
+             assert(!"stand-in daemon did not exit");
+          }
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+        assert(unlink(sa.sun_path) == 0);
+     }
+
+   assert(termsrv_tymux_dir(dir, sizeof(dir)) == 0);
+   snprintf(parent, sizeof(parent), "%s/terminology", base);
+   assert(rmdir(dir) == 0);
+   assert(rmdir(parent) == 0);
+   assert(rmdir(base) == 0);
+   if (saved_runtime)
+     setenv("XDG_RUNTIME_DIR", saved_runtime, 1);
+   else
+     unsetenv("XDG_RUNTIME_DIR");
+   free(saved_runtime);
    return 0;
 }
 
