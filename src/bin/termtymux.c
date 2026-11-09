@@ -26,20 +26,25 @@ termtymux_frame_apply(Termpty *ty, const TermSrvFrame *frame,
 
    if ((int)frame->cols != ty->w || (int)frame->rows != ty->h)
      {
+        size_t old_sz = (size_t)(ty->w * ty->h) * sizeof(Termcell);
         size_t new_sz = (size_t)(frame->cols * frame->rows) * sizeof(Termcell);
-        Termcell *s1, *s2;
 
-        /* Realloc sequentially: screen is updated first so that, if screen2
-         * fails, ty keeps a valid screen buffer at least frame->cols *
-         * frame->rows cells wide - both buffers always cover ty->w * ty->h
-         * once this function returns EINA_TRUE. */
-        s1 = realloc(ty->screen, new_sz);
-        if (!s1) return EINA_FALSE;
-        ty->screen = s1;
+        /* Both buffers always hold at least ty->w * ty->h cells: a shrink
+         * leaves them alone, and a grow resizes screen then screen2 before
+         * ty->w and ty->h change, so a failed realloc leaves them valid for
+         * the old size. */
+        if (new_sz > old_sz)
+          {
+             Termcell *s1, *s2;
 
-        s2 = realloc(ty->screen2, new_sz);
-        if (!s2) return EINA_FALSE;
-        ty->screen2 = s2;
+             s1 = realloc(ty->screen, new_sz);
+             if (!s1) return EINA_FALSE;
+             ty->screen = s1;
+
+             s2 = realloc(ty->screen2, new_sz);
+             if (!s2) return EINA_FALSE;
+             ty->screen2 = s2;
+          }
 
         ty->w = (int)frame->cols;
         ty->h = (int)frame->rows;
@@ -530,6 +535,39 @@ tytest_termtymux_frame_apply_resize(void)
    assert(ty->w == 3 && ty->h == 2);
    assert(ty->screen[0].codepoint == 'Z');
    assert(ty->termstate.hide_cursor == 1);
+
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a shrink keeps the buffers, and growing back keeps the cells of
+ * every frame. */
+int
+tytest_termtymux_frame_apply_shrink_grow(void)
+{
+   Termpty *ty = _tt_test_pty_new(4, 4);
+   TermSrvCell cells[16];
+   TermSrvFrame small = { .cols = 2, .rows = 2, .cursor_visible = 1 };
+   TermSrvFrame big = { .cols = 4, .rows = 4, .cursor_visible = 1 };
+   Termcell *screen, *screen2;
+   int i;
+
+   assert(ty);
+   memset(cells, 0, sizeof(cells));
+   for (i = 0; i < 16; i++) cells[i].codepoint = 'a' + i;
+
+   screen = ty->screen;
+   screen2 = ty->screen2;
+   assert(termtymux_frame_apply(ty, &small, cells));
+   assert(ty->w == 2 && ty->h == 2);
+   assert(ty->screen == screen && ty->screen2 == screen2);
+   for (i = 0; i < 4; i++)
+     assert(ty->screen[i].codepoint == (Eina_Unicode)('a' + i));
+
+   assert(termtymux_frame_apply(ty, &big, cells));
+   assert(ty->w == 4 && ty->h == 4);
+   for (i = 0; i < 16; i++)
+     assert(ty->screen[i].codepoint == (Eina_Unicode)('a' + i));
 
    termpty_free(ty);
    return 0;
