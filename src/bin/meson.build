@@ -225,10 +225,13 @@ if host_os == 'linux'
                     'uri_decode.c', 'uri_decode.h',
                     simd_sources]
   # With no textgrid to hold the palette, the escape sequence parser gets it
-  # from tymuxd_stubs.c, to map true colors and answer color queries.
+  # from tymuxd_stubs.c, to map true colors and answer color queries; the
+  # same goes for the background and cursor colors.
   tymuxd = executable('tymuxd',
                       tymuxd_sources,
-                      c_args: '-Devas_object_textgrid_palette_get=tymuxd_textgrid_palette_get',
+                      c_args: ['-Devas_object_textgrid_palette_get=tymuxd_textgrid_palette_get',
+                               '-Dedje_object_color_class_get=tymuxd_edje_object_color_class_get',
+                               '-Dedje_object_color_class_set=tymuxd_edje_object_color_class_set'],
                       install: true,
                       include_directories: config_dir,
                       dependencies: terminology_dependencies)

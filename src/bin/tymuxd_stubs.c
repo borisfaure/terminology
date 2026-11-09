@@ -48,16 +48,59 @@ termio_textgrid_get(const Evas_Object *obj EINA_UNUSED)
    return NULL;
 }
 
+/* The parser only hands these to edje_object_color_class_get() and
+ * edje_object_color_class_set(), which the build of tymuxd renames to the
+ * functions below: any non-NULL pointer does. */
+static char _color_holder;
+
 Evas_Object *
 termio_bg_get(const Evas_Object *obj EINA_UNUSED)
 {
-   return NULL;
+   return (Evas_Object *)&_color_holder;
 }
 
 Evas_Object *
 termio_get_cursor(const Evas_Object *obj EINA_UNUSED)
 {
-   return NULL;
+   return (Evas_Object *)&_color_holder;
+}
+
+/* The colors of the default theme (data/themes/default/colors.edc). */
+Eina_Bool
+tymuxd_edje_object_color_class_get(const Evas_Object *obj EINA_UNUSED,
+                                   const char *color_class,
+                                   int *r, int *g, int *b, int *a,
+                                   int *r2 EINA_UNUSED, int *g2 EINA_UNUSED,
+                                   int *b2 EINA_UNUSED, int *a2 EINA_UNUSED,
+                                   int *r3 EINA_UNUSED, int *g3 EINA_UNUSED,
+                                   int *b3 EINA_UNUSED, int *a3 EINA_UNUSED)
+{
+   int gray;
+
+   if (!strcmp(color_class, "BG"))
+     gray = 32;
+   else if (!strcmp(color_class, "CURSOR"))
+     gray = 255;
+   else
+     return EINA_FALSE;
+   if (r) *r = gray;
+   if (g) *g = gray;
+   if (b) *b = gray;
+   if (a) *a = 255;
+   return EINA_TRUE;
+}
+
+Eina_Bool
+tymuxd_edje_object_color_class_set(Evas_Object *obj EINA_UNUSED,
+                                   const char *color_class EINA_UNUSED,
+                                   int r EINA_UNUSED, int g EINA_UNUSED,
+                                   int b EINA_UNUSED, int a EINA_UNUSED,
+                                   int r2 EINA_UNUSED, int g2 EINA_UNUSED,
+                                   int b2 EINA_UNUSED, int a2 EINA_UNUSED,
+                                   int r3 EINA_UNUSED, int g3 EINA_UNUSED,
+                                   int b3 EINA_UNUSED, int a3 EINA_UNUSED)
+{
+   return EINA_TRUE;
 }
 
 void

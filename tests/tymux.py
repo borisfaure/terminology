@@ -234,6 +234,27 @@ def main():
     check(re.search(rb"48;2;18;52;86m(\033\[[0-9;]*m)*BLU", a.out) is not None,
           "true background colors are drawn as is")
 
+    # the emulated terminal answers color queries: the shell saves the reply
+    # to a file, as reading it back from the screen is not reliable
+    for number, name, gray in ((10, "foreground", "aaaa"),
+                               (11, "background", "2020"),
+                               (12, "cursor", "ffff")):
+        path = os.path.join(XDG, "reply%d" % number)
+        a.send("stty raw -echo min 0 time 20;"
+               " printf '\\033]%d;?\\007';"
+               " dd bs=1 count=24 of='%s' 2>/dev/null; stty sane\r"
+               % (number, path))
+        reply = b""
+        end = time.time() + 4
+        while len(reply) < 24 and time.time() < end:
+            a.idle(0.1)
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    reply = f.read()
+        check(reply == b"\033]%d;rgb:%s/%s/%s\007"
+              % (number, gray.encode(), gray.encode(), gray.encode()),
+              "the %s color query is answered" % name)
+
     # fraktur and encircled turn letters into other characters: use
     # characters they leave alone
     for code, word, name in ((5, "BLK", "blink"), (6, "RPD", "rapid blink"),
