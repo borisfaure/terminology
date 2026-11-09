@@ -149,6 +149,12 @@ if benchmarks
             depends: bench_corpus,
             timeout: 600)
   if host_os == 'linux'
+    # tybenchd is only built with the benchmarks, so this check lives here.
+    test('tybenchd-kill',
+         python3,
+         args: [files('tybenchd_kill.py'), tybenchd.full_path()],
+         depends: tybenchd,
+         timeout: 120)
     benchmark('tymuxd-throughput',
               tybenchd,
               args: ['-i', '5', '1000000'],

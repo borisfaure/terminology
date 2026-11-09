@@ -136,6 +136,8 @@ _run(const char *name, const char *cmd, Run *run)
    ret = 0;
 
 end:
+   if (ret < 0)
+     termsrv_daemon_kill(sock);
    termsrv_reader_clear(&watch.reader);
    close(sock);
    return ret;
