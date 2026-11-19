@@ -25,8 +25,11 @@ Eina_Bool termd_backlog_append(TermDBacklog *bl, const Termcell *cells,
 uint32_t termd_backlog_first_id(const TermDBacklog *bl);
 uint32_t termd_backlog_count(const TermDBacklog *bl);
 
-/* The memfd of page_id, owned by the store: send it, do not close it.
- * Returns -1 for an unknown or evicted page. */
+/* The memfd of page_id, owned by the store: send it, do not close it, and
+ * do not use it past the next call into the store, which may close it. A
+ * compressed page is rebuilt into a new memfd, named "ty-export-", and a
+ * client that was sent a duplicate keeps it. Returns -1 for an unknown or
+ * evicted page, or if the rebuild fails. */
 int termd_backlog_page_fd(TermDBacklog *bl, uint32_t page_id);
 
 /* Whether page_id is held, whatever state it is in. */
@@ -36,6 +39,15 @@ Eina_Bool termd_backlog_page_exists(TermDBacklog *bl, uint32_t page_id);
  * ignored. */
 void termd_backlog_hold(TermDBacklog *bl, uint32_t page_id);
 void termd_backlog_release(TermDBacklog *bl, uint32_t page_id);
+
+/* To be called about once a second, with the ecore_time_get() clock.
+ * Compresses, on up to two threads, the sealed pages that no client holds
+ * and that were idle for 5 seconds, unless they hardly shrink. A page that
+ * a client asks for while it is compressed stays as it is. Drops the
+ * rebuilt pages that were not used for 60 seconds. A job still running
+ * when the store is freed is left to finish by itself. The main loop must
+ * run for the jobs to complete. */
+void termd_backlog_maintain(TermDBacklog *bl, double now);
 
 /* Write a TSRV_MSG_BACKLOG_MAP payload into buf for the pages in
  * [first, first + count): the TermSrvMsgBacklogMapReq echo of the range

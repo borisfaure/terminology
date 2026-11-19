@@ -109,7 +109,8 @@ if tests
     test('tymux-live',
          tytest,
          args: ['tymux_live_backlog', 'tymux_live_pages',
-                'tymux_live_pages_busy', 'tymux_live_window'],
+                'tymux_live_pages_busy', 'tymux_live_window',
+                'tymux_live_compress'],
          depends: [tymuxd],
          timeout: 120)
   endif

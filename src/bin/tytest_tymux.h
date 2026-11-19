@@ -48,5 +48,6 @@ int tytest_tymux_live_backlog(void);
 int tytest_tymux_live_pages(void);
 int tytest_tymux_live_pages_busy(void);
 int tytest_tymux_live_window(void);
+int tytest_tymux_live_compress(void);
 
 #endif

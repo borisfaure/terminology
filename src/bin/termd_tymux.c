@@ -17,6 +17,8 @@
 _Static_assert(sizeof(Termcell) == sizeof(TermSrvCell),
                "TermSrvCell must mirror Termcell");
 
+#define BACKLOG_MAINTAIN_SECONDS 1.0
+
 typedef enum
 {
    CLIENT_PENDING, /* connected, ATTACH not received yet */
@@ -80,6 +82,7 @@ struct tag_TermDTymux
    Eina_List        *paused;
    Ecore_Animator   *notify_anim;
    Ecore_Timer      *queue_timer;
+   Ecore_Timer      *backlog_timer;
    Eina_Bool         dirty : 1;
    Eina_Bool         backlog_append_failed : 1;
 };
@@ -755,6 +758,15 @@ termd_tymux_client_add(TermDTymux *td, int cfd)
    td->clients = eina_list_append(td->clients, client);
 }
 
+static Eina_Bool
+_cb_backlog_timer(void *data)
+{
+   TermDTymux *td = data;
+
+   termd_backlog_maintain(td->backlog, ecore_time_get());
+   return ECORE_CALLBACK_RENEW;
+}
+
 TermDTymux *
 termd_tymux_new(const char *name, const char *cmd)
 {
@@ -774,6 +786,10 @@ termd_tymux_new(const char *name, const char *cmd)
 
    td->backlog = termd_backlog_new(name, TERMD_TYMUX_SCROLLBACK);
    if (!td->backlog)
+     goto err;
+   td->backlog_timer = ecore_timer_add(BACKLOG_MAINTAIN_SECONDS,
+                                       _cb_backlog_timer, td);
+   if (!td->backlog_timer)
      goto err;
 
    snprintf(memfd_name, sizeof(memfd_name), "tymux-%s", name);
@@ -835,6 +851,8 @@ termd_tymux_free(TermDTymux *td)
      ecore_animator_del(td->notify_anim);
    if (td->queue_timer)
      ecore_timer_del(td->queue_timer);
+   if (td->backlog_timer)
+     ecore_timer_del(td->backlog_timer);
    EINA_LIST_FREE(td->clients, client)
      {
         struct timeval timeout = { .tv_sec = 0, .tv_usec = 200 * 1000 };

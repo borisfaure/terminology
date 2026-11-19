@@ -194,6 +194,9 @@ static struct {
        { "termd_backlog_pages", tytest_termd_backlog_pages},
        { "termd_backlog_evict", tytest_termd_backlog_evict},
        { "termd_backlog_map", tytest_termd_backlog_map},
+       { "termd_backlog_compress", tytest_termd_backlog_compress},
+       { "termd_backlog_compress_skip", tytest_termd_backlog_compress_skip},
+       { "termd_backlog_compress_widths", tytest_termd_backlog_compress_widths},
        { "backlog_compress", tytest_backlog_compress},
        { "termtymux_frame_apply_same_size", tytest_termtymux_frame_apply_same_size},
        { "termtymux_frame_apply_resize", tytest_termtymux_frame_apply_resize},
@@ -236,6 +239,7 @@ static const struct {
        { "tymux_live_pages", tytest_tymux_live_pages},
        { "tymux_live_pages_busy", tytest_tymux_live_pages_busy},
        { "tymux_live_window", tytest_tymux_live_window},
+       { "tymux_live_compress", tytest_tymux_live_compress},
 #endif
        { NULL, NULL},
 };

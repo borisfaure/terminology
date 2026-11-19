@@ -375,6 +375,8 @@ tytest_tymux_daemon_memfds(TermTymux *ts, const char *prefix)
 
 #define SESSION "ty-live"
 #define SEQ_CHECKED 2990
+/* lines long enough for a page to be worth compressing */
+#define COMPRESS_PAD "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define REATTACH_RUN_MIN 1900
 #define WIDE_MIN 5000
 #define SCREEN_ROWS 10
@@ -409,26 +411,32 @@ _backlog_find(Termpty *ty, const char *text)
  * the oldest, that read last_value, last_value - 1, ...; 0 if there is no
  * entry reading last_value. */
 static int
-_backlog_run(Termpty *ty, int last_value)
+_backlog_run_padded(Termpty *ty, int last_value, const char *pad)
 {
-   char last_text[16];
+   char last_text[256];
    int y, run = 0, value = last_value, n = _backlog_entries(ty);
 
-   snprintf(last_text, sizeof(last_text), "%d", last_value);
+   snprintf(last_text, sizeof(last_text), "%d%s", last_value, pad);
    y = _backlog_find(ty, last_text);
    if (y == 0) return 0;
    for (; y <= n && value >= 1; y++, value--)
      {
-        char expected[16], *line = tytest_tymux_backlog_line(ty, y);
+        char expected[256], *line = tytest_tymux_backlog_line(ty, y);
         Eina_Bool match;
 
-        snprintf(expected, sizeof(expected), "%d", value);
+        snprintf(expected, sizeof(expected), "%d%s", value, pad);
         match = line && !strcmp(line, expected);
         free(line);
         if (!match) break;
         run++;
      }
    return run;
+}
+
+static int
+_backlog_run(Termpty *ty, int last_value)
+{
+   return _backlog_run_padded(ty, last_value, "");
 }
 
 static int
@@ -1071,4 +1079,59 @@ int
 tytest_tymux_live_window(void)
 {
    return tytest_tymux_live_run(_live_window_body);
+}
+
+typedef struct
+{
+   TermTymux *ts;
+} Compress_Wait;
+
+/* Only the head and the pages the client still maps are left raw in the
+ * daemon, the others were compressed. */
+static Eina_Bool
+_compress_memfds_done(void *data)
+{
+   Compress_Wait *wait = data;
+
+   return tytest_tymux_daemon_memfds(wait->ts, "ty-backlog-") ==
+      _client_pages_mapped(wait->ts);
+}
+
+/* Pages that the client let go of are compressed by the daemon, and
+ * scrolling back to them rebuilds them. */
+static int
+_live_compress_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   Compress_Wait wait;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termtymux_viewport_set(ts, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty, "seq -f '%g" COMPRESS_PAD "' 1 4000; echo " WINDOW_MARKER
+                            "; seq 1 30\n"));
+   assert(tytest_tymux_wait(_window_marker_done, ty, 30.0));
+   assert(ts->pages_count > 3);
+   termtymux_viewport_set(ts, 0);
+   assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
+
+   wait.ts = ts;
+   assert(tytest_tymux_wait(_compress_memfds_done, &wait, 30.0));
+   assert(_client_pages_mapped(ts) < (int)ts->pages_count);
+
+   termtymux_viewport_set(ts, termpty_backlog_length(ty));
+   assert(_backlog_run_padded(ty, SEQ_CHECKED, COMPRESS_PAD) == SEQ_CHECKED);
+   assert(tytest_tymux_daemon_memfds(ts, "ty-export-") > 0);
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_compress(void)
+{
+   return tytest_tymux_live_run(_live_compress_body);
 }
