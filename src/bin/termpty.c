@@ -5301,6 +5301,79 @@ _ty_backlog_hook_replay(void *data, Termpty *ty EINA_UNUSED, const Termcell *cel
    termpty_text_save_top(dst, (Termcell *)cells, w);
 }
 
+typedef struct
+{
+   int new_entries;
+   int extensions;
+} Ty_Backlog_Extends_Count;
+
+static void
+_ty_backlog_hook_count_extends(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells EINA_UNUSED, ssize_t w EINA_UNUSED, Eina_Bool extends)
+{
+   Ty_Backlog_Extends_Count *count = data;
+
+   if (extends)
+     count->extensions++;
+   else
+     count->new_entries++;
+}
+
+/* Test: a logical line wrapped over more rows than the backlog ring has
+ * entries still merges into one entry, the hook reporting every row after
+ * the first as an extension. The daemon of tymux keeps a ring of 256
+ * entries and relies on this to feed its page store. */
+int
+tytest_backlog_hook_long_wrap(void)
+{
+   enum { RING = 256, WRAPPED_ROWS = 300 };
+   Termpty ty_storage, *ty = &ty_storage;
+   Termcell cells[10];
+   Ty_Backlog_Extends_Count count = { 0, 0 };
+   const Termsave *ts;
+   int i, j;
+
+   _ty_test_init(ty, 10, 5);
+   termpty_backlog_size_set(ty, RING);
+   termpty_backlog_hook_set(ty, _ty_backlog_hook_count_extends, &count);
+
+   memset(cells, 0, sizeof(cells));
+   for (j = 0; j < 10; j++)
+     cells[j].codepoint = 'a';
+   for (i = 0; i < RING + 20; i++)
+     termpty_text_save_top(ty, cells, 10);
+   assert(count.new_entries == RING + 20 && count.extensions == 0);
+
+   count.new_entries = 0;
+   for (i = 0; i < WRAPPED_ROWS; i++)
+     {
+        for (j = 0; j < 10; j++)
+          cells[j].codepoint = 'a' + (i % 26);
+        cells[9].att.autowrapped = (i < WRAPPED_ROWS - 1);
+        termpty_text_save_top(ty, cells, 10);
+     }
+   assert(count.new_entries == 1);
+   assert(count.extensions == WRAPPED_ROWS - 1);
+
+   ts = BACKLOG_ROW_GET(ty, 1);
+   assert(ts->w == 10 * WRAPPED_ROWS);
+   assert(ts->cells[0].codepoint == 'a');
+   assert(ts->cells[10 * (WRAPPED_ROWS - 1)].codepoint ==
+          (unsigned int)('a' + ((WRAPPED_ROWS - 1) % 26)));
+   assert(!ts->cells[ts->w - 1].att.autowrapped);
+
+   /* nothing merges into the line once it ended */
+   for (j = 0; j < 10; j++)
+     cells[j].codepoint = 'z';
+   termpty_text_save_top(ty, cells, 10);
+   assert(count.new_entries == 2);
+   assert(count.extensions == WRAPPED_ROWS - 1);
+   assert(BACKLOG_ROW_GET(ty, 2)->w == 10 * WRAPPED_ROWS);
+
+   termpty_backlog_hook_set(ty, NULL, NULL);
+   _ty_test_shutdown(ty);
+   return 0;
+}
+
 int
 tytest_backlog_hook_wrap_replay(void)
 {

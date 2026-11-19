@@ -375,8 +375,6 @@ tytest_tymux_daemon_memfds(TermTymux *ts, const char *prefix)
 
 #define SESSION "ty-live"
 #define SEQ_CHECKED 2990
-/* termd_tymux.c sends at most TERMD_TYMUX_ATTACH_BACKLOG_MAX rows on
- * attach, and the rows after the checked run take some of them */
 #define REATTACH_RUN_MIN 1900
 #define WIDE_MIN 5000
 #define SCREEN_ROWS 10
@@ -780,13 +778,13 @@ _never_done(void *data EINA_UNUSED)
    return EINA_FALSE;
 }
 
-/* The flood stays under the scrollback of the daemon (10000 entries), so
- * that the page asked for is not evicted while the client is not reading. A
- * full socket, and a queue past CLIENT_BACKLOG_HIGH, are still reached: the
- * 4000 lines of the first flood are some 2 MB of backlog messages. The 3000
- * lines of the second one only add screen updates behind the page.
- *
- * A client that does not read while a flood goes by has a full socket and
+/* The shell sets a title of 4000 characters COUNT times, each one a message
+ * to every client. */
+#define TITLE_FLOOD(COUNT) \
+   "T=$(printf '%04000d' 0); for i in $(seq 1 " #COUNT "); do " \
+   "printf '\\033]0;%s\\007' \"$T\"; done\n"
+
+/* A client that does not read while a flood goes by has a full socket and
  * a growing queue in the daemon: a page it asks for then must wait in that
  * queue, with its memfd, and still arrive when the client reads again. */
 static int
@@ -817,14 +815,15 @@ _live_pages_busy_body(void)
 
    /* fd is not read from now on, until the flood is over */
    assert(tytest_tymux_type(ts, ty, "seq 1 4000\n"));
+   assert(tytest_tymux_type(ts, ty, TITLE_FLOOD(100)));
    tytest_tymux_wait(_never_done, NULL, 3.0);
    req.page_id = attached.first_page_id;
    assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req,
                            sizeof(req)) == 0);
-   /* more screen updates, which queue behind the page in the daemon: more
-    * than the 4096 bytes a read takes, so that a read that picks up the
-    * page memfd ends well after the page message */
-   assert(tytest_tymux_type(ts, ty, "seq 1 3000\n"));
+   /* more messages, which queue behind the page in the daemon: more than
+    * the 4096 bytes a read takes, so that a read that picks up the page
+    * memfd ends well after the page message */
+   assert(tytest_tymux_type(ts, ty, TITLE_FLOOD(10)));
    tytest_tymux_wait(_never_done, NULL, 3.0);
 
    for (;;)
