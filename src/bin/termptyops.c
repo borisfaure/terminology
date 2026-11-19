@@ -896,15 +896,24 @@ termpty_cursor_copy(Termpty *ty, Eina_Bool save)
 }
 
 
+/* The row above the screen may belong to a backlog entry termpty does not
+ * own, which has no writeable row: read it instead. */
+static Eina_Bool
+_row_autowrapped(Termpty *ty, int y)
+{
+   ssize_t wlen = 0;
+   const Termcell *cells = termpty_cellrow_get_writeable(ty, y, &wlen);
+
+   if (!cells)
+     cells = termpty_cellrow_get(ty, y, &wlen);
+   return cells && (wlen > 0) && cells[wlen - 1].att.autowrapped;
+}
+
 void
 termpty_move_cursor(Termpty *ty, int cx, int cy)
 {
    int cur_cx = ty->cursor_state.cx;
    int cur_cy = ty->cursor_state.cy;
-   /* Use the writeable (live) accessor: autowrapped is a parser-semantic flag
-    * that must reflect the current live state, not any sync snapshot. */
-   Termcell *cells;
-   ssize_t wlen;
    int n_to_down = 0;
    int n_to_right = 0;
 
@@ -914,9 +923,7 @@ termpty_move_cursor(Termpty *ty, int cx, int cy)
         if (cur_cy < cy)
           {
              /* go down */
-             cells = termpty_cellrow_get_writeable(ty, cur_cy, &wlen);
-             assert(cells);
-             if (cells[wlen-1].att.autowrapped)
+             if (_row_autowrapped(ty, cur_cy))
                {
                   n_to_right += ty->w;
                }
@@ -929,9 +936,7 @@ termpty_move_cursor(Termpty *ty, int cx, int cy)
         else
           {
              /* go up */
-             cells = termpty_cellrow_get_writeable(ty, cur_cy - 1, &wlen);
-             assert(cells);
-             if (cells[wlen-1].att.autowrapped)
+             if (_row_autowrapped(ty, cur_cy - 1))
                {
                   n_to_right -= ty->w;
                }

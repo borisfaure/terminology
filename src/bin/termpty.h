@@ -371,7 +371,9 @@ struct tag_Termsave
 {
    unsigned int   gen  : 8;
    unsigned int   comp : 1;
-   unsigned int   z    : 1;
+   /* The cells belong to someone else: termpty never frees, reallocates or
+    * writes them. See termpty_backlog_external_push(). */
+   unsigned int   ext  : 1;
    unsigned int   w    : 22;
    /* Cells the allocation holds, which is >= 'w': a row keeps its block when
     * rewritten. Free on LP64, where the pointer below already forced padding. */

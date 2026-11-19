@@ -1179,7 +1179,7 @@ add_new_ts:
    if (ty->backlog_hook.func)
      ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w);
 
-   ty->backlog_beacon.screen_y += (w == 0) ? 1 : DIV_ROUND_UP(w, ty->w);
+   ty->backlog_beacon.screen_y += termpty_backlog_entry_rows(ty, w);
    ty->backlog_beacon.backlog_y++;
    if (ty->backlog_beacon.backlog_y >= (int)ty->backsize)
      {
@@ -1244,7 +1244,8 @@ termpty_backscroll_adjust(Termpty *ty, int *scroll)
 
 /* @requested_y unit is in visual lines on the screen */
 static Termcell*
-_termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret)
+_termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
+                                 Eina_Bool *ext)
 {
    int backlog_y = ty->backlog_beacon.backlog_y;
    int screen_y = ty->backlog_beacon.screen_y;
@@ -1287,6 +1288,7 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret)
              *wret = ts->w - delta * ty->w;
              if (*wret > ty->w)
                *wret = ty->w;
+             if (ext) *ext = ts->ext;
              return &ts->cells[delta * ty->w];
           }
         backlog_y++;
@@ -1312,6 +1314,7 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret)
              *wret = ts->w - delta * ty->w;
              if (*wret > ty->w)
                *wret = ty->w;
+             if (ext) *ext = ts->ext;
              return &ts->cells[delta * ty->w];
           }
         screen_y -= nb_lines;
@@ -1323,7 +1326,8 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret)
 
 /* @requested_y unit is in visual lines on the screen */
 static Termcell *
-_termpty_cellrow_live_get(Termpty *ty, int y_requested, ssize_t *wret)
+_termpty_cellrow_live_get(Termpty *ty, int y_requested, ssize_t *wret,
+                          Eina_Bool *ext)
 {
    if (y_requested >= 0)
      {
@@ -1337,7 +1341,7 @@ _termpty_cellrow_live_get(Termpty *ty, int y_requested, ssize_t *wret)
    if (!ty->back)
      return NULL;
 
-   return _termpty_cellrow_from_beacon_get(ty, y_requested, wret);
+   return _termpty_cellrow_from_beacon_get(ty, y_requested, wret, ext);
 }
 
 /* Read accessor: returns the snapshot row during a sync window (pre-BSU state),
@@ -1355,15 +1359,19 @@ termpty_cellrow_get(Termpty *ty, int y_requested, ssize_t *wret)
                                      ty->sync_output.shadow_w);
         return ty->sync_output.shadow_rows[y_requested];
      }
-   return _termpty_cellrow_live_get(ty, y_requested, wret);
+   return _termpty_cellrow_live_get(ty, y_requested, wret, NULL);
 }
 
-/* Write accessor: always returns the live (mutable) row.
+/* Write accessor: always returns the live (mutable) row, or NULL for a row
+ * of a backlog entry termpty does not own.
  * Snapshot was taken eagerly at BSU, so no per-write COW is needed here. */
 Termcell *
 termpty_cellrow_get_writeable(Termpty *ty, int y_requested, ssize_t *wret)
 {
-   return _termpty_cellrow_live_get(ty, y_requested, wret);
+   Eina_Bool ext = EINA_FALSE;
+   Termcell *cells = _termpty_cellrow_live_get(ty, y_requested, wret, &ext);
+
+   return ext ? NULL : cells;
 }
 
 /* @requested_y unit is in visual lines on the screen */
@@ -1384,7 +1392,7 @@ termpty_cell_get(Termpty *ty, int y_requested, int x_requested)
    if (!ty->back)
      return NULL;
 
-   cells = _termpty_cellrow_from_beacon_get(ty, y_requested, &wret);
+   cells = _termpty_cellrow_from_beacon_get(ty, y_requested, &wret, NULL);
    if (!cells || x_requested >= wret)
      return NULL;
    return cells + x_requested;
@@ -5208,6 +5216,61 @@ tytest_backlog_wide_entry_rows(void)
    ty.backlog_beacon.screen_y = 0;
    ty.backlog_beacon.backlog_y = 0;
    assert(termpty_backlog_length(&ty) == 4);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: backlog entries pointing at cells termpty does not own count rows the
+ * way owned ones do, can be repointed, dropped from the old end, are never
+ * handed out writeable, and are never freed by termpty. The cells are static:
+ * freeing them would be caught by ASan. */
+int
+tytest_backlog_external(void)
+{
+   static Termcell cells[40];
+   Termpty ty;
+   ssize_t w = 0;
+   int i;
+
+   _ty_test_init(&ty, 10, 5);
+   termpty_backlog_size_set(&ty, 8);
+   for (i = 0; i < 40; i++)
+     cells[i].codepoint = 'a' + (i % 26);
+
+   termpty_backlog_external_push(&ty, cells, 4);
+   termpty_backlog_external_push(&ty, cells, 25);
+   termpty_backlog_external_push(&ty, cells, 0);
+   assert(termpty_backlog_length(&ty) == 1 + 3 + 1);
+
+   /* the beacon is set now: growing a counted entry moves it */
+   termpty_backlog_external_set(&ty, 2, cells, 35);
+   assert(termpty_backlog_length(&ty) == 6);
+
+   termpty_backlog_external_drop_oldest(&ty, 1);
+   assert(termpty_backlog_length(&ty) == 5);
+
+   assert(termpty_cellrow_get_writeable(&ty, -1, &w) == NULL);
+   assert(termpty_cellrow_get(&ty, -1, &w) == cells);
+
+   /* moving the cursor over them, the empty newest one included, only
+    * reads them */
+   termpty_move_cursor(&ty, 0, -1);
+   termpty_move_cursor(&ty, 3, -4);
+   ty_sb_free(&ty.write_buffer);
+
+   /* an owned row appended after external ones is still writeable */
+   termpty_text_save_top(&ty, cells, 4);
+   assert(termpty_backlog_length(&ty) == 6);
+   assert(termpty_cellrow_get_writeable(&ty, -1, &w) != NULL);
+   assert(termpty_cellrow_get_writeable(&ty, -1, &w) != cells);
+
+   /* a wrapped owned row growing over an external one copies it first */
+   termpty_backlog_external_push(&ty, cells, 10);
+   cells[9].att.autowrapped = 1;
+   termpty_text_save_top(&ty, cells + 20, 3);
+   cells[9].att.autowrapped = 0;
+   assert(termpty_cellrow_get_writeable(&ty, -1, &w) != NULL);
 
    _ty_test_shutdown(&ty);
    return 0;

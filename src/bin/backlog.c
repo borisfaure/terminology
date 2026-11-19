@@ -61,7 +61,7 @@ termpty_save_new(Termpty *ty, Termsave *ts, int w)
     * settles at the longest line it has held and stops allocating. Rows stay
     * trimmed to their content, so backlog memory does not scale with
     * scrollback times columns. */
-   if (ts->cells && !ts->comp && (ts->cap >= (unsigned int)w))
+   if (ts->cells && !ts->comp && !ts->ext && (ts->cap >= (unsigned int)w))
      {
         termpty_cells_refs_release(ty, ts->cells, ts->w);
         /* Zeroing is only needed when the caller's copy does bookkeeping:
@@ -95,7 +95,21 @@ termpty_save_expand(Termpty *ty, Termsave *ts, Termcell *cells, size_t delta)
    Termcell *newcells;
    size_t need = ts->w + delta;
 
-   if (need > ts->cap)
+   if (ts->ext)
+     {
+        /* Cells termpty does not own are never written: grow a copy. */
+        size_t cap = MAX(need, (size_t)ts->w * 2);
+
+        newcells = malloc(cap * sizeof(Termcell));
+        if (!newcells)
+          return NULL;
+        memcpy(newcells, ts->cells, ts->w * sizeof(Termcell));
+        _accounting_change(cap * sizeof(Termcell));
+        ts->cap = cap;
+        ts->cells = newcells;
+        ts->ext = 0;
+     }
+   else if (need > ts->cap)
      {
         /* grown geometrically, else each wrapped row copies the line whole */
         size_t cap = MAX(need, (size_t)ts->cap * 2);
@@ -128,11 +142,14 @@ termpty_save_free(Termpty *ty, Termsave *ts)
    if (ts->comp) ts_comp--;
    else ts_uncomp--;
    ts_freeops++;
-   termpty_cells_refs_release(ty, ts->cells, ts->w);
-
-   free(ts->cells);
+   if (!ts->ext)
+     {
+        termpty_cells_refs_release(ty, ts->cells, ts->w);
+        free(ts->cells);
+        _accounting_change((-1) * (int64_t)(ts->cap * sizeof(Termcell)));
+     }
    ts->cells = NULL;
-   _accounting_change((-1) * (int64_t)(ts->cap * sizeof(Termcell)));
+   ts->ext = 0;
    ts->w = 0;
    ts->cap = 0;
 }
@@ -242,4 +259,76 @@ end:
    /* Reset beacon */
    ty->backlog_beacon.screen_y = 0;
    ty->backlog_beacon.backlog_y = 0;
+}
+
+void
+termpty_backlog_external_push(Termpty *ty, Termcell *cells, ssize_t w)
+{
+   Termsave *ts;
+
+   EINA_SAFETY_ON_NULL_RETURN(cells);
+   if (ty->backsize == 0)
+     return;
+
+   ts = BACKLOG_ROW_GET(ty, 0);
+   termpty_save_free(ty, ts);
+   ts->cells = cells;
+   ts->w = w;
+   ts->ext = 1;
+   ty->backpos++;
+   if (ty->backpos >= ty->backsize)
+     ty->backpos = 0;
+
+   ty->backlog_beacon.screen_y += termpty_backlog_entry_rows(ty, w);
+   ty->backlog_beacon.backlog_y++;
+   if (ty->backlog_beacon.backlog_y >= (int)ty->backsize)
+     {
+        ty->backlog_beacon.screen_y = 0;
+        ty->backlog_beacon.backlog_y = 0;
+     }
+}
+
+void
+termpty_backlog_external_set(Termpty *ty, int backlog_y,
+                             Termcell *cells, ssize_t w)
+{
+   Termsave *ts;
+   int old_rows;
+
+   EINA_SAFETY_ON_NULL_RETURN(cells);
+   if ((backlog_y < 1) || (backlog_y >= (int)ty->backsize))
+     return;
+
+   ts = BACKLOG_ROW_GET(ty, backlog_y);
+   old_rows = termpty_backlog_entry_rows(ty, ts->w);
+   termpty_save_free(ty, ts);
+   ts->cells = cells;
+   ts->w = w;
+   ts->ext = 1;
+
+   if (backlog_y <= ty->backlog_beacon.backlog_y)
+     ty->backlog_beacon.screen_y += termpty_backlog_entry_rows(ty, w)
+                                  - old_rows;
+}
+
+void
+termpty_backlog_external_drop_oldest(Termpty *ty, size_t count)
+{
+   int backlog_y;
+
+   for (backlog_y = (int)ty->backsize - 1; (backlog_y >= 1) && count;
+        backlog_y--)
+     {
+        Termsave *ts = BACKLOG_ROW_GET(ty, backlog_y);
+
+        if (!ts->cells)
+          continue;
+        termpty_save_free(ty, ts);
+        count--;
+        if (backlog_y <= ty->backlog_beacon.backlog_y)
+          {
+             ty->backlog_beacon.screen_y = 0;
+             ty->backlog_beacon.backlog_y = 0;
+          }
+     }
 }

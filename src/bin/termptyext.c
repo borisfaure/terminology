@@ -338,10 +338,13 @@ _handle_link(Termpty *ty, const Eina_Unicode *buf)
         ssize_t w;
 
         cells = termpty_cellrow_get_writeable(ty, sd->mouse.cy, &w);
-        termpty_reset_att(&cells[sd->mouse.cx].att);
-        cells[sd->mouse.cx].att.bold = 1;
-        cells[sd->mouse.cx].att.fg = COL_WHITE;
-        cells[sd->mouse.cx].att.bg = COL_RED;
+        if (cells)
+          {
+             termpty_reset_att(&cells[sd->mouse.cx].att);
+             cells[sd->mouse.cx].att.bold = 1;
+             cells[sd->mouse.cx].att.fg = COL_WHITE;
+             cells[sd->mouse.cx].att.bg = COL_RED;
+          }
      }
 
    /* skip type */
