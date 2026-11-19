@@ -26,6 +26,7 @@ A simple documentation to navigate through the C files:
 * `src/bin/options_wallpaper.c`: the settings panel to configure a wallpaper
 * `src/bin/sel.c`: the tab selector
 * `src/bin/termcmd.c` handles custom terminology commands
+* `src/bin/termd_backlog.c`: the scrollback of a `tymuxd` session, in memfd pages its clients map
 * `src/bin/termd_tymux.c`: publishes a terminal running in `tymuxd` to its clients
 * `src/bin/termio.c`: the core term widget with the textgrid
 * `src/bin/termiolink.c`: link detection in the terminal
