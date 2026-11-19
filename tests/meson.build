@@ -108,7 +108,8 @@ if tests
     # Drives a real tymuxd through the native client built into tytest.
     test('tymux-live',
          tytest,
-         args: ['tymux_live_backlog'],
+         args: ['tymux_live_backlog', 'tymux_live_pages',
+                'tymux_live_pages_busy'],
          depends: [tymuxd],
          timeout: 120)
   endif

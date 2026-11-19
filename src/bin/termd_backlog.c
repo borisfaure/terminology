@@ -245,6 +245,13 @@ termd_backlog_page_fd(TermDBacklog *bl, uint32_t page_id)
    return page ? page->fd : -1;
 }
 
+Eina_Bool
+termd_backlog_page_exists(TermDBacklog *bl, uint32_t page_id)
+{
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bl, EINA_FALSE);
+   return _page_find(bl, page_id) != NULL;
+}
+
 void
 termd_backlog_hold(TermDBacklog *bl, uint32_t page_id)
 {
@@ -402,6 +409,8 @@ tytest_termd_backlog_pages(void)
      }
 
    assert(termd_backlog_page_fd(bl, 3) < 0);
+   assert(termd_backlog_page_exists(bl, 2));
+   assert(!termd_backlog_page_exists(bl, 3));
    termd_backlog_hold(bl, 3);
    termd_backlog_release(bl, 3);
    termd_backlog_free(bl);

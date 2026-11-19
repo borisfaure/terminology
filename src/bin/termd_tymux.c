@@ -11,6 +11,7 @@
 #include "config.h"
 #include "termpty.h"
 #include "termsrv.h"
+#include "termd_backlog.h"
 #include "backlog.h"
 #include "termd_tymux.h"
 
@@ -51,6 +52,14 @@ typedef enum
 
 typedef struct
 {
+   size_t offset;
+   /* bytes of the message: the fd must not go out with more than that */
+   size_t length;
+   int    fd;
+} QueuedFd;
+
+typedef struct
+{
    int               fd;
    Ecore_Fd_Handler *handler;
    TermDTymux       *td;
@@ -64,11 +73,17 @@ typedef struct
    /* TSRV_MSG_BACKLOG is being withheld until the queue drains, see
     * CLIENT_BACKLOG_HIGH/LOW */
    Eina_Bool         backlog_out_of_sync : 1;
+   /* ids of the backlog pages this client holds, as uintptr_t, ascending */
+   Eina_List        *held_pages;
+   /* memfds waiting to go out with their message, in order: each rides on
+    * the first byte of the message that starts at offset in out */
+   Eina_List        *queued_fds;
 } Client;
 
 struct tag_TermDTymux
 {
    Termpty          *pty;
+   TermDBacklog     *backlog;
    Config           *config;
    int               shm_fd;
    TermSrvShmHeader *shm;
@@ -84,6 +99,7 @@ struct tag_TermDTymux
     * off the screen are not streamed to it, it saves them locally */
    Client           *backlog_skip;
    Eina_Bool         dirty : 1;
+   Eina_Bool         backlog_append_failed : 1;
 };
 
 static uint64_t
@@ -113,6 +129,7 @@ _screen_flush(TermDTymux *td)
 }
 
 static void _client_del(Client *client);
+static void _client_pages_prune(Client *client);
 static void _client_free(Client *client);
 static void _client_attach_backlog_send(Client *client);
 static Eina_Bool _client_send(Client *client, TermSrvMsgType type,
@@ -152,28 +169,83 @@ _client_hang_up(Client *client)
    shutdown(client->fd, SHUT_RDWR);
 }
 
+/* Send the first bytes of the output queue, up to bytes_max: with the memfd
+ * queued for its start if there is one, which then goes out on the first
+ * byte taken. Returns the bytes taken, 0 if the socket is full, -1 if the
+ * client is gone. */
+static ssize_t
+_client_out_send(Client *client, size_t bytes_max, QueuedFd *queued)
+{
+   const char *bytes = (const char *)eina_binbuf_string_get(client->out);
+   struct iovec iov = { .iov_base = (void *)bytes, .iov_len = bytes_max };
+   union {
+      char buf[CMSG_SPACE(sizeof(int))];
+      struct cmsghdr align;
+   } control;
+   struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+   ssize_t n;
+
+   if (queued)
+     {
+        struct cmsghdr *cm;
+
+        memset(&control, 0, sizeof(control));
+        msg.msg_control = control.buf;
+        msg.msg_controllen = sizeof(control.buf);
+        cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &queued->fd, sizeof(int));
+     }
+   do
+     n = sendmsg(client->fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+   while (n < 0 && errno == EINTR);
+   if (n < 0)
+     return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+   return n;
+}
+
 /* Send what the socket takes without blocking, watching for it to take
  * more if needed. Returns EINA_FALSE if the client is gone. */
 static Eina_Bool
 _client_flush(Client *client)
 {
    size_t len = eina_binbuf_length_get(client->out);
-   ssize_t n;
 
-   if (len > 0)
+   while (len > 0)
      {
-        n = send(client->fd, eina_binbuf_string_get(client->out), len,
-                 MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n < 0)
+        QueuedFd *head = eina_list_data_get(client->queued_fds);
+        QueuedFd *with_fd = NULL;
+        size_t bytes_max = len;
+        ssize_t n;
+        Eina_List *l;
+
+        if (head && head->offset == 0)
           {
-             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-               return EINA_FALSE;
-             n = 0;
+             with_fd = head;
+             bytes_max = MIN(head->length, len);
+          }
+        else if (head)
+          bytes_max = head->offset;
+        n = _client_out_send(client, bytes_max, with_fd);
+        if (n < 0)
+          return EINA_FALSE;
+        if (n == 0)
+          break;
+        if (with_fd)
+          {
+             close(with_fd->fd);
+             free(with_fd);
+             client->queued_fds = eina_list_remove_list(client->queued_fds,
+                                                        client->queued_fds);
           }
         eina_binbuf_remove(client->out, 0, n);
         len -= n;
         if (n > 0)
           client->last_progress = ecore_loop_time_get();
+        EINA_LIST_FOREACH(client->queued_fds, l, head)
+          head->offset -= n;
      }
    ecore_main_fd_handler_active_set(client->handler,
                                     ECORE_FD_READ | (len ? ECORE_FD_WRITE : 0));
@@ -283,6 +355,8 @@ static void
 _flush_and_notify(TermDTymux *td)
 {
    Termpty *ty = td->pty;
+   Eina_List *l;
+   Client *client;
    TermSrvMsgNotify notify = {
         .appcursor = ty->termstate.appcursor,
         .appkeypad = ty->termstate.alt_kp,
@@ -302,6 +376,11 @@ _flush_and_notify(TermDTymux *td)
    /* lines that scrolled off before this frame so a client applies them to
     * its backlog before the frame that no longer shows them */
    _backlog_pending_flush(td);
+
+   notify.first_page_id = termd_backlog_first_id(td->backlog);
+   notify.page_count = termd_backlog_count(td->backlog);
+   EINA_LIST_FOREACH(td->clients, l, client)
+     _client_pages_prune(client);
 
    notify.write_seq = _screen_flush(td);
    _broadcast(td, TSRV_MSG_NOTIFY, &notify, sizeof(notify));
@@ -391,7 +470,9 @@ _backlog_cleared(TermDTymux *td)
 
 /* Called synchronously whenever a line permanently enters the daemon's own
  * backlog (termpty_text_save_top()), i.e. potentially many times between
- * two animator ticks under a flood such as `seq 1 1000000`. Pack it
+ * two animator ticks under a flood such as `seq 1 1000000`. It always
+ * goes to the page store, which clients map; then, for the clients that
+ * still read the stream, pack it
  * straight into td->backlog_pending (no intermediate copy: CELLS is
  * exactly TermSrvCell laid out, per the _Static_assert above), flushing
  * what is there first if the line would not fit in one TSRV_MSG_BACKLOG
@@ -405,7 +486,7 @@ _backlog_cleared(TermDTymux *td)
  * on its own. A CELLS == NULL call reports that the backlog was just
  * cleared, see _backlog_cleared(). */
 static void
-_cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w, Eina_Bool extends EINA_UNUSED)
+_cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w, Eina_Bool extends)
 {
    TermDTymux *td = data;
    uint32_t off, cols = (uint32_t)w;
@@ -415,6 +496,12 @@ _cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssiz
      {
         _backlog_cleared(td);
         return;
+     }
+   if (!termd_backlog_append(td->backlog, cells, w, extends) &&
+       !td->backlog_append_failed)
+     {
+        ERR("cannot store the backlog in pages");
+        td->backlog_append_failed = EINA_TRUE;
      }
    if (!_td_has_backlog_client(td))
      return;
@@ -644,7 +731,9 @@ _client_attach(Client *client, TermSrvAttachMode mode)
    Client *other;
 
    if (termsrv_send_attached(client->fd, td->shm_fd, ty->w, ty->h,
-                             ty->pid > 0 ? ty->pid : -1, 0, 0) < 0)
+                             ty->pid > 0 ? ty->pid : -1,
+                             termd_backlog_first_id(td->backlog),
+                             termd_backlog_count(td->backlog)) < 0)
      {
         _client_del(client);
         return;
@@ -711,6 +800,132 @@ _client_resize(Client *client, const TermSrvMsgResize *resize)
    td->backlog_skip = NULL;
 }
 
+static Eina_Bool
+_client_page_held(const Client *client, uint32_t page_id)
+{
+   /* page ids start at 0, so look for the node, not the data */
+   return eina_list_data_find_list(client->held_pages,
+                                   (void *)(uintptr_t)page_id) != NULL;
+}
+
+/* Drop the holds on pages the store evicted since: the client has no reason
+ * to release them, and the list must not grow with the session. */
+static void
+_client_pages_prune(Client *client)
+{
+   uint32_t first = termd_backlog_first_id(client->td->backlog);
+
+   while (client->held_pages &&
+          (uintptr_t)eina_list_data_get(client->held_pages) < first)
+     client->held_pages = eina_list_remove_list(client->held_pages,
+                                                client->held_pages);
+}
+
+static int
+_page_id_cmp(const void *a, const void *b)
+{
+   uintptr_t ia = (uintptr_t)a, ib = (uintptr_t)b;
+
+   return (ia > ib) - (ia < ib);
+}
+
+static void
+_client_page_refuse(Client *client, const TermSrvMsgBacklogPageId *reply)
+{
+   if (!_client_send(client, TSRV_MSG_BACKLOG_PAGE, reply, sizeof(*reply)))
+     _client_hang_up(client);
+}
+
+/* Queue the reply in the output, ahead of what comes later, with a duplicate
+ * of the page memfd that _client_flush() passes along with it, so that a
+ * full socket only delays the page. A page that exists but cannot be
+ * exported is answered without a memfd, so the client stops waiting for
+ * it. An unknown or evicted page gets no reply. */
+static void
+_client_page_send(Client *client, uint32_t page_id)
+{
+   TermSrvMsgBacklogPageId reply = { page_id };
+   TermDTymux *td = client->td;
+   size_t length;
+   int page_fd;
+   QueuedFd *queued;
+
+   _client_pages_prune(client);
+   if (!termd_backlog_page_exists(td->backlog, page_id))
+     return;
+   page_fd = termd_backlog_page_fd(td->backlog, page_id);
+   if (page_fd < 0)
+     {
+        _client_page_refuse(client, &reply);
+        return;
+     }
+   if (eina_list_count(client->queued_fds) >= TERMSRV_READER_FDS_MAX)
+     {
+        WRN("client %d asks for too many pages", client->fd);
+        _client_hang_up(client);
+        return;
+     }
+   length = sizeof(TermSrvMsgHdr) + sizeof(reply);
+   if (eina_binbuf_length_get(client->out) + length > CLIENT_OUT_MAX)
+     {
+        WRN("client %d does not keep up", client->fd);
+        _client_hang_up(client);
+        return;
+     }
+   queued = malloc(sizeof(*queued));
+   if (!queued)
+     {
+        _client_page_refuse(client, &reply);
+        return;
+     }
+   queued->fd = fcntl(page_fd, F_DUPFD_CLOEXEC, 0);
+   if (queued->fd < 0)
+     {
+        free(queued);
+        _client_page_refuse(client, &reply);
+        return;
+     }
+   /* in the FIFO before the message: sending it already tries to flush, and
+    * queued may be gone when that returns */
+   queued->offset = eina_binbuf_length_get(client->out);
+   queued->length = length;
+   client->queued_fds = eina_list_append(client->queued_fds, queued);
+   if (!_client_send(client, TSRV_MSG_BACKLOG_PAGE, &reply, sizeof(reply)))
+     {
+        _client_hang_up(client);
+        return;
+     }
+   /* the flush may have deleted the client, which let go of its holds */
+   if (client->dead || _client_page_held(client, page_id))
+     return;
+   client->held_pages = eina_list_sorted_insert(client->held_pages,
+                                                _page_id_cmp,
+                                                (void *)(uintptr_t)page_id);
+   termd_backlog_hold(td->backlog, page_id);
+}
+
+static void
+_client_page_release(Client *client, uint32_t page_id)
+{
+   if (!_client_page_held(client, page_id))
+     return;
+   client->held_pages = eina_list_remove(client->held_pages,
+                                         (void *)(uintptr_t)page_id);
+   termd_backlog_release(client->td->backlog, page_id);
+}
+
+static void
+_client_map_send(Client *client, const TermSrvMsgBacklogMapReq *req)
+{
+   unsigned char buf[TERMSRV_MAX_MSG_PAYLOAD];
+   uint32_t len = termd_backlog_map_write(client->td->backlog,
+                                          req->first_page_id, req->count,
+                                          buf, sizeof(buf));
+
+   if (len > 0 && !_client_send(client, TSRV_MSG_BACKLOG_MAP, buf, len))
+     _client_hang_up(client);
+}
+
 /* Returns EINA_FALSE if the client must go */
 static Eina_Bool
 _client_msg_handle(Client *client, int type, void *payload, uint32_t size)
@@ -748,6 +963,20 @@ _client_msg_handle(Client *client, int type, void *payload, uint32_t size)
       case TSRV_MSG_RESIZE:
          if (size == sizeof(TermSrvMsgResize))
            _client_resize(client, payload);
+         break;
+      case TSRV_MSG_BACKLOG_PAGE_REQ:
+         if (size == sizeof(TermSrvMsgBacklogPageId))
+           _client_page_send(client,
+                             ((TermSrvMsgBacklogPageId *)payload)->page_id);
+         break;
+      case TSRV_MSG_BACKLOG_PAGE_RELEASE:
+         if (size == sizeof(TermSrvMsgBacklogPageId))
+           _client_page_release(client,
+                                ((TermSrvMsgBacklogPageId *)payload)->page_id);
+         break;
+      case TSRV_MSG_BACKLOG_MAP_REQ:
+         if (size == sizeof(TermSrvMsgBacklogMapReq))
+           _client_map_send(client, payload);
          break;
       default:
          break;
@@ -802,11 +1031,19 @@ _cb_client_data(void *data, Ecore_Fd_Handler *fd_handler)
 static void
 _client_free(Client *client)
 {
+   QueuedFd *queued;
+
    if (client->handler)
      ecore_main_fd_handler_del(client->handler);
    close(client->fd);
    eina_binbuf_free(client->out);
    termsrv_reader_clear(&client->reader);
+   eina_list_free(client->held_pages);
+   EINA_LIST_FREE(client->queued_fds, queued)
+     {
+        close(queued->fd);
+        free(queued);
+     }
    free(client);
 }
 
@@ -818,6 +1055,9 @@ _client_del(Client *client)
    if (client->dead)
      return;
    client->dead = EINA_TRUE;
+   while (client->held_pages)
+     _client_page_release(client,
+                          (uintptr_t)eina_list_data_get(client->held_pages));
    td->clients = eina_list_remove(td->clients, client);
    if (client->role == CLIENT_PAUSED)
      td->paused = eina_list_remove(td->paused, client);
@@ -906,6 +1146,10 @@ termd_tymux_new(const char *name, const char *cmd)
    td->config->scrollback = 10000;
    td->config->term_type = TERM_TYPE_XTERM_256COLOR;
 
+   td->backlog = termd_backlog_new(name, td->config->scrollback);
+   if (!td->backlog)
+     goto err;
+
    snprintf(memfd_name, sizeof(memfd_name), "tymux-%s", name);
    td->shm_fd = memfd_create(memfd_name, MFD_CLOEXEC);
    if (td->shm_fd < 0)
@@ -988,6 +1232,7 @@ termd_tymux_free(TermDTymux *td)
      munmap(td->shm, TERMSRV_SHM_TOTAL_SIZE);
    if (td->shm_fd >= 0)
      close(td->shm_fd);
+   termd_backlog_free(td->backlog);
    free(td->config);
    free(td);
 }

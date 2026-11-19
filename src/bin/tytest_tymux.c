@@ -6,8 +6,10 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <Elementary.h>
@@ -460,4 +462,327 @@ int
 tytest_tymux_live_backlog(void)
 {
    return tytest_tymux_live_run(_live_backlog_body);
+}
+
+/* Next message from fd within timeout_ms: its type, or 0 if none came, -1
+ * on error. *payload and *pass_fd are the caller's to free and close. */
+static int
+_pages_recv(TermSrvReader *reader, int fd, int timeout_ms,
+            void **payload, uint32_t *size, int *pass_fd)
+{
+   struct pollfd pfd = { .fd = fd, .events = POLLIN };
+   int ignored_fd = -1, type;
+
+   if (!pass_fd)
+     pass_fd = &ignored_fd;
+   type = termsrv_reader_next_fd(reader, payload, size, pass_fd);
+   while (type == 0)
+     {
+        if (poll(&pfd, 1, timeout_ms) <= 0)
+          return 0;
+        if (termsrv_reader_fill(reader, fd) < 0 && !reader->eof)
+          return -1;
+        type = termsrv_reader_next_fd(reader, payload, size, pass_fd);
+        if (type == 0 && reader->eof)
+          return -1;
+     }
+   if (pass_fd == &ignored_fd && ignored_fd >= 0)
+     close(ignored_fd);
+   return type;
+}
+
+/* The number a backlog entry spells, -1 if it is not just digits. */
+static long
+_pages_entry_number(const TermSrvCell *cells, uint32_t w)
+{
+   long value = 0;
+   uint32_t i;
+
+   for (i = 0; i < w && cells[i].codepoint != ' ' && cells[i].codepoint != 0; i++)
+     {
+        if (cells[i].codepoint < '0' || cells[i].codepoint > '9')
+          return -1;
+        value = value * 10 + (cells[i].codepoint - '0');
+     }
+   return (i == 0) ? -1 : value;
+}
+
+static Eina_Bool
+_pages_map_entries(int fd, TermSrvReader *reader, uint32_t first,
+                   uint32_t count, uint32_t *oldest_entries, uint32_t *total)
+{
+   uint32_t next = first;
+
+   *total = 0;
+   while (next - first < count)
+     {
+        TermSrvMsgBacklogMapReq req = { next, first + count - next };
+        TermSrvMsgBacklogMapReq *echo;
+        void *payload;
+        uint32_t size, off = sizeof(req), page_id, num;
+        const uint32_t *widths;
+        int type;
+
+        if (termsrv_msg_send(fd, TSRV_MSG_BACKLOG_MAP_REQ, &req, sizeof(req)) < 0)
+          return EINA_FALSE;
+        for (;;)
+          {
+             type = _pages_recv(reader, fd, 5000, &payload, &size, NULL);
+             if (type <= 0 || type == TSRV_MSG_BACKLOG_MAP)
+               break;
+             free(payload);
+          }
+        if (type != TSRV_MSG_BACKLOG_MAP || size < sizeof(req))
+          return EINA_FALSE;
+        echo = payload;
+        if (echo->first_page_id != next || echo->count == 0)
+          {
+             free(payload);
+             return EINA_FALSE;
+          }
+        while (termsrv_backlog_map_page_next(payload, size, &off, &page_id,
+                                             &num, &widths) > 0)
+          {
+             if (next == first && page_id == first)
+               *oldest_entries = num;
+             *total += num;
+          }
+        next += echo->count;
+        free(payload);
+     }
+   return EINA_TRUE;
+}
+
+static Eina_Bool
+_pages_check_oldest(int fd, TermSrvReader *reader, uint32_t first,
+                    uint32_t num_entries)
+{
+   TermSrvMsgBacklogPageId req = { first };
+   const TermSrvBacklogPage *page;
+   const TermSrvCell *cells;
+   TermSrvMsgBacklogPageId *reply;
+   void *payload;
+   uint32_t size, i;
+   int type, page_fd = -1;
+   long expected = -1;
+   Eina_Bool ok = EINA_TRUE;
+   size_t map_size = TERMSRV_BACKLOG_PAGE_SIZE;
+
+   if (termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) < 0)
+     return EINA_FALSE;
+   do
+     {
+        type = _pages_recv(reader, fd, 5000, &payload, &size, &page_fd);
+        if (type > 0 && type != TSRV_MSG_BACKLOG_PAGE)
+          {
+             free(payload);
+             if (page_fd >= 0) close(page_fd);
+             page_fd = -1;
+          }
+     }
+   while (type > 0 && type != TSRV_MSG_BACKLOG_PAGE);
+   if (type != TSRV_MSG_BACKLOG_PAGE || page_fd < 0 ||
+       size != sizeof(*reply))
+     return EINA_FALSE;
+   reply = payload;
+   ok = reply->page_id == first;
+   free(payload);
+   page = mmap(NULL, map_size, PROT_READ, MAP_SHARED, page_fd, 0);
+   close(page_fd);
+   if (page == MAP_FAILED)
+     return EINA_FALSE;
+   cells = (const TermSrvCell *)((const unsigned char *)page +
+                                 TERMSRV_BACKLOG_HEADER_SIZE);
+   ok = ok && page->magic == TERMSRV_BACKLOG_MAGIC &&
+      page->page_id == first && page->num_entries == num_entries;
+   for (i = 0; ok && i < num_entries; i++)
+     {
+        long n = _pages_entry_number(cells + page->entry_off[i],
+                                     page->entry_w[i]);
+
+        if (expected < 0)
+          expected = (n >= 0) ? n + 1 : -1;
+        else
+          {
+             ok = (n == expected);
+             expected++;
+          }
+     }
+   /* the oldest page must have held a run of numbers, not only prompts */
+   ok = ok && expected > 0;
+   munmap((void *)page, map_size);
+   return ok;
+}
+
+static int
+_live_pages_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   TermSrvReader reader = { 0 };
+   TermSrvMsgAttached attached;
+   TermSrvMsgBacklogPageId unknown;
+   TermSrvMsgBacklogMapReq req;
+   void *payload;
+   uint32_t size, total = 0, oldest_entries = 0;
+   int fd, shm_fd, type, pass_fd = -1;
+   uint8_t mode = TSRV_ATTACH_READONLY;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty, "seq 1 3000\n"));
+   assert(tytest_tymux_wait(_seq_done, ty, 20.0));
+
+   fd = termsrv_connect(SESSION);
+   assert(fd >= 0);
+   assert(termsrv_msg_send(fd, TSRV_MSG_ATTACH, &mode, sizeof(mode)) == 0);
+   assert(termsrv_recv_attached(fd, &shm_fd, &attached) == 0);
+   close(shm_fd);
+   assert(attached.page_count >= 2);
+
+   assert(_pages_map_entries(fd, &reader, attached.first_page_id,
+                             attached.page_count, &oldest_entries, &total));
+   assert(total >= SEQ_CHECKED);
+   assert(_pages_check_oldest(fd, &reader, attached.first_page_id,
+                              oldest_entries));
+
+   unknown.page_id = attached.first_page_id - 1;
+   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &unknown,
+                           sizeof(unknown)) == 0);
+   do
+     {
+        type = _pages_recv(&reader, fd, 1000, &payload, &size, &pass_fd);
+        assert(type >= 0);
+        if (type > 0)
+          {
+             assert(type != TSRV_MSG_BACKLOG_PAGE);
+             free(payload);
+             if (pass_fd >= 0)
+               {
+                  close(pass_fd);
+                  pass_fd = -1;
+               }
+          }
+     }
+   while (type > 0);
+   req.first_page_id = attached.first_page_id;
+   req.count = 1;
+   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_MAP_REQ, &req,
+                           sizeof(req)) == 0);
+   do
+     {
+        type = _pages_recv(&reader, fd, 5000, &payload, &size, NULL);
+        if (type > 0 && type != TSRV_MSG_BACKLOG_MAP)
+          free(payload);
+     }
+   while (type > 0 && type != TSRV_MSG_BACKLOG_MAP);
+   assert(type == TSRV_MSG_BACKLOG_MAP);
+   free(payload);
+
+   termsrv_reader_clear(&reader);
+   close(fd);
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_pages(void)
+{
+   return tytest_tymux_live_run(_live_pages_body);
+}
+
+static Eina_Bool
+_never_done(void *data EINA_UNUSED)
+{
+   return EINA_FALSE;
+}
+
+/* The flood stays under the scrollback of the daemon (10000 entries), so
+ * that the page asked for is not evicted while the client is not reading. A
+ * full socket, and a queue past CLIENT_BACKLOG_HIGH, are still reached: the
+ * 4000 lines of the first flood are some 2 MB of backlog messages. The 3000
+ * lines of the second one only add screen updates behind the page.
+ *
+ * A client that does not read while a flood goes by has a full socket and
+ * a growing queue in the daemon: a page it asks for then must wait in that
+ * queue, with its memfd, and still arrive when the client reads again. */
+static int
+_live_pages_busy_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   TermSrvReader reader = { 0 };
+   TermSrvMsgAttached attached;
+   TermSrvMsgBacklogPageId req;
+   const TermSrvBacklogPage *page;
+   void *payload;
+   uint32_t size;
+   int fd, shm_fd, type, page_fd = -1;
+   uint8_t mode = TSRV_ATTACH_READONLY;
+   size_t after_page = 0;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+
+   fd = termsrv_connect(SESSION);
+   assert(fd >= 0);
+   assert(termsrv_msg_send(fd, TSRV_MSG_ATTACH, &mode, sizeof(mode)) == 0);
+   assert(termsrv_recv_attached(fd, &shm_fd, &attached) == 0);
+   close(shm_fd);
+
+   /* fd is not read from now on, until the flood is over */
+   assert(tytest_tymux_type(ts, ty, "seq 1 4000\n"));
+   tytest_tymux_wait(_never_done, NULL, 3.0);
+   req.page_id = attached.first_page_id;
+   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req,
+                           sizeof(req)) == 0);
+   /* more screen updates, which queue behind the page in the daemon: more
+    * than the 4096 bytes a read takes, so that a read that picks up the
+    * page memfd ends well after the page message */
+   assert(tytest_tymux_type(ts, ty, "seq 1 3000\n"));
+   tytest_tymux_wait(_never_done, NULL, 3.0);
+
+   for (;;)
+     {
+        int msg_fd = -1;
+
+        type = _pages_recv(&reader, fd, 1000, &payload, &size, &msg_fd);
+        assert(type >= 0);
+        if (type == 0)
+          break;
+        free(payload);
+        if (type == TSRV_MSG_BACKLOG_PAGE)
+          {
+             assert(page_fd < 0 && msg_fd >= 0);
+             page_fd = msg_fd;
+             continue;
+          }
+        /* no other message has a memfd */
+        assert(msg_fd < 0);
+        if (page_fd >= 0)
+          after_page += sizeof(TermSrvMsgHdr) + size;
+     }
+   assert(after_page > 4096);
+   assert(page_fd >= 0);
+   page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
+               page_fd, 0);
+   assert(page != MAP_FAILED);
+   assert(page->magic == TERMSRV_BACKLOG_MAGIC);
+   assert(page->page_id == attached.first_page_id);
+   munmap((void *)page, TERMSRV_BACKLOG_PAGE_SIZE);
+   close(page_fd);
+   assert(!reader.eof);
+
+   termsrv_reader_clear(&reader);
+   close(fd);
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_pages_busy(void)
+{
+   return tytest_tymux_live_run(_live_pages_busy_body);
 }

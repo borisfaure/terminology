@@ -43,5 +43,7 @@ void tytest_tymux_stop(TermTymux *ts);
 int tytest_tymux_daemon_memfds(TermTymux *ts, const char *prefix);
 
 int tytest_tymux_live_backlog(void);
+int tytest_tymux_live_pages(void);
+int tytest_tymux_live_pages_busy(void);
 
 #endif

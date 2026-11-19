@@ -29,6 +29,9 @@ uint32_t termd_backlog_count(const TermDBacklog *bl);
  * Returns -1 for an unknown or evicted page. */
 int termd_backlog_page_fd(TermDBacklog *bl, uint32_t page_id);
 
+/* Whether page_id is held, whatever state it is in. */
+Eina_Bool termd_backlog_page_exists(TermDBacklog *bl, uint32_t page_id);
+
 /* Count a client holding page_id, or one letting go of it. Unknown ids are
  * ignored. */
 void termd_backlog_hold(TermDBacklog *bl, uint32_t page_id);

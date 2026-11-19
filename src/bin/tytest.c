@@ -223,6 +223,8 @@ static const struct {
 } _tytests_live[] = {
 #if defined(HAVE_TYMUX)
        { "tymux_live_backlog", tytest_tymux_live_backlog},
+       { "tymux_live_pages", tytest_tymux_live_pages},
+       { "tymux_live_pages_busy", tytest_tymux_live_pages_busy},
 #endif
        { NULL, NULL},
 };

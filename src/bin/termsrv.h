@@ -155,7 +155,8 @@ typedef enum
    /* client: ask for a backlog page, TermSrvMsgBacklogPageId. An unknown
     * or evicted page gets no reply. */
    TSRV_MSG_BACKLOG_PAGE_REQ = 14,
-   /* daemon: TermSrvMsgBacklogPageId + the page memfd (SCM_RIGHTS) */
+   /* daemon: TermSrvMsgBacklogPageId, then the page memfd over SCM_RIGHTS,
+    * or no fd if the page exists but cannot be served */
    TSRV_MSG_BACKLOG_PAGE = 15,
    /* client: done with a page, TermSrvMsgBacklogPageId */
    TSRV_MSG_BACKLOG_PAGE_RELEASE = 16,
