@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <Elementary.h>
+#include <Emile.h>
 #include "termpty.h"
 #include "termsrv.h"
 #include "termd_tymux.h"
@@ -73,6 +74,7 @@ main(int argc, char **argv)
     * hosting a shell */
    ecore_app_no_system_modules();
    ecore_init();
+   emile_init();
    termpty_init();
    _log_domain = eina_log_domain_register("tymuxd", NULL);
    if (_log_domain < 0)
@@ -122,6 +124,7 @@ end:
    if (_log_domain >= 0)
      eina_log_domain_unregister(_log_domain);
    termpty_shutdown();
+   emile_shutdown();
    ecore_shutdown();
    eina_shutdown();
    return ret;

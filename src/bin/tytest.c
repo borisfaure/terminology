@@ -194,6 +194,7 @@ static struct {
        { "termd_backlog_pages", tytest_termd_backlog_pages},
        { "termd_backlog_evict", tytest_termd_backlog_evict},
        { "termd_backlog_map", tytest_termd_backlog_map},
+       { "backlog_compress", tytest_backlog_compress},
        { "termtymux_frame_apply_same_size", tytest_termtymux_frame_apply_same_size},
        { "termtymux_frame_apply_resize", tytest_termtymux_frame_apply_resize},
        { "termtymux_frame_apply_shrink_grow", tytest_termtymux_frame_apply_shrink_grow},

@@ -2,6 +2,7 @@ A simple documentation to navigate through the C files:
 
 * `src/bin/about.c` handles the About widget
 * `src/bin/backlog.c`: backlog handling
+* `src/bin/backlog_compress.c`: compresses backlog pages with zlib through Emile
 * `src/bin/col.c` is about the colors handled by the terminal
 * `src/bin/config.c`: how the configuration is saved/loaded/updated
 * `src/bin/controls.c`: the widget when a right-click is done on a terminal
