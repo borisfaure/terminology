@@ -16,6 +16,26 @@
 
 typedef struct _TermTymux TermTymux;
 
+/* A backlog page of the session, as this client knows it. Each of its
+ * entries the shadow pty holds points into the mapping, or into a shared
+ * read-only blank while the page is not mapped. */
+typedef struct
+{
+   uint32_t            id;
+   TermSrvBacklogPage *mapped;     /* read-only, or NULL */
+   uint32_t           *widths;     /* final widths, or NULL if unknown */
+   uint32_t            num_widths;
+   uint32_t            pushed;     /* entries the shadow pty holds */
+   uint32_t            last_w;     /* width the last of them was given */
+   Eina_Bool           failed;     /* could not be mapped, not asked again
+                                    * before the next NOTIFY or a move of
+                                    * the viewport */
+   Eina_Bool           map_asked;  /* in a MAP_REQ, not asked again before
+                                    * the next NOTIFY or a move of the
+                                    * viewport, unless the reply made
+                                    * progress */
+} TermTymuxPage;
+
 /* Why the session stopped being mirrored, as far as the caller of
  * termtymux_new()'s ty_out->cb.exited can tell: no TSRV_MSG_EXIT ever
  * distinguishes "we asked to detach" from "the daemon went away", both of
@@ -49,6 +69,19 @@ struct _TermTymux
         void (*func) (void *data, Eina_Bool paused);
         void *data;
      } cb_pause;                  /* fires whenever ->paused changes */
+   TermTymuxPage    *pages;       /* consecutive ids, oldest first */
+   unsigned int      pages_count;
+   unsigned int      pages_cap;
+   uint32_t          pages_next_id; /* the id after the newest page known */
+   uint32_t          pushed_total;  /* sum of the pages' pushed */
+   uint32_t          page_pending_id;
+   Eina_Bool         page_pending;  /* a PAGE_REQ waits for its reply */
+   Eina_Bool         map_pending;   /* a MAP_REQ waits for its reply */
+   Eina_Bool         viewport_scrolled; /* else at the bottom */
+   uint32_t          anchor_id;     /* page at the top of the viewport */
+   Eina_Bool         released;      /* a release pass ran */
+   uint32_t          release_anchor_id; /* anchor_id of the last pass */
+   Ecore_Idler      *release_idler;
 };
 
 /* Resize ty's screen buffers to frame->cols x frame->rows if they differ,
@@ -67,12 +100,18 @@ Eina_Bool termtymux_frame_apply(Termpty *ty, const TermSrvFrame *frame,
 int termtymux_frame_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
                          TermSrvCell **cells, size_t *capacity);
 
-/* Apply the lines packed in a TSRV_MSG_BACKLOG payload to ty's backlog, in
- * order, through termpty_text_save_top(). Returns EINA_FALSE if payload is
- * malformed (a bad width, or truncated); ty may already hold some of the
- * lines from before the bad one. */
-Eina_Bool termtymux_backlog_apply(Termpty *ty, const void *payload,
-                                  uint32_t size);
+/* Push the entries of ts's backlog pages that its shadow pty does not hold
+ * yet, oldest page first, and update the newest one if it grew. A page's
+ * entries go in only once its widths are known, from its mapping or from
+ * BACKLOG_MAP, and never before those of an older page whose widths are
+ * not. Returns whether the shadow pty's backlog changed. */
+Eina_Bool termtymux_backlog_sync(TermTymux *ts);
+
+/* Tells ts how far back, in rows, the terminal is scrolled, after
+ * termpty_backscroll_adjust() clamped it. ts maps the backlog pages around
+ * what is shown, asking for those it does not have, and releases the
+ * others from an idler. */
+void termtymux_viewport_set(TermTymux *ts, int scroll);
 
 /* Mirror the input encoding modes carried by a NOTIFY onto ty, so that
  * keys and mouse events termio encodes locally match what the

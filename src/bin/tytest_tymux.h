@@ -23,8 +23,8 @@ int tytest_tymux_live_run(int (*body)(void));
 Eina_Bool tytest_tymux_start(const char *name, int cols, int rows,
                              TermTymux **ts, Termpty **ty);
 
-/* Iterates the main loop until done(data) returns EINA_TRUE or timeout
- * seconds have passed. Returns whether done() was satisfied. */
+/* Runs the main loop, idlers included, until done(data) returns EINA_TRUE
+ * or timeout seconds have passed. Returns whether done() was satisfied. */
 Eina_Bool tytest_tymux_wait(Eina_Bool (*done)(void *data), void *data,
                             double timeout);
 
@@ -32,7 +32,9 @@ Eina_Bool tytest_tymux_wait(Eina_Bool (*done)(void *data), void *data,
 Eina_Bool tytest_tymux_type(TermTymux *ts, Termpty *ty, const char *text);
 
 /* The text of backlog entry backlog_y, 1 being the newest, with trailing
- * blanks trimmed; NULL if there is no such entry. The caller frees it. */
+ * blanks trimmed; NULL if there is no such entry. The caller frees it. If
+ * the page holding it is not mapped, the client of ty is scrolled to it, as
+ * termio would, and the page waited for. */
 char *tytest_tymux_backlog_line(Termpty *ty, int backlog_y);
 
 /* Ends ts's daemon, waits for it to exit and frees ts. */
@@ -45,5 +47,6 @@ int tytest_tymux_daemon_memfds(TermTymux *ts, const char *prefix);
 int tytest_tymux_live_backlog(void);
 int tytest_tymux_live_pages(void);
 int tytest_tymux_live_pages_busy(void);
+int tytest_tymux_live_window(void);
 
 #endif

@@ -74,7 +74,8 @@ terminology_sources = ['private.h',
 
 if host_os == 'linux'
   terminology_sources += ['termsrv.c', 'termsrv.h',
-                          'termtymux.c', 'termtymux.h']
+                          'termtymux.c', 'termtymux.h',
+                          'backlog_window.h']
 endif
 
 tybg_sources = ['tycommon.c', 'tycommon.h', 'tybg.c']
@@ -133,6 +134,7 @@ tytest_sources = [color_names,
                   'uri_decode.c', 'uri_decode.h',
                   'tytest_common.c', 'tytest_common.h',
                   'tytest_percent_decode.c',
+                  'tytest_backlog_window.c',
                   'keyin_encode.c', 'keyin_encode.h',
                   keyin_keysyms,
                   'keyin_keysyms.c', 'keyin_keysyms.h',

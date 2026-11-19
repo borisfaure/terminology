@@ -223,7 +223,8 @@ termpty_backlog_size_set(Termpty *ty, size_t size)
    Termsave *new_back;
    size_t i;
 
-   if (ty->backsize == size)
+   if ((ty->backsize == size) ||
+       (ty->backlog_external_only && ty->backsize))
      return;
 
    if (size == 0)

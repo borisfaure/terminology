@@ -343,6 +343,11 @@ struct tag_Termpty
    unsigned int apc_skip : 1; /* inside an APC split across reads */
    unsigned int ty_escape_skip : 1; /* discarding a too long ESC } */
    uint64_t saved_modes; /* one bit per entry of _xtsave_modes[] */
+   /* The backlog only holds the entries termpty_backlog_external_*() put
+    * in it, as in a tymux shadow pty mirroring the daemon's: once sized, it
+    * keeps its size, and the screen never saves rows into it nor takes
+    * them back on resize. */
+   unsigned int backlog_external_only : 1;
    /* how far the scan of the incomplete sequence at the head of buf went */
    unsigned int seq_scanned;
    /* sequences that set decoding_error; a diagnostic, kept across resets */

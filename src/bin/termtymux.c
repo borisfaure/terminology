@@ -2,15 +2,18 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "termtymux.h"
 #include "termptyops.h"
 #include "backlog.h"
+#include "backlog_window.h"
 
 /* ── pure helpers, unit tested at the bottom of this file ───────────── */
 
@@ -80,37 +83,6 @@ termtymux_frame_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
         *cells = grown;
         *capacity = (size_t)frame->cols * frame->rows;
      }
-}
-
-/* Append every line packed in payload/size (a TSRV_MSG_BACKLOG payload) to
- * ty's own backlog, in order, through the same termpty_text_save_top() a
- * locally spawned terminal uses when a line scrolls off its screen: no
- * separate backlog storage or accessor is needed for a tymux-attached
- * terminal, and scrolling, selection, search, resize reflow and the
- * miniview all keep working unchanged. A cell width above TERMSRV_MAX_COLS
- * or past the end of payload stops the walk and returns EINA_FALSE, the
- * lines before it having been applied already. */
-Eina_Bool
-termtymux_backlog_apply(Termpty *ty, const void *payload, uint32_t size)
-{
-   uint32_t off = 0, cols;
-   const TermSrvCell *cells;
-   int ret;
-
-   EINA_SAFETY_ON_NULL_RETURN_VAL(ty, EINA_FALSE);
-   EINA_SAFETY_ON_NULL_RETURN_VAL(payload, EINA_FALSE);
-
-   while ((ret = termsrv_backlog_line_next(payload, size, &off,
-                                           &cols, &cells)) == 1)
-     {
-        if (cols > TERMSRV_MAX_COLS)
-          return EINA_FALSE;
-        /* termpty_text_save_top() only reads/marks up to w_max cells and
-         * may flip the last cell's autowrapped bit: cells points into the
-         * caller's own copy of the message payload, safe to touch. */
-        termpty_text_save_top(ty, (Termcell *)cells, (ssize_t)cols);
-     }
-   return ret == 0;
 }
 
 void
@@ -195,15 +167,650 @@ _shadow_pty_new(int cols, int rows, Config *config)
    termpty_reset_state(ty);
    ty->circular_offset = 0;
 
-   /* Backed by a real backlog, filled from TSRV_MSG_BACKLOG with
-    * termtymux_backlog_apply(), so scrolling, selection, search and the
-    * miniview work exactly as on a locally spawned terminal. Without a
-    * config (unit tests building a bare shadow pty) it is left at 0,
-    * matching the pre-existing default. */
-   if (config && config->scrollback > 0)
-     termpty_backlog_size_set(ty, config->scrollback);
+   /* One entry per entry of the daemon's backlog pages, so scrolling,
+    * selection, search and the miniview work exactly as on a locally
+    * spawned terminal. The daemon keeps up to a page more than its
+    * scrollback before it evicts the oldest one. The ring keeps one slot
+    * free, so it takes one more to hold a whole page when the scrollback
+    * is 0. Without a config (unit tests building a bare shadow pty) it is
+    * left at 0, to be sized once by the test. */
+   if (config)
+     termpty_backlog_size_set(ty, config->scrollback +
+                              TERMSRV_BACKLOG_PAGE_ENTRIES + 1);
+   ty->backlog_external_only = 1;
 
    return ty;
+}
+
+/* ── backlog pages ──────────────────────────────────────────────────── */
+
+#define PAGE_CELLS_MAX \
+   ((size_t)TERMSRV_BACKLOG_PAGE_SEAL_CELLS + TERMSRV_BACKLOG_ENTRY_MAX_CELLS)
+
+static Termcell *_blank_cells = NULL;
+
+/* What the entries of the pages that are not mapped point at: one
+ * read-only anonymous mapping, which takes no memory however wide the
+ * entries, shared by every client of the process. It is never unmapped:
+ * clients come and go, and counting them would only give back address
+ * space. */
+static Termcell *
+_blank_cells_get(void)
+{
+   void *cells;
+
+   if (_blank_cells)
+     return _blank_cells;
+   cells = mmap(NULL, TERMSRV_BACKLOG_ENTRY_MAX_CELLS * sizeof(Termcell),
+                PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   if (cells == MAP_FAILED)
+     {
+        ERR("termtymux: mmap blank cells: %s", strerror(errno));
+        return NULL;
+     }
+   _blank_cells = cells;
+   return _blank_cells;
+}
+
+/* How many entries page has, and whether that is known: from its mapping,
+ * or from its widths. */
+static uint32_t
+_page_entries_get(const TermTymuxPage *page, Eina_Bool *known)
+{
+   uint32_t n;
+
+   *known = EINA_TRUE;
+   if (page->widths)
+     return page->num_widths;
+   if (!page->mapped)
+     {
+        *known = EINA_FALSE;
+        return 0;
+     }
+   n = atomic_load_explicit(&page->mapped->num_entries, memory_order_acquire);
+   return MIN(n, TERMSRV_BACKLOG_PAGE_ENTRIES);
+}
+
+/* The cells and width of entry k of page. An entry that would not fit in
+ * the page is read as empty. Returns NULL if there are no cells to point
+ * at. */
+static Termcell *
+_page_entry_get(const TermTymuxPage *page, uint32_t k, uint32_t *w)
+{
+   const TermSrvBacklogPage *mapped = page->mapped;
+   uint32_t off;
+
+   if (!mapped)
+     {
+        *w = page->widths[k];
+        return _blank_cells_get();
+     }
+   off = mapped->entry_off[k];
+   *w = atomic_load_explicit(&mapped->entry_w[k], memory_order_acquire);
+   if ((*w > TERMSRV_BACKLOG_ENTRY_MAX_CELLS) ||
+       ((size_t)off + *w > PAGE_CELLS_MAX))
+     {
+        off = 0;
+        *w = 0;
+     }
+   return (Termcell *)((char *)mapped + TERMSRV_BACKLOG_HEADER_SIZE) + off;
+}
+
+static TermTymuxPage *
+_page_find(TermTymux *ts, uint32_t id)
+{
+   if (!ts->pages_count || id < ts->pages[0].id ||
+       id - ts->pages[0].id >= ts->pages_count)
+     return NULL;
+   return &ts->pages[id - ts->pages[0].id];
+}
+
+/* The entries of the pages newer than page that the shadow pty holds */
+static uint32_t
+_pages_pushed_after(const TermTymux *ts, const TermTymuxPage *page)
+{
+   const TermTymuxPage *newer;
+   uint32_t n = 0;
+
+   for (newer = page + 1; newer < ts->pages + ts->pages_count; newer++)
+     n += newer->pushed;
+   return n;
+}
+
+/* Points the entries the shadow pty holds for page at its cells again, as
+ * they are after mapping or releasing it. */
+static void
+_page_entries_repoint(TermTymux *ts, TermTymuxPage *page)
+{
+   uint32_t newer = _pages_pushed_after(ts, page), k;
+
+   for (k = 0; k < page->pushed; k++)
+     {
+        uint32_t w;
+        Termcell *cells = _page_entry_get(page, k, &w);
+
+        if (!cells)
+          return;
+        termpty_backlog_external_set(ts->shadow_pty,
+                                     newer + page->pushed - k, cells, w);
+        page->last_w = w;
+     }
+}
+
+static Eina_Bool
+_page_id_send(TermTymux *ts, TermSrvMsgType type, uint32_t id)
+{
+   TermSrvMsgBacklogPageId msg = { id };
+
+   if (ts->sock_fd < 0)
+     return EINA_FALSE;
+   if (termsrv_msg_send(ts->sock_fd, type, &msg, sizeof(msg)) < 0)
+     {
+        ERR("termtymux: send page %u message %d: %s", id, type,
+            strerror(errno));
+        return EINA_FALSE;
+     }
+   return EINA_TRUE;
+}
+
+/* Drops the oldest page and its entries. The daemon is told when it still
+ * holds the page for us, not when it evicted it. */
+static void
+_page_forget_oldest(TermTymux *ts, Eina_Bool release)
+{
+   TermTymuxPage *page = &ts->pages[0];
+
+   if (page->pushed)
+     termpty_backlog_external_drop_oldest(ts->shadow_pty, page->pushed);
+   ts->pushed_total -= page->pushed;
+   if (page->mapped)
+     {
+        munmap(page->mapped, TERMSRV_BACKLOG_PAGE_SIZE);
+        if (release)
+          _page_id_send(ts, TSRV_MSG_BACKLOG_PAGE_RELEASE, page->id);
+     }
+   free(page->widths);
+   ts->pages_count--;
+   memmove(ts->pages, ts->pages + 1, ts->pages_count * sizeof(*ts->pages));
+}
+
+/* Unmaps a sealed page, keeping its widths: its entries read as blank
+ * until it is mapped again. */
+static void
+_page_release(TermTymux *ts, TermTymuxPage *page)
+{
+   TermSrvBacklogPage *mapped = page->mapped;
+   uint32_t *widths, n, k;
+
+   /* the entries must have somewhere to point once it is unmapped */
+   if (!_blank_cells_get())
+     return;
+   n = atomic_load_explicit(&mapped->num_entries, memory_order_acquire);
+   /* the entries already pushed keep their widths, whatever the header
+    * says now */
+   n = MIN(MAX(n, page->pushed), TERMSRV_BACKLOG_PAGE_ENTRIES);
+   widths = malloc(MAX(n, 1) * sizeof(uint32_t));
+   if (!widths)
+     return;
+   for (k = 0; k < n; k++)
+     _page_entry_get(page, k, &widths[k]);
+   page->widths = widths;
+   page->num_widths = n;
+   page->mapped = NULL;
+   _page_entries_repoint(ts, page);
+   munmap(mapped, TERMSRV_BACKLOG_PAGE_SIZE);
+   _page_id_send(ts, TSRV_MSG_BACKLOG_PAGE_RELEASE, page->id);
+}
+
+Eina_Bool
+termtymux_backlog_sync(TermTymux *ts)
+{
+   Termpty *ty;
+   uint32_t newer;
+   unsigned int i;
+   Eina_Bool changed = EINA_FALSE;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(ts, EINA_FALSE);
+   ty = ts->shadow_pty;
+   newer = ts->pushed_total;
+   for (i = 0; i < ts->pages_count; i++)
+     {
+        TermTymuxPage *page = &ts->pages[i];
+        Eina_Bool known;
+        uint32_t entries = _page_entries_get(page, &known);
+
+        newer -= page->pushed;
+        if (!known)
+          break;
+        if (page->pushed > 0)
+          {
+             uint32_t w;
+             Termcell *cells = _page_entry_get(page, page->pushed - 1, &w);
+
+             if (cells && (w != page->last_w))
+               {
+                  termpty_backlog_external_set(ty, newer + 1, cells, w);
+                  page->last_w = w;
+                  changed = EINA_TRUE;
+               }
+          }
+        while (page->pushed < entries)
+          {
+             uint32_t w;
+             Termcell *cells = _page_entry_get(page, page->pushed, &w);
+
+             if (!cells)
+               return changed;
+             /* the ring holds backsize - 1 entries: the daemon only went
+              * past it while we have not seen its eviction yet */
+             if (ts->pushed_total + 1 >= ty->backsize)
+               {
+                  if (i == 0)
+                    return changed;
+                  _page_forget_oldest(ts, EINA_TRUE);
+                  i--;
+                  page = &ts->pages[i];
+                  changed = EINA_TRUE;
+                  continue;
+               }
+             termpty_backlog_external_push(ty, cells, w);
+             page->pushed++;
+             page->last_w = w;
+             ts->pushed_total++;
+             changed = EINA_TRUE;
+          }
+     }
+   return changed;
+}
+
+static Eina_Bool
+_page_is_head(const TermTymux *ts, const TermTymuxPage *page)
+{
+   return page == &ts->pages[ts->pages_count - 1];
+}
+
+/* The page at the top of the viewport */
+static int
+_anchor_index(const TermTymux *ts)
+{
+   if (!ts->viewport_scrolled || ts->anchor_id >= ts->pages_next_id)
+     return (int)ts->pages_count - 1;
+   if (ts->anchor_id < ts->pages[0].id)
+     return 0;
+   return (int)(ts->anchor_id - ts->pages[0].id);
+}
+
+static Eina_Bool
+_page_kept(const TermTymux *ts, const TermTymuxPage *page)
+{
+   if (_page_is_head(ts, page))
+     return EINA_TRUE;
+   return backlog_window_keeps((int)(page - ts->pages), _anchor_index(ts));
+}
+
+static Eina_Bool
+_release_idler_cb(void *data)
+{
+   TermTymux *ts = data;
+   unsigned int i;
+
+   ts->release_idler = NULL;
+   if (!ts->pages_count)
+     return ECORE_CALLBACK_CANCEL;
+   for (i = 0; i + 1 < ts->pages_count; i++)
+     {
+        TermTymuxPage *page = &ts->pages[i];
+
+        if (page->mapped && !_page_kept(ts, page))
+          _page_release(ts, page);
+     }
+   ts->released = EINA_TRUE;
+   ts->release_anchor_id = ts->pages[_anchor_index(ts)].id;
+   return ECORE_CALLBACK_CANCEL;
+}
+
+static void
+_release_pass_schedule(TermTymux *ts)
+{
+   if (!ts->release_idler && ts->sock_fd >= 0)
+     ts->release_idler = ecore_idler_add(_release_idler_cb, ts);
+}
+
+static Eina_Bool
+_page_wanted(const TermTymuxPage *page)
+{
+   return !page->mapped && !page->failed;
+}
+
+/* One PAGE_REQ at a time: the head first, then the pages of the window
+ * around the viewport, closest first. */
+static void
+_pages_request_next(TermTymux *ts)
+{
+   TermTymuxPage *page = NULL;
+   int anchor, i, d;
+
+   if (ts->page_pending || ts->sock_fd < 0 || !ts->pages_count)
+     return;
+   anchor = _anchor_index(ts);
+   if (_page_wanted(&ts->pages[ts->pages_count - 1]))
+     page = &ts->pages[ts->pages_count - 1];
+   for (d = 0; d <= BACKLOG_KEEP_BEHIND && !page; d++)
+     {
+        i = anchor - d;
+        if (i >= 0 && _page_wanted(&ts->pages[i]))
+          page = &ts->pages[i];
+        i = anchor + d;
+        if (!page && d <= BACKLOG_KEEP_AHEAD &&
+            i < (int)ts->pages_count && _page_wanted(&ts->pages[i]))
+          page = &ts->pages[i];
+     }
+   if (!page || !_page_id_send(ts, TSRV_MSG_BACKLOG_PAGE_REQ, page->id))
+     return;
+   ts->page_pending = EINA_TRUE;
+   ts->page_pending_id = page->id;
+}
+
+/* Releases the pages the viewport left, once it moved far enough, and asks
+ * for those it reached. */
+static void
+_window_update(TermTymux *ts)
+{
+   int release_index = -1;
+
+   if (!ts->pages_count)
+     return;
+   if (ts->released && ts->release_anchor_id >= ts->pages[0].id)
+     release_index = (int)(ts->release_anchor_id - ts->pages[0].id);
+   if (backlog_window_needs_pass(_anchor_index(ts), release_index))
+     _release_pass_schedule(ts);
+   _pages_request_next(ts);
+}
+
+/* Lets the pages whose widths did not come be asked for again, and the
+ * pages that could not be mapped too if failed_too */
+static void
+_pages_retry_allow(TermTymux *ts, Eina_Bool failed_too)
+{
+   unsigned int i;
+
+   for (i = 0; i < ts->pages_count; i++)
+     {
+        if (failed_too)
+          ts->pages[i].failed = EINA_FALSE;
+        ts->pages[i].map_asked = EINA_FALSE;
+     }
+}
+
+/* Asks for the widths of the sealed pages that have none, are not mapped
+ * and were not asked for already, one MAP_REQ at a time. */
+static void
+_pages_map_request(TermTymux *ts)
+{
+   TermSrvMsgBacklogMapReq req;
+   int lo = -1, hi = -1, i;
+
+   if (ts->map_pending || ts->sock_fd < 0)
+     return;
+   for (i = 0; i + 1 < (int)ts->pages_count; i++)
+     {
+        if (ts->pages[i].mapped || ts->pages[i].widths ||
+            ts->pages[i].map_asked)
+          continue;
+        if (lo < 0)
+          lo = i;
+        hi = i;
+     }
+   if (lo < 0)
+     return;
+   req.first_page_id = ts->pages[lo].id;
+   req.count = (uint32_t)(hi - lo + 1);
+   if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_BACKLOG_MAP_REQ,
+                        &req, sizeof(req)) < 0)
+     {
+        ERR("termtymux: send MAP_REQ: %s", strerror(errno));
+        return;
+     }
+   ts->map_pending = EINA_TRUE;
+   for (i = lo; i <= hi; i++)
+     ts->pages[i].map_asked = EINA_TRUE;
+}
+
+/* The daemon holds the pages [first_id, first_id + count), the last one
+ * being the head. Returns whether entries left the shadow pty's backlog. */
+static Eina_Bool
+_pages_range_set(TermTymux *ts, uint32_t first_id, uint32_t count)
+{
+   /* every page holds an entry at least: more pages than the ring holds
+    * entries cannot all be shown */
+   uint32_t pages_max = MAX(ts->shadow_pty->backsize, 1);
+   uint32_t evicted = first_id;
+   Eina_Bool changed = EINA_FALSE;
+   uint32_t old_first = ts->pages_count ? ts->pages[0].id : 0;
+   uint32_t old_count = ts->pages_count;
+
+   if (count > pages_max)
+     {
+        first_id += count - pages_max;
+        count = pages_max;
+     }
+   while (ts->pages_count && ts->pages[0].id < first_id)
+     {
+        changed |= ts->pages[0].pushed > 0;
+        _page_forget_oldest(ts, ts->pages[0].id >= evicted);
+     }
+   /* an evicted page gets no reply */
+   if (ts->page_pending && ts->page_pending_id < first_id)
+     ts->page_pending = EINA_FALSE;
+   if (ts->pages_next_id < first_id)
+     ts->pages_next_id = first_id;
+   while (ts->pages_next_id - first_id < count)
+     {
+        TermTymuxPage *page;
+
+        if (ts->pages_count == ts->pages_cap)
+          {
+             unsigned int cap = ts->pages_cap ? ts->pages_cap * 2 : 16;
+             TermTymuxPage *pages = realloc(ts->pages, cap * sizeof(*pages));
+
+             if (!pages)
+               break;
+             ts->pages = pages;
+             ts->pages_cap = cap;
+          }
+        page = &ts->pages[ts->pages_count++];
+        memset(page, 0, sizeof(*page));
+        page->id = ts->pages_next_id++;
+     }
+   /* a page that could not be mapped is not asked for at every NOTIFY */
+   _pages_retry_allow(ts, (old_count != ts->pages_count) ||
+                      (ts->pages_count && old_first != ts->pages[0].id));
+   _pages_map_request(ts);
+   _window_update(ts);
+   return changed;
+}
+
+static void
+_pages_clear(TermTymux *ts)
+{
+   if (ts->release_idler)
+     {
+        ecore_idler_del(ts->release_idler);
+        ts->release_idler = NULL;
+     }
+   while (ts->pages_count)
+     _page_forget_oldest(ts, EINA_FALSE);
+   free(ts->pages);
+   ts->pages = NULL;
+   ts->pages_cap = 0;
+}
+
+/* Maps the memfd of page id, NULL if it is not a backlog page */
+static TermSrvBacklogPage *
+_page_map(uint32_t id, int fd)
+{
+   TermSrvBacklogPage *mapped;
+   struct stat st;
+
+   if (fstat(fd, &st) < 0 || st.st_size < (off_t)TERMSRV_BACKLOG_PAGE_SIZE)
+     {
+        ERR("termtymux: page %u is too small", id);
+        return NULL;
+     }
+   mapped = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
+                 fd, 0);
+   if (mapped == MAP_FAILED)
+     {
+        ERR("termtymux: mmap page %u: %s", id, strerror(errno));
+        return NULL;
+     }
+   if (mapped->magic != TERMSRV_BACKLOG_MAGIC ||
+       mapped->version != TERMSRV_BACKLOG_VERSION ||
+       mapped->page_id != id)
+     {
+        ERR("termtymux: page %u is not a backlog page", id);
+        munmap(mapped, TERMSRV_BACKLOG_PAGE_SIZE);
+        return NULL;
+     }
+   return mapped;
+}
+
+static void
+_page_received(TermTymux *ts, const void *payload, uint32_t size, int fd)
+{
+   TermSrvBacklogPage *mapped = NULL;
+   TermTymuxPage *page;
+   uint32_t id;
+
+   if (size != sizeof(TermSrvMsgBacklogPageId))
+     {
+        if (fd >= 0) close(fd);
+        return;
+     }
+   id = ((const TermSrvMsgBacklogPageId *)payload)->page_id;
+   if (ts->page_pending && ts->page_pending_id == id)
+     ts->page_pending = EINA_FALSE;
+   page = _page_find(ts, id);
+   if (fd < 0)
+     {
+        /* the daemon could not export the page */
+        if (page)
+          page->failed = EINA_TRUE;
+        _pages_request_next(ts);
+        return;
+     }
+   if (page && page->mapped)
+     {
+        close(fd);
+        _pages_request_next(ts);
+        return;
+     }
+   if (page)
+     mapped = _page_map(id, fd);
+   close(fd);
+   if (!mapped)
+     {
+        /* not asked again before the next NOTIFY or viewport move */
+        if (page)
+          page->failed = EINA_TRUE;
+        _page_id_send(ts, TSRV_MSG_BACKLOG_PAGE_RELEASE, id);
+        _pages_request_next(ts);
+        return;
+     }
+   page->mapped = mapped;
+   free(page->widths);
+   page->widths = NULL;
+   page->num_widths = 0;
+   _page_entries_repoint(ts, page);
+   termtymux_backlog_sync(ts);
+   _pages_request_next(ts);
+   if (!_page_kept(ts, page))
+     _release_pass_schedule(ts);
+   if (ts->shadow_pty->cb.change.func)
+     ts->shadow_pty->cb.change.func(ts->shadow_pty->cb.change.data);
+}
+
+static void
+_map_received(TermTymux *ts, const void *payload, uint32_t size)
+{
+   TermSrvMsgBacklogMapReq echo = { 0, 0 };
+   uint32_t off = sizeof(echo), id, num, k;
+   const uint32_t *widths;
+   Eina_Bool stored = EINA_FALSE;
+   unsigned int i;
+
+   ts->map_pending = EINA_FALSE;
+   if (size >= sizeof(echo))
+     memcpy(&echo, payload, sizeof(echo));
+   while (termsrv_backlog_map_page_next(payload, size, &off, &id, &num,
+                                        &widths) > 0)
+     {
+        TermTymuxPage *page = _page_find(ts, id);
+
+        /* the head is followed through its mapping */
+        if (!page || page->mapped || page->widths || _page_is_head(ts, page))
+          continue;
+        page->widths = malloc(MAX(num, 1) * sizeof(uint32_t));
+        if (!page->widths)
+          break;
+        for (k = 0; k < num; k++)
+          page->widths[k] = MIN(widths[k], TERMSRV_BACKLOG_ENTRY_MAX_CELLS);
+        page->num_widths = num;
+        stored = EINA_TRUE;
+     }
+   /* A reply that stopped short of the range asked for is followed by a
+    * request for the rest, as long as it brought something: pages it did
+    * not cover otherwise wait for the next NOTIFY or viewport move. Pages
+    * that sealed while it was on its way were never asked for. */
+   if (stored)
+     {
+        for (i = 0; i < ts->pages_count; i++)
+          {
+             if (ts->pages[i].id - echo.first_page_id >= echo.count)
+               ts->pages[i].map_asked = EINA_FALSE;
+          }
+     }
+   _pages_map_request(ts);
+   if (termtymux_backlog_sync(ts) && ts->shadow_pty->cb.change.func)
+     ts->shadow_pty->cb.change.func(ts->shadow_pty->cb.change.data);
+}
+
+void
+termtymux_viewport_set(TermTymux *ts, int scroll)
+{
+   Termpty *ty;
+   uint32_t anchor_id;
+   Eina_Bool scrolled = scroll > 0;
+
+   EINA_SAFETY_ON_NULL_RETURN(ts);
+   ty = ts->shadow_pty;
+   if (!ts->pages_count)
+     {
+        ts->viewport_scrolled = scrolled;
+        return;
+     }
+   anchor_id = ts->pages[ts->pages_count - 1].id;
+   if (scrolled)
+     {
+        const TermTymuxPage *page;
+        ssize_t w;
+        uint32_t newer = 0;
+
+        /* moves the beacon to the entry at the top of the viewport */
+        termpty_cellrow_get(ty, -scroll, &w);
+        for (page = ts->pages + ts->pages_count - 1; page > ts->pages; page--)
+          {
+             newer += page->pushed;
+             if ((uint32_t)ty->backlog_beacon.backlog_y <= newer)
+               break;
+          }
+        anchor_id = page->id;
+     }
+   if ((scrolled != ts->viewport_scrolled) || (anchor_id != ts->anchor_id))
+     _pages_retry_allow(ts, EINA_TRUE);
+   ts->viewport_scrolled = scrolled;
+   ts->anchor_id = anchor_id;
+   _window_update(ts);
 }
 
 /* ── wire protocol client ───────────────────────────────────────────── */
@@ -327,9 +934,10 @@ _write_hook(void *data, Termpty *ty, const char *input, int len)
 }
 
 /* Returns EINA_TRUE for TSRV_MSG_EXIT: the caller must stop reading (no
- * more messages are coming) and call _fire_exited(), which may free ts. */
+ * more messages are coming) and call _fire_exited(), which may free ts.
+ * fd, the descriptor that came with the message or -1, is taken over. */
 static Eina_Bool
-_msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
+_msg_handle(TermTymux *ts, int type, void *payload, uint32_t size, int fd)
 {
    Termpty *ty = ts->shadow_pty;
 
@@ -337,17 +945,27 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
      {
       case TSRV_MSG_NOTIFY:
         {
+           const TermSrvMsgNotify *notify = payload;
            TermSrvFrame frame;
+           Eina_Bool changed = EINA_FALSE;
 
            if (size < offsetof(TermSrvMsgNotify, reserved))
              break;
-           if (termtymux_frame_read(ts->shm, &frame, &ts->frame_cells,
-                                    &ts->frame_cells_cap) < 0)
-             break;
-           if (!termtymux_frame_apply(ty, &frame, ts->frame_cells))
-             break;
-           termtymux_modes_apply(ty, payload);
-           if (ty->cb.change.func) ty->cb.change.func(ty->cb.change.data);
+           if (size >= sizeof(TermSrvMsgNotify))
+             {
+                changed = _pages_range_set(ts, notify->first_page_id,
+                                           notify->page_count);
+                changed |= termtymux_backlog_sync(ts);
+             }
+           if ((termtymux_frame_read(ts->shm, &frame, &ts->frame_cells,
+                                     &ts->frame_cells_cap) == 0) &&
+               termtymux_frame_apply(ty, &frame, ts->frame_cells))
+             {
+                termtymux_modes_apply(ty, notify);
+                changed = EINA_TRUE;
+             }
+           if (changed && ty->cb.change.func)
+             ty->cb.change.func(ty->cb.change.data);
         }
         break;
       case TSRV_MSG_TITLE:
@@ -363,19 +981,12 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
              ty->cb.set_title.func(ty->cb.set_title.data);
         }
         break;
-      case TSRV_MSG_BACKLOG:
-        termtymux_backlog_apply(ty, payload, size);
+      case TSRV_MSG_BACKLOG_PAGE:
+        _page_received(ts, payload, size, fd);
+        fd = -1;
         break;
-      case TSRV_MSG_BACKLOG_RESET:
-        /* Our shadow backlog is stale relative to the daemon's: either the
-         * daemon withheld TSRV_MSG_BACKLOG from us for a while because we
-         * fell behind, or the daemon's own backlog was just cleared (CSI 3
-         * J, RIS). Discard it; a fresh snapshot follows as ordinary
-         * TSRV_MSG_BACKLOG messages, the same ones a client attaching right
-         * now would get. Without this, the next row saved after a daemon
-         * side clear would merge onto our stale top entry when it looks
-         * wrapped, and the two backlogs would stay apart. */
-        termpty_clear_backlog(ty);
+      case TSRV_MSG_BACKLOG_MAP:
+        _map_received(ts, payload, size);
         break;
       case TSRV_MSG_BELL:
         if (ty->cb.bell.func) ty->cb.bell.func(ty->cb.bell.data);
@@ -385,6 +996,7 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
         ts->end_reason = TERMTYMUX_END_EXITED;
         if (size == sizeof(TermSrvMsgExit))
           ty->exit_code = ((TermSrvMsgExit *)payload)->exit_code;
+        if (fd >= 0) close(fd);
         return EINA_TRUE;
       case TSRV_MSG_PAUSE:
         ts->paused = EINA_TRUE;
@@ -400,6 +1012,7 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
       default:
         break;
      }
+   if (fd >= 0) close(fd);
    return EINA_FALSE;
 }
 
@@ -420,6 +1033,17 @@ _fire_exited(TermTymux *ts)
         ecore_main_fd_handler_del(ts->handler);
         ts->handler = NULL;
      }
+   /* nothing is sent to the daemon any more, page releases included */
+   if (ts->release_idler)
+     {
+        ecore_idler_del(ts->release_idler);
+        ts->release_idler = NULL;
+     }
+   if (ts->sock_fd >= 0)
+     {
+        close(ts->sock_fd);
+        ts->sock_fd = -1;
+     }
    if (func) func(cb_data);
 }
 
@@ -429,7 +1053,7 @@ _cb_fd(void *data, Ecore_Fd_Handler *handler EINA_UNUSED)
    TermTymux *ts = data;
    void *payload;
    uint32_t size;
-   int type;
+   int type, fd;
 
    if (termsrv_reader_fill(&ts->reader, ts->sock_fd) < 0)
      {
@@ -437,9 +1061,10 @@ _cb_fd(void *data, Ecore_Fd_Handler *handler EINA_UNUSED)
         _fire_exited(ts);
         return ECORE_CALLBACK_CANCEL;
      }
-   while ((type = termsrv_reader_next(&ts->reader, &payload, &size)) > 0)
+   while ((type = termsrv_reader_next_fd(&ts->reader, &payload, &size,
+                                         &fd)) > 0)
      {
-        Eina_Bool exited = _msg_handle(ts, type, payload, size);
+        Eina_Bool exited = _msg_handle(ts, type, payload, size, fd);
 
         free(payload);
         if (exited)
@@ -570,6 +1195,7 @@ termtymux_new(const char *name, int cols, int rows, Config *config,
      }
 
    ts->name = eina_stringshare_add(name);
+   _pages_range_set(ts, attached.first_page_id, attached.page_count);
 
    *ty_out = ty;
    return ts;
@@ -591,6 +1217,7 @@ termtymux_free(TermTymux *ts)
         close(ts->sock_fd);
      }
    if (ts->shm) munmap(ts->shm, TERMSRV_SHM_TOTAL_SIZE);
+   _pages_clear(ts);
    termsrv_reader_clear(&ts->reader);
    free(ts->frame_cells);
    eina_binbuf_free(ts->chord_out);
@@ -1102,93 +1729,222 @@ tytest_termtymux_attach_escape_parse(void)
    return 0;
 }
 
-/* Test: termtymux_backlog_apply() pushes every line of a TSRV_MSG_BACKLOG
- * payload into ty's backlog, in order, through the ordinary
- * termpty_text_save_top() path. */
-int
-tytest_termtymux_backlog_apply(void)
+/* A page image as the daemon would publish it, n entries of widths[] cells,
+ * entry k starting with the codepoint first + k. Anonymous memory rather
+ * than heap, as the client unmaps a page it drops. */
+static TermSrvBacklogPage *
+_tt_page_new(uint32_t id, uint32_t n, const uint32_t *widths,
+             Eina_Unicode first)
 {
-   Termpty *ty = _tt_test_pty_new(4, 2);
-   unsigned char payload[256];
-   TermSrvCell line1[4], line2[4];
-   uint32_t off = 0;
+   TermSrvBacklogPage *page;
+   Termcell *cells;
+   uint32_t k, off = 0;
+
+   page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   assert(page != MAP_FAILED);
+   cells = (Termcell *)((char *)page + TERMSRV_BACKLOG_HEADER_SIZE);
+   page->magic = TERMSRV_BACKLOG_MAGIC;
+   page->version = TERMSRV_BACKLOG_VERSION;
+   page->page_id = id;
+   for (k = 0; k < n; k++)
+     {
+        page->entry_off[k] = off;
+        if (widths[k] > 0)
+          cells[off].codepoint = first + k;
+        atomic_store(&page->entry_w[k], widths[k]);
+        off += widths[k];
+     }
+   atomic_store(&page->num_entries, n);
+   return page;
+}
+
+static void
+_tt_tymux_init(TermTymux *ts, Termpty *ty, size_t backsize)
+{
+   memset(ts, 0, sizeof(*ts));
+   ts->sock_fd = -1;
+   ts->shadow_pty = ty;
+   termpty_backlog_size_set(ty, backsize);
+}
+
+/* ts talks to *peer, a socket the test reads what ts sends from */
+static void
+_tt_tymux_connect(TermTymux *ts, int *peer)
+{
+   int sv[2];
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+   assert(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+   ts->sock_fd = sv[0];
+   *peer = sv[1];
+}
+
+/* How many messages of type ts sent since the last call, the payload of the
+ * last one copied to last (of size bytes) if not NULL. */
+static int
+_tt_sent(int peer, int type, void *last, size_t size)
+{
+   TermSrvReader reader = { 0 };
+   void *payload;
+   uint32_t got;
+   int t, n = 0;
+
+   assert(termsrv_reader_fill(&reader, peer) == 0 || reader.eof);
+   while ((t = termsrv_reader_next(&reader, &payload, &got)) > 0)
+     {
+        if (t == type)
+          {
+             n++;
+             if (last)
+               {
+                  assert(got == size);
+                  memcpy(last, payload, size);
+               }
+          }
+        free(payload);
+     }
+   termsrv_reader_clear(&reader);
+   return n;
+}
+
+static void
+_tt_tymux_disconnect(TermTymux *ts, int peer)
+{
+   close(ts->sock_fd);
+   ts->sock_fd = -1;
+   close(peer);
+}
+
+/* Test: termtymux_backlog_sync() pushes the entries of the pages whose
+ * widths are known, in page order, follows the newest entry as it grows,
+ * and the entries of an evicted page leave with it. */
+int
+tytest_termtymux_backlog_sync(void)
+{
+   const uint32_t first_w[] = { 5, 5, 5 }, head_w[] = { 3 };
+   _Atomic uint32_t sealed_w[] = { 10, 0 };
+   TermSrvMsgBacklogMapReq echo = { 1, 1 };
+   unsigned char map[256];
+   uint32_t off = sizeof(echo);
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
 
    assert(ty);
-   termpty_backlog_size_set(ty, 10);
+   _tt_tymux_init(&ts, ty, 32);
 
-   memset(line1, 0, sizeof(line1));
-   line1[0].codepoint = '1';
-   memset(line2, 0, sizeof(line2));
-   line2[0].codepoint = '2';
+   _pages_range_set(&ts, 0, 1);
+   ts.pages[0].mapped = _tt_page_new(0, 3, first_w, 'a');
+   assert(termtymux_backlog_sync(&ts));
+   assert(termpty_backlog_length(ty) == 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'c');
+   assert(BACKLOG_ROW_GET(ty, 3)->cells[0].codepoint == 'a');
+   assert(!termtymux_backlog_sync(&ts));
 
-   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
-                                      4, line1) == 0);
-   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
-                                      4, line2) == 0);
+   /* the newest entry grows from 5 to 25 cells, 3 rows of 10 */
+   atomic_store(&ts.pages[0].mapped->entry_w[2], 25);
+   assert(termtymux_backlog_sync(&ts));
+   assert(termpty_backlog_length(ty) == 5);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 25);
 
-   assert(termtymux_backlog_apply(ty, payload, off));
-   assert(termpty_backlog_length(ty) == 2);
+   /* page 1 sealed before it was mapped, page 2 is the new head: nothing
+    * of the head goes in before the widths of page 1 are known */
+   _pages_range_set(&ts, 0, 3);
+   ts.pages[2].mapped = _tt_page_new(2, 1, head_w, 'z');
+   assert(!termtymux_backlog_sync(&ts));
+   assert(termpty_backlog_length(ty) == 5);
 
-   {
-        const Termsave *oldest = BACKLOG_ROW_GET(ty, 2);
-        const Termsave *newest = BACKLOG_ROW_GET(ty, 1);
-
-        assert(oldest->cells[0].codepoint == '1');
-        assert(newest->cells[0].codepoint == '2');
-   }
-
-   /* a line the daemon cut because it was wider than TERMSRV_MAX_COLS comes
-    * as chunks, all but the last ending on a cell that flags the wrap, and
-    * is one entry again */
-   {
-        TermSrvCell wide[6], rest[3];
-
-        memset(wide, 0, sizeof(wide));
-        memset(rest, 0, sizeof(rest));
-        wide[0].codepoint = 'a';
-        wide[5].codepoint = 'f';
-        wide[5].att.autowrapped = 1;
-        rest[0].codepoint = 'g';
-        rest[2].codepoint = 'i';
-        off = 0;
-        assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
-                                           6, wide) == 0);
-        assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
-                                           3, rest) == 0);
-        assert(termtymux_backlog_apply(ty, payload, off));
-        {
-             const Termsave *joined = BACKLOG_ROW_GET(ty, 1);
-
-             assert(joined->w == 9);
-             assert(joined->cells[0].codepoint == 'a');
-             assert(joined->cells[5].codepoint == 'f');
-             assert(joined->cells[6].codepoint == 'g');
-             assert(joined->cells[8].codepoint == 'i');
-             assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == '2');
-        }
-   }
-
-   /* a blank line is saved like any other and does not stop the lines
-    * after it */
-   off = 0;
-   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
-                                      0, line1) == 0);
-   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
-                                      4, line2) == 0);
-   assert(termtymux_backlog_apply(ty, payload, off));
-   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == '2');
+   memcpy(map, &echo, sizeof(echo));
+   assert(termsrv_backlog_map_page_append(map, sizeof(map), &off, 1, 2,
+                                          sealed_w) == 0);
+   _map_received(&ts, map, off);
+   assert(ts.pushed_total == 3 + 2 + 1);
+   assert(termpty_backlog_length(ty) == 5 + 1 + 1 + 1);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'z');
    assert(BACKLOG_ROW_GET(ty, 2)->w == 0);
+   assert(BACKLOG_ROW_GET(ty, 3)->w == 10);
+   /* page 1 is not mapped: it reads as blank */
+   assert(BACKLOG_ROW_GET(ty, 3)->cells[9].codepoint == 0);
+   assert(BACKLOG_ROW_GET(ty, 4)->cells[0].codepoint == 'c');
+   assert(BACKLOG_ROW_GET(ty, 6)->cells[0].codepoint == 'a');
 
-   /* a width past TERMSRV_MAX_COLS is rejected */
-   off = 0;
-   assert(termsrv_backlog_line_append(payload, sizeof(payload), &off,
-                                      4, line1) == 0);
-   {
-        uint32_t bad_cols = TERMSRV_MAX_COLS + 1;
+   /* page 0 is evicted */
+   _pages_range_set(&ts, 1, 2);
+   assert(ts.pages_count == 2);
+   assert(ts.pushed_total == 3);
+   assert(termpty_backlog_length(ty) == 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'z');
+   assert(BACKLOG_ROW_GET(ty, 4)->cells == NULL);
 
-        memcpy(payload, &bad_cols, sizeof(bad_cols));
-   }
-   assert(!termtymux_backlog_apply(ty, payload, off));
+   _pages_clear(&ts);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: when the daemon's pages hold more entries than the ring, before
+ * the eviction reaches us, the oldest page is dropped to make room. */
+int
+tytest_termtymux_backlog_ring_full(void)
+{
+   const uint32_t w[] = { 1, 1, 1 };
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+
+   assert(ty);
+   /* 5 entries fit */
+   _tt_tymux_init(&ts, ty, 6);
+   _pages_range_set(&ts, 7, 2);
+   ts.pages[0].mapped = _tt_page_new(7, 3, w, 'a');
+   ts.pages[1].mapped = _tt_page_new(8, 3, w, 'd');
+   assert(termtymux_backlog_sync(&ts));
+   assert(ts.pages_count == 1);
+   assert(ts.pages[0].id == 8);
+   assert(ts.pushed_total == 3);
+   assert(termpty_backlog_length(ty) == 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'f');
+   assert(BACKLOG_ROW_GET(ty, 3)->cells[0].codepoint == 'd');
+
+   /* and the next page pushes page 8 out in turn */
+   _pages_range_set(&ts, 8, 2);
+   ts.pages[1].mapped = _tt_page_new(9, 3, w, 'g');
+   assert(termtymux_backlog_sync(&ts));
+   assert(ts.pages[0].id == 9);
+   assert(ts.pages[0].pushed == 3);
+
+   _pages_clear(&ts);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a shadow pty's backlog keeps its size and its entries: resizing
+ * the screen neither pulls the newest entry back nor saves rows into it. */
+int
+tytest_termtymux_backlog_external_only(void)
+{
+   static Termcell cells[4];
+   Termpty *ty = _tt_test_pty_new(4, 2);
+   int x, y;
+
+   assert(ty);
+   assert(ty->backlog_external_only);
+   termpty_backlog_size_set(ty, 8);
+   termpty_backlog_size_set(ty, 100);
+   assert(ty->backsize == 8);
+
+   for (x = 0; x < 4; x++)
+     cells[x].codepoint = 'a' + x;
+   /* continued on the screen */
+   cells[3].att.autowrapped = 1;
+   termpty_backlog_external_push(ty, cells, 4);
+   for (y = 0; y < 2; y++)
+     for (x = 0; x < 4; x++)
+       TERMPTY_SCREEN(ty, x, y).codepoint = 'x';
+   ty->cursor_state.cy = 1;
+
+   termpty_resize(ty, 3, 1);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells == cells);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 4);
+   assert(BACKLOG_ROW_GET(ty, 2)->cells == NULL);
 
    termpty_free(ty);
    return 0;
@@ -1320,12 +2076,12 @@ tytest_termtymux_pause_callback(void)
    ts.cb_pause.func = _record_pause;
    ts.cb_pause.data = &record;
 
-   assert(_msg_handle(&ts, TSRV_MSG_PAUSE, NULL, 0) == EINA_FALSE);
+   assert(_msg_handle(&ts, TSRV_MSG_PAUSE, NULL, 0, -1) == EINA_FALSE);
    assert(ts.paused == EINA_TRUE);
    assert(record.calls == 1);
    assert(record.paused == EINA_TRUE);
 
-   assert(_msg_handle(&ts, TSRV_MSG_RESUME, NULL, 0) == EINA_FALSE);
+   assert(_msg_handle(&ts, TSRV_MSG_RESUME, NULL, 0, -1) == EINA_FALSE);
    assert(ts.paused == EINA_FALSE);
    assert(record.calls == 2);
    assert(record.paused == EINA_FALSE);
@@ -1351,7 +2107,7 @@ tytest_termtymux_end_reason(void)
    assert(termtymux_end_reason_get(&ts) == TERMTYMUX_END_DETACHED);
 
    assert(_msg_handle(&ts, TSRV_MSG_EXIT, &msg_exit,
-                      sizeof(msg_exit)) == EINA_TRUE);
+                      sizeof(msg_exit), -1) == EINA_TRUE);
    assert(ts.end_reason == TERMTYMUX_END_EXITED);
    assert(termtymux_end_reason_get(&ts) == TERMTYMUX_END_EXITED);
    assert(ty->pid == -1);
@@ -1411,6 +2167,280 @@ tytest_termtymux_write_hook_detach_shutdown(void)
    eina_binbuf_free(ts->chord_out);
    termpty_free(ty);
    free(ts);
+   return 0;
+}
+
+/* Test: a MAP reply that stores nothing, because the page it was asked for
+ * got mapped meanwhile, still leads to asking for a page that sealed while
+ * it was on its way. */
+int
+tytest_termtymux_backlog_map_again(void)
+{
+   const uint32_t w[] = { 1 };
+   TermSrvMsgBacklogMapReq req, echo = { 0, 1 };
+   _Atomic uint32_t widths[] = { 1 };
+   unsigned char map[64];
+   uint32_t off = sizeof(echo);
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+   int peer;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _tt_tymux_connect(&ts, &peer);
+
+   /* page 0 is the head, asked for */
+   _pages_range_set(&ts, 0, 1);
+   assert(ts.page_pending && ts.page_pending_id == 0);
+   /* it seals: its widths are asked for */
+   _pages_range_set(&ts, 0, 2);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_MAP_REQ, &req, sizeof(req)) == 1);
+   assert(req.first_page_id == 0 && req.count == 1);
+   /* page 1 seals while that MAP_REQ is out */
+   _pages_range_set(&ts, 0, 3);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_MAP_REQ, NULL, 0) == 0);
+   /* page 0 arrives before the MAP reply */
+   ts.pages[0].mapped = _tt_page_new(0, 1, w, 'a');
+   ts.page_pending = EINA_FALSE;
+
+   memcpy(map, &echo, sizeof(echo));
+   assert(termsrv_backlog_map_page_append(map, sizeof(map), &off, 0, 1,
+                                          widths) == 0);
+   _map_received(&ts, map, off);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_MAP_REQ, &req, sizeof(req)) == 1);
+   assert(req.first_page_id == 1 && req.count == 1);
+
+   _pages_clear(&ts);
+   _tt_tymux_disconnect(&ts, peer);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a MAP reply that brings nothing, an empty or a malformed one, is
+ * not followed by another MAP_REQ before the next NOTIFY. */
+int
+tytest_termtymux_backlog_map_empty(void)
+{
+   TermSrvMsgBacklogMapReq req, echo = { 0, 0 };
+   unsigned char bad[sizeof(echo) + 4] = { 0 };
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+   int peer;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _tt_tymux_connect(&ts, &peer);
+
+   _pages_range_set(&ts, 0, 3);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_MAP_REQ, &req, sizeof(req)) == 1);
+   assert(req.first_page_id == 0 && req.count == 2);
+
+   _map_received(&ts, &echo, sizeof(echo));
+   assert(!ts.map_pending);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_MAP_REQ, NULL, 0) == 0);
+
+   _pages_range_set(&ts, 0, 3);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_MAP_REQ, &req, sizeof(req)) == 1);
+   assert(req.first_page_id == 0 && req.count == 2);
+
+   _map_received(&ts, bad, sizeof(bad));
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_MAP_REQ, NULL, 0) == 0);
+
+   _pages_clear(&ts);
+   _tt_tymux_disconnect(&ts, peer);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a PAGE_REQ for a page that got evicted never gets a reply: the
+ * NOTIFY that shows the eviction frees the client to ask for the next. */
+int
+tytest_termtymux_backlog_pending_evicted(void)
+{
+   TermSrvMsgBacklogPageId req;
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+   int peer;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _tt_tymux_connect(&ts, &peer);
+
+   _pages_range_set(&ts, 5, 1);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) == 1);
+   assert(req.page_id == 5);
+   _pages_range_set(&ts, 6, 1);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) == 1);
+   assert(req.page_id == 6);
+   assert(ts.page_pending && ts.page_pending_id == 6);
+
+   _pages_clear(&ts);
+   _tt_tymux_disconnect(&ts, peer);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a PAGE reply without a memfd, for a page the daemon could not
+ * export, ends the wait for it and marks the page: the next page is asked
+ * for, and the failed ones only again once the range of pages changes, not
+ * at every NOTIFY. */
+int
+tytest_termtymux_backlog_page_refused(void)
+{
+   TermSrvMsgBacklogPageId req, reply;
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+   int peer;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _tt_tymux_connect(&ts, &peer);
+
+   _pages_range_set(&ts, 0, 2);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) == 1);
+   assert(req.page_id == 1);
+
+   reply.page_id = 1;
+   _page_received(&ts, &reply, sizeof(reply), -1);
+   assert(ts.pages[1].failed && !ts.pages[1].mapped);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) == 1);
+   assert(req.page_id == 0);
+   assert(ts.page_pending && ts.page_pending_id == 0);
+
+   reply.page_id = 0;
+   _page_received(&ts, &reply, sizeof(reply), -1);
+   assert(ts.pages[0].failed);
+   assert(!ts.page_pending);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, NULL, 0) == 0);
+
+   /* the same pages again: nothing is asked for */
+   _pages_range_set(&ts, 0, 2);
+   assert(ts.pages[0].failed && ts.pages[1].failed);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, NULL, 0) == 0);
+
+   /* another page appeared: they are asked for again, the head first */
+   _pages_range_set(&ts, 0, 3);
+   assert(!ts.pages[0].failed);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) == 1);
+   assert(req.page_id == 2);
+
+   _pages_clear(&ts);
+   _tt_tymux_disconnect(&ts, peer);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: MAP widths of the head are not taken: the head grows, and is
+ * followed through its mapping. */
+int
+tytest_termtymux_backlog_map_head(void)
+{
+   TermSrvMsgBacklogMapReq echo = { 0, 1 };
+   _Atomic uint32_t widths[] = { 4, 4 };
+   unsigned char map[64];
+   uint32_t off = sizeof(echo);
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _pages_range_set(&ts, 0, 1);
+   memcpy(map, &echo, sizeof(echo));
+   assert(termsrv_backlog_map_page_append(map, sizeof(map), &off, 0, 2,
+                                          widths) == 0);
+   _map_received(&ts, map, off);
+   assert(ts.pages[0].widths == NULL);
+   assert(ts.pushed_total == 0);
+   assert(termpty_backlog_length(ty) == 0);
+
+   _pages_clear(&ts);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: releasing a page points its entries at the shared blank cells,
+ * with their widths kept, and tells the daemon. */
+int
+tytest_termtymux_backlog_release(void)
+{
+   const uint32_t sealed_w[] = { 12, 3 }, head_w[] = { 2 };
+   TermSrvMsgBacklogPageId release;
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+   int peer;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _tt_tymux_connect(&ts, &peer);
+   _pages_range_set(&ts, 0, 2);
+   ts.page_pending = EINA_FALSE;
+   ts.map_pending = EINA_FALSE;
+   ts.pages[0].mapped = _tt_page_new(0, 2, sealed_w, 'a');
+   ts.pages[1].mapped = _tt_page_new(1, 1, head_w, 'z');
+   assert(termtymux_backlog_sync(&ts));
+   assert(BACKLOG_ROW_GET(ty, 3)->cells[0].codepoint == 'a');
+   (void)_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_RELEASE, NULL, 0);
+
+   _page_release(&ts, &ts.pages[0]);
+   assert(ts.pages[0].mapped == NULL);
+   assert(ts.pages[0].num_widths == 2);
+   assert(BACKLOG_ROW_GET(ty, 3)->cells == _blank_cells);
+   assert(BACKLOG_ROW_GET(ty, 3)->w == 12);
+   assert(BACKLOG_ROW_GET(ty, 2)->cells == _blank_cells);
+   assert(BACKLOG_ROW_GET(ty, 2)->w == 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'z');
+   assert(termpty_backlog_length(ty) == 2 + 1 + 1);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_RELEASE, &release,
+                   sizeof(release)) == 1);
+   assert(release.page_id == 0);
+
+   _pages_clear(&ts);
+   _tt_tymux_disconnect(&ts, peer);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: the anchor is the page of the entry at the top of the viewport,
+ * the head at the bottom, and the pages around it are asked for. */
+int
+tytest_termtymux_backlog_anchor(void)
+{
+   const uint32_t w[] = { 1, 1 };
+   TermSrvMsgBacklogPageId req;
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+   unsigned int i;
+   int peer;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _pages_range_set(&ts, 0, 6);
+   for (i = 0; i < 6; i++)
+     ts.pages[i].mapped = _tt_page_new(i, 2, w, 'a' + 2 * i);
+   assert(termtymux_backlog_sync(&ts));
+   assert(termpty_backlog_length(ty) == 12);
+
+   termtymux_viewport_set(&ts, 0);
+   assert(_anchor_index(&ts) == 5);
+   termtymux_viewport_set(&ts, 12);
+   assert(ts.anchor_id == 0);
+   /* rows 1-2 are page 5, rows 3-4 page 4 */
+   termtymux_viewport_set(&ts, 3);
+   assert(ts.anchor_id == 4);
+   termtymux_viewport_set(&ts, 6);
+   assert(ts.anchor_id == 3);
+
+   /* unmapped, page 2 is closest behind the anchor, then 1 */
+   _page_release(&ts, &ts.pages[1]);
+   _page_release(&ts, &ts.pages[2]);
+   _tt_tymux_connect(&ts, &peer);
+   termtymux_viewport_set(&ts, 6);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) == 1);
+   assert(req.page_id == 2);
+
+   _pages_clear(&ts);
+   _tt_tymux_disconnect(&ts, peer);
+   termpty_free(ty);
    return 0;
 }
 

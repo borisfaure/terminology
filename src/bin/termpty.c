@@ -1138,7 +1138,7 @@ termpty_text_save_top(Termpty *ty, Termcell *cells, ssize_t w_max)
    Termsave *ts;
    ssize_t w;
 
-   if (ty->backsize == 0)
+   if ((ty->backsize == 0) || ty->backlog_external_only)
      return;
    assert(ty->back);
 
@@ -1723,7 +1723,7 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
 
    old_y = 0;
    /* Rewrap the first line from the history if needed */
-   if (ty->backsize > 0)
+   if ((ty->backsize > 0) && !ty->backlog_external_only)
      {
         Termsave *ts;
         ts = BACKLOG_ROW_GET(ty, 1);

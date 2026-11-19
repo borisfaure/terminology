@@ -16,6 +16,7 @@
 #include "config.h"
 #include "tytest_tymux.h"
 #include "backlog.h"
+#include "backlog_window.h"
 #include "utf8.h"
 
 #define LIVE_TIMEOUT_SECONDS 100
@@ -189,6 +190,13 @@ tytest_tymux_live_run(int (*body)(void))
    return res;
 }
 
+/* The client of a shadow pty: the data of its write hook */
+static TermTymux *
+_client_find(Termpty *ty)
+{
+   return ty->write_hook.data;
+}
+
 Eina_Bool
 tytest_tymux_start(const char *name, int cols, int rows,
                    TermTymux **ts, Termpty **ty)
@@ -203,6 +211,13 @@ tytest_tymux_start(const char *name, int cols, int rows,
    return *ts != NULL;
 }
 
+static Eina_Bool
+_loop_quit_cb(void *data EINA_UNUSED)
+{
+   ecore_main_loop_quit();
+   return ECORE_CALLBACK_CANCEL;
+}
+
 Eina_Bool
 tytest_tymux_wait(Eina_Bool (*done)(void *data), void *data, double timeout)
 {
@@ -210,9 +225,11 @@ tytest_tymux_wait(Eina_Bool (*done)(void *data), void *data, double timeout)
 
    do
      {
-        ecore_main_loop_iterate();
+        /* a whole loop run, not ecore_main_loop_iterate(), which does not
+         * call the idlers */
+        ecore_timer_add(0.001, _loop_quit_cb, NULL);
+        ecore_main_loop_begin();
         if (done(data)) return EINA_TRUE;
-        usleep(1000);
      }
    while (_now() < end);
    return EINA_FALSE;
@@ -233,6 +250,54 @@ _backlog_row(Termpty *ty, int backlog_y)
    return BACKLOG_ROW_GET(ty, backlog_y);
 }
 
+typedef struct
+{
+   TermTymux *ts;
+   uint32_t page_id;
+} Page_Wait;
+
+static Eina_Bool
+_page_mapped_done(void *data)
+{
+   Page_Wait *wait = data;
+   TermTymux *ts = wait->ts;
+
+   if (!ts->pages_count || wait->page_id < ts->pages[0].id ||
+       wait->page_id - ts->pages[0].id >= ts->pages_count)
+     return EINA_TRUE;
+   return ts->pages[wait->page_id - ts->pages[0].id].mapped != NULL;
+}
+
+/* Scrolls the client of ty, as termio would, until the page that holds
+ * entry backlog_y is mapped, so that its cells can be read. */
+static void
+_backlog_entry_show(Termpty *ty, int backlog_y)
+{
+   TermTymux *ts = _client_find(ty);
+   Page_Wait wait;
+   uint32_t newer = 0;
+   int i, y, scroll = 0;
+
+   if (!ts || !ts->pages_count) return;
+   for (i = (int)ts->pages_count - 1; i >= 0; i--)
+     {
+        newer += ts->pages[i].pushed;
+        if ((uint32_t)backlog_y <= newer) break;
+     }
+   if (i < 0 || ts->pages[i].mapped) return;
+   for (y = 1; y <= backlog_y; y++)
+     {
+        unsigned int w = _backlog_row(ty, y)->w;
+
+        scroll += (w == 0) ? 1 : DIV_ROUND_UP(w, ty->w);
+     }
+   termpty_backscroll_adjust(ty, &scroll);
+   termtymux_viewport_set(ts, scroll);
+   wait.ts = ts;
+   wait.page_id = ts->pages[i].id;
+   tytest_tymux_wait(_page_mapped_done, &wait, 5.0);
+}
+
 char *
 tytest_tymux_backlog_line(Termpty *ty, int backlog_y)
 {
@@ -242,6 +307,7 @@ tytest_tymux_backlog_line(Termpty *ty, int backlog_y)
    unsigned int i;
 
    if (backlog_y < 1 || (size_t)backlog_y >= ty->backsize) return NULL;
+   _backlog_entry_show(ty, backlog_y);
    save = _backlog_row(ty, backlog_y);
    if (!save->cells) return NULL;
 
@@ -387,6 +453,20 @@ _screen_rows_done(void *data)
    return ty->h == SCREEN_ROWS;
 }
 
+/* The shell waits at its prompt, the cursor right after it: what is typed
+ * now cannot race its echo with the prompt */
+static Eina_Bool
+_prompt_done(void *data)
+{
+   Termpty *ty = data;
+   const Termcell *cells;
+   ssize_t w = 0;
+
+   cells = termpty_cellrow_get(ty, ty->cursor_state.cy, &w);
+   return cells && ty->cursor_state.cx == 2 && w <= 2 &&
+      cells[0].codepoint == '$';
+}
+
 static Eina_Bool
 _seq_done(void *data)
 {
@@ -434,6 +514,7 @@ _live_backlog_body(void)
     * the backlog by the time the shell is done */
    termtymux_resize(ts, 80, SCREEN_ROWS);
    assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
 
    assert(tytest_tymux_type(ts, ty, "seq 1 3000\n"));
    assert(tytest_tymux_wait(_seq_done, ty, 20.0));
@@ -631,6 +712,7 @@ _live_pages_body(void)
    assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
    termtymux_resize(ts, 80, SCREEN_ROWS);
    assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
    assert(tytest_tymux_type(ts, ty, "seq 1 3000\n"));
    assert(tytest_tymux_wait(_seq_done, ty, 20.0));
 
@@ -725,6 +807,7 @@ _live_pages_busy_body(void)
    assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
    termtymux_resize(ts, 80, SCREEN_ROWS);
    assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
 
    fd = termsrv_connect(SESSION);
    assert(fd >= 0);
@@ -785,4 +868,208 @@ int
 tytest_tymux_live_pages_busy(void)
 {
    return tytest_tymux_live_run(_live_pages_busy_body);
+}
+
+#define WINDOW_MARKER "window-done"
+
+static Eina_Bool
+_window_marker_done(void *data)
+{
+   return _backlog_find(data, WINDOW_MARKER) != 0;
+}
+
+/* The number entry backlog_y reads, -1 if it is not a number. */
+static long
+_backlog_number(Termpty *ty, int backlog_y)
+{
+   char *line = tytest_tymux_backlog_line(ty, backlog_y), *end;
+   long value = -1;
+
+   if (line && line[0])
+     {
+        value = strtol(line, &end, 10);
+        if (*end) value = -1;
+     }
+   free(line);
+   return value;
+}
+
+static Eina_Bool
+_window_oldest_done(void *data)
+{
+   Termpty *ty = data;
+   int oldest = _backlog_entries(ty);
+   long value = _backlog_number(ty, oldest);
+
+   return value > 0 && _backlog_number(ty, oldest - 1) == value + 1;
+}
+
+/* Only the head and the pages of the window around it are mapped. */
+static Eina_Bool
+_window_bottom_done(void *data)
+{
+   TermTymux *ts = data;
+   unsigned int i, head = ts->pages_count - 1;
+
+   for (i = 0; i < head; i++)
+     {
+        if (ts->pages[i].mapped && i + BACKLOG_KEEP_BEHIND < head)
+          return EINA_FALSE;
+     }
+   return ts->pages[head].mapped != NULL;
+}
+
+static Eina_Bool
+_head_mapped_done(void *data)
+{
+   TermTymux *ts = data;
+
+   return ts->pages_count && ts->pages[ts->pages_count - 1].mapped;
+}
+
+typedef struct
+{
+   TermTymux *ts;
+   int memfds;
+} Window_Memfds;
+
+/* The backlog pages this process has mapped */
+static int
+_client_page_mappings(void)
+{
+   char line[512];
+   int count = 0;
+   FILE *f = fopen("/proc/self/maps", "r");
+
+   assert(f);
+   while (fgets(line, sizeof(line), f))
+     {
+        if (strstr(line, "/memfd:ty-backlog-")) count++;
+     }
+   fclose(f);
+   return count;
+}
+
+static int
+_client_pages_mapped(const TermTymux *ts)
+{
+   unsigned int i;
+   int count = 0;
+
+   for (i = 0; i < ts->pages_count; i++)
+     {
+        if (ts->pages[i].mapped) count++;
+     }
+   return count;
+}
+
+static Eina_Bool
+_window_memfds_done(void *data)
+{
+   Window_Memfds *expected = data;
+
+   return tytest_tymux_daemon_memfds(expected->ts, "ty-backlog-") ==
+      expected->memfds;
+}
+
+/* The first entry of the daemon's oldest page, as a number, -1 if it does
+ * not read as one; *first_page_id is that page. */
+static long
+_daemon_oldest_number(uint32_t *first_page_id)
+{
+   TermSrvReader reader = { 0 };
+   TermSrvMsgAttached attached;
+   TermSrvMsgBacklogPageId req;
+   const TermSrvBacklogPage *page;
+   void *payload;
+   uint32_t size;
+   int fd, shm_fd, type, page_fd = -1;
+   uint8_t mode = TSRV_ATTACH_READONLY;
+   long value;
+
+   fd = termsrv_connect(SESSION);
+   assert(fd >= 0);
+   assert(termsrv_msg_send(fd, TSRV_MSG_ATTACH, &mode, sizeof(mode)) == 0);
+   assert(termsrv_recv_attached(fd, &shm_fd, &attached) == 0);
+   close(shm_fd);
+   *first_page_id = attached.first_page_id;
+   req.page_id = attached.first_page_id;
+   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req,
+                           sizeof(req)) == 0);
+   do
+     {
+        type = _pages_recv(&reader, fd, 5000, &payload, &size, &page_fd);
+        free(payload);
+        if (type > 0 && type != TSRV_MSG_BACKLOG_PAGE && page_fd >= 0)
+          {
+             close(page_fd);
+             page_fd = -1;
+          }
+     }
+   while (type > 0 && type != TSRV_MSG_BACKLOG_PAGE);
+   assert(type == TSRV_MSG_BACKLOG_PAGE && page_fd >= 0);
+   page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
+               page_fd, 0);
+   assert(page != MAP_FAILED);
+   close(page_fd);
+   value = _pages_entry_number((const TermSrvCell *)
+                               ((const unsigned char *)page +
+                                TERMSRV_BACKLOG_HEADER_SIZE) +
+                               page->entry_off[0], page->entry_w[0]);
+   munmap((void *)page, TERMSRV_BACKLOG_PAGE_SIZE);
+   termsrv_reader_clear(&reader);
+   close(fd);
+   return value;
+}
+
+/* The client maps the pages around the viewport, from the oldest one to
+ * the bottom, and releases the others once the viewport left them. */
+static int
+_live_window_body(void)
+{
+   TermTymux *ts, *ts2;
+   Termpty *ty, *ty2;
+   Window_Memfds expected;
+   uint32_t first_page_id;
+   long oldest;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   /* as termio does from its first render on */
+   termtymux_viewport_set(ts, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty, "seq 1 20000; echo " WINDOW_MARKER
+                            "; seq 1 30\n"));
+   assert(tytest_tymux_wait(_window_marker_done, ty, 30.0));
+
+   /* 20000 lines went past a scrollback of 10000 */
+   assert(ts->pages[0].id > 0);
+   termtymux_viewport_set(ts, termpty_backlog_length(ty));
+   assert(tytest_tymux_wait(_window_oldest_done, ty, 10.0));
+   oldest = _backlog_number(ty, _backlog_entries(ty));
+   assert(_daemon_oldest_number(&first_page_id) == oldest);
+   assert(ts->pages[0].id == first_page_id);
+
+   termtymux_viewport_set(ts, 0);
+   assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
+
+   expected.ts = ts;
+   expected.memfds = tytest_tymux_daemon_memfds(ts, "ty-backlog-");
+   assert(expected.memfds > 0);
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts2, &ty2));
+   assert(tytest_tymux_wait(_head_mapped_done, ts2, 10.0));
+   termtymux_free(ts2);
+   assert(tytest_tymux_wait(_window_memfds_done, &expected, 10.0));
+   /* and none is left mapped on this side */
+   assert(_client_page_mappings() == _client_pages_mapped(ts));
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_window(void)
+{
+   return tytest_tymux_live_run(_live_window_body);
 }
