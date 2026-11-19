@@ -186,7 +186,7 @@ termpty_clear_backlog(Termpty *ty)
    /* tell the hook the backlog is now empty, so a listener can drop
     * everything it forwarded from it (see termpty_backlog_hook_set()) */
    if (ty->backlog_hook.func)
-     ty->backlog_hook.func(ty->backlog_hook.data, ty, NULL, 0);
+     ty->backlog_hook.func(ty->backlog_hook.data, ty, NULL, 0, EINA_FALSE);
 }
 
 ssize_t

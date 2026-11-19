@@ -256,7 +256,7 @@ struct tag_Termpty
       void *data;
    } write_hook;
    struct {
-      void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w);
+      void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_Bool extends);
       void *data;
    } backlog_hook;
    struct {
@@ -472,12 +472,14 @@ void       termpty_write_hook_set(Termpty *ty,
  * termpty_text_save_top() (after autowrap marking), not the possibly wider
  * merged Termsave it ends up part of: replaying every call through
  * termpty_text_save_top() again reproduces the same backlog, and each call
- * is at most the screen width wide. Also called once with CELLS == NULL
- * from termpty_clear_backlog(), after the backlog has been emptied: a
- * listener that replayed the previous calls must drop what it built. A
- * NULL FUNC clears the hook. */
+ * is at most the screen width wide. EXTENDS tells which of the two it was:
+ * EINA_TRUE when the row was merged into the entry already at the top,
+ * EINA_FALSE when it started a new entry. Also called once with
+ * CELLS == NULL from termpty_clear_backlog(), after the backlog has been
+ * emptied: a listener that replayed the previous calls must drop what it
+ * built. A NULL FUNC clears the hook. */
 void       termpty_backlog_hook_set(Termpty *ty,
-                                    void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w),
+                                    void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_Bool extends),
                                     void *data);
 
 void       termpty_resize(Termpty *ty, int new_w, int new_h);

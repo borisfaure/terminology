@@ -1161,7 +1161,7 @@ termpty_text_save_top(Termpty *ty, Termcell *cells, ssize_t w_max)
                                           - DIV_ROUND_UP(old_len, ty->w);
 
              if (ty->backlog_hook.func)
-               ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w);
+               ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w, EINA_TRUE);
              return;
           }
      }
@@ -1177,7 +1177,7 @@ add_new_ts:
      ty->backpos = 0;
 
    if (ty->backlog_hook.func)
-     ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w);
+     ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w, EINA_FALSE);
 
    ty->backlog_beacon.screen_y += termpty_backlog_entry_rows(ty, w);
    ty->backlog_beacon.backlog_y++;
@@ -1400,7 +1400,7 @@ termpty_cell_get(Termpty *ty, int y_requested, int x_requested)
 
 void
 termpty_backlog_hook_set(Termpty *ty,
-                         void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w),
+                         void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_Bool extends),
                          void *data)
 {
    ty->backlog_hook.func = func;
@@ -5119,12 +5119,19 @@ _ty_write_hook_capture(void *data, Termpty *ty EINA_UNUSED, const char *input, i
    return EINA_TRUE;
 }
 
-static void
-_ty_backlog_hook_capture(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+typedef struct
 {
-   int *count = data;
+   int count;
+   Eina_Bool last_extends;
+} Ty_Backlog_Capture;
 
-   (*count)++;
+static void
+_ty_backlog_hook_capture(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w, Eina_Bool extends)
+{
+   Ty_Backlog_Capture *capture = data;
+
+   capture->count++;
+   capture->last_extends = extends;
    assert(cells);
    assert(w >= 0);
 }
@@ -5138,7 +5145,7 @@ tytest_backlog_hook(void)
 {
    Termpty ty;
    Termcell cells[10];
-   int count = 0;
+   Ty_Backlog_Capture capture = { 0, EINA_TRUE };
    int j;
 
    _ty_test_init(&ty, 10, 5);
@@ -5154,9 +5161,10 @@ tytest_backlog_hook(void)
     * starting a new entry. */
    cells[9].att.autowrapped = 1;
 
-   termpty_backlog_hook_set(&ty, _ty_backlog_hook_capture, &count);
+   termpty_backlog_hook_set(&ty, _ty_backlog_hook_capture, &capture);
    termpty_text_save_top(&ty, cells, 10);
-   assert(count == 1);
+   assert(capture.count == 1);
+   assert(capture.last_extends == EINA_FALSE);
    assert(termpty_backlog_length(&ty) == 1);
 
    /* extends the entry saved above instead of starting a new one --
@@ -5166,22 +5174,25 @@ tytest_backlog_hook(void)
     * merges further. */
    cells[9].att.autowrapped = 0;
    termpty_text_save_top(&ty, cells, 10);
-   assert(count == 2);
+   assert(capture.count == 2);
+   assert(capture.last_extends == EINA_TRUE);
    assert(termpty_backlog_length(&ty) == 2);
 
    termpty_text_save_top(&ty, cells, 10);
-   assert(count == 3);
+   assert(capture.count == 3);
+   assert(capture.last_extends == EINA_FALSE);
    assert(termpty_backlog_length(&ty) == 3);
 
    /* a blank row has no cells to report and is reported all the same */
    memset(cells, 0, sizeof(cells));
    termpty_text_save_top(&ty, cells, 10);
-   assert(count == 4);
+   assert(capture.count == 4);
+   assert(capture.last_extends == EINA_FALSE);
    assert(termpty_backlog_length(&ty) == 4);
 
    termpty_backlog_hook_set(&ty, NULL, NULL);
    termpty_text_save_top(&ty, cells, 10);
-   assert(count == 4);
+   assert(capture.count == 4);
    assert(termpty_backlog_length(&ty) == 5);
 
    _ty_test_shutdown(&ty);
@@ -5283,7 +5294,7 @@ tytest_backlog_external(void)
  * the exact same merged entry instead of only the first physical row of the
  * wrapped line. A blank row after it is replayed as a blank entry. */
 static void
-_ty_backlog_hook_replay(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+_ty_backlog_hook_replay(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w, Eina_Bool extends EINA_UNUSED)
 {
    Termpty *dst = data;
 
@@ -5351,7 +5362,8 @@ tytest_backlog_hook_wrap_replay(void)
 }
 
 static void
-_ty_backlog_hook_clear_capture(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+_ty_backlog_hook_clear_capture(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w,
+                               Eina_Bool extends EINA_UNUSED)
 {
    int *counts = data;
 

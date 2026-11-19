@@ -405,7 +405,7 @@ _backlog_cleared(TermDTymux *td)
  * on its own. A CELLS == NULL call reports that the backlog was just
  * cleared, see _backlog_cleared(). */
 static void
-_cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+_cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w, Eina_Bool extends EINA_UNUSED)
 {
    TermDTymux *td = data;
    uint32_t off, cols = (uint32_t)w;
