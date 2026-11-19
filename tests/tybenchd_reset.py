@@ -34,7 +34,7 @@ srv.listen(8)
 with open(os.environ["PIDFILE"], "w") as f:
     f.write(str(os.getpid()))
 TSRV_MSG_ATTACHED = 2
-attached = struct.pack("=IIi", 80, 24, -1)
+attached = struct.pack("=IIiII", 80, 24, -1, 0, 0)
 while True:
     conn, _ = srv.accept()
     # tybenchd checks whether a daemon runs before it attaches

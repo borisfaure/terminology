@@ -188,6 +188,8 @@ static struct {
        { "termsrv_attached_extra_fds", tytest_termsrv_attached_extra_fds},
        { "termsrv_cell_layout", tytest_termsrv_cell_layout},
        { "termsrv_backlog_line", tytest_termsrv_backlog_line},
+       { "termsrv_backlog_page_fd", tytest_termsrv_backlog_page_fd},
+       { "termsrv_backlog_map", tytest_termsrv_backlog_map},
        { "termtymux_frame_apply_same_size", tytest_termtymux_frame_apply_same_size},
        { "termtymux_frame_apply_resize", tytest_termtymux_frame_apply_resize},
        { "termtymux_frame_apply_shrink_grow", tytest_termtymux_frame_apply_shrink_grow},

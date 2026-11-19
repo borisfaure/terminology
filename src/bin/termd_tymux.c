@@ -644,7 +644,7 @@ _client_attach(Client *client, TermSrvAttachMode mode)
    Client *other;
 
    if (termsrv_send_attached(client->fd, td->shm_fd, ty->w, ty->h,
-                             ty->pid > 0 ? ty->pid : -1) < 0)
+                             ty->pid > 0 ? ty->pid : -1, 0, 0) < 0)
      {
         _client_del(client);
         return;

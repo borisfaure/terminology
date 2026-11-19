@@ -365,10 +365,10 @@ def main():
     raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     raw.connect(path4)
     raw.send(struct.pack("=IIB", 1, 1, 2))  # ATTACH, readonly
-    msg, fds, _, _ = socket.recv_fds(raw, 20, 1)
+    msg, fds, _, _ = socket.recv_fds(raw, 28, 1)
     for fd in fds:
         os.close(fd)
-    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+    check(len(msg) == 28 and struct.unpack_from("=II", msg)[0] == 2,
           "backlog: ATTACHED is received")
 
     def recv_msg(sock, buf, timeout=5):
@@ -468,7 +468,7 @@ def main():
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(os.path.join(XDG, "terminology", "tymux", name + ".sock"))
         sock.send(struct.pack("=IIB", 1, 1, mode))
-        msg, fds, _, _ = socket.recv_fds(sock, 20, 1)
+        msg, fds, _, _ = socket.recv_fds(sock, 28, 1)
         for fd in fds:
             os.close(fd)
         return sock
@@ -614,10 +614,10 @@ def main():
     raw2.connect(path5)
     raw2.send(struct.pack("=IIB", 1, 1, 2))  # ATTACH, readonly, no idle:
     # racing the flood is the point of this test.
-    msg, fds, _, _ = socket.recv_fds(raw2, 20, 1)
+    msg, fds, _, _ = socket.recv_fds(raw2, 28, 1)
     for fd in fds:
         os.close(fd)
-    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+    check(len(msg) == 28 and struct.unpack_from("=II", msg)[0] == 2,
           "dup: ATTACHED is received during a flood")
 
     # A resync (see the slow-reader test below) legitimately re-sends a
@@ -667,10 +667,10 @@ def main():
     raw3 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     raw3.connect(path6)
     raw3.send(struct.pack("=IIB", 1, 1, 2))
-    msg, fds, _, _ = socket.recv_fds(raw3, 20, 1)
+    msg, fds, _, _ = socket.recv_fds(raw3, 28, 1)
     for fd in fds:
         os.close(fd)
-    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+    check(len(msg) == 28 and struct.unpack_from("=II", msg)[0] == 2,
           "slow: ATTACHED is received")
 
     resets = 0
@@ -871,7 +871,7 @@ def main():
     attached = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     attached.connect(path)
     attached.send(struct.pack("=IIB", 1, 1, 2))
-    _, fds, _, _ = socket.recv_fds(attached, 20, 1)
+    _, fds, _, _ = socket.recv_fds(attached, 28, 1)
     for fd in fds:
         os.close(fd)
     attached.send(struct.pack("=II", 5, 8)[:3])
@@ -1052,10 +1052,10 @@ def main():
     raw4 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     raw4.connect(path8)
     raw4.send(struct.pack("=IIB", 1, 1, 2))  # ATTACH, readonly
-    msg, fds, _, _ = socket.recv_fds(raw4, 20, 1)
+    msg, fds, _, _ = socket.recv_fds(raw4, 28, 1)
     for fd in fds:
         os.close(fd)
-    check(len(msg) == 20 and struct.unpack_from("=II", msg)[0] == 2,
+    check(len(msg) == 28 and struct.unpack_from("=II", msg)[0] == 2,
           "kill-exit: ATTACHED is received")
 
     result = tymux("kill", NAME8)

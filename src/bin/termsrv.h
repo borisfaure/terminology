@@ -95,6 +95,36 @@ typedef struct
 #define TERMSRV_SHM_CELLS(shm) \
    ((TermSrvCell *)((uint8_t *)(shm) + TERMSRV_SHM_HEADER_SIZE))
 
+/* A backlog page is a memfd: a TERMSRV_BACKLOG_HEADER_SIZE header, then the
+ * cells of its entries packed with no gap, entry_off[] in cells. A page takes
+ * no new entry once it holds TERMSRV_BACKLOG_PAGE_ENTRIES entries or
+ * TERMSRV_BACKLOG_PAGE_SEAL_CELLS cells. The entry in progress may still
+ * grow to TERMSRV_BACKLOG_ENTRY_MAX_CELLS, so it always fits. The memfd is
+ * sparse: only the cells actually written take memory. */
+#define TERMSRV_BACKLOG_MAGIC              0x544D4250u /* "TMBP" */
+#define TERMSRV_BACKLOG_VERSION            1u
+#define TERMSRV_BACKLOG_PAGE_ENTRIES       256u
+#define TERMSRV_BACKLOG_PAGE_SEAL_CELLS    (1u << 20)
+#define TERMSRV_BACKLOG_ENTRY_MAX_CELLS    ((1u << 22) - 1) /* Termsave.w */
+#define TERMSRV_BACKLOG_HEADER_SIZE        4096u
+#define TERMSRV_BACKLOG_PAGE_SIZE \
+   (TERMSRV_BACKLOG_HEADER_SIZE + \
+    ((size_t)TERMSRV_BACKLOG_PAGE_SEAL_CELLS + \
+     TERMSRV_BACKLOG_ENTRY_MAX_CELLS) * sizeof(TermSrvCell))
+
+typedef struct
+{
+   uint32_t         magic;
+   uint32_t         version;
+   uint32_t         page_id;
+   _Atomic uint32_t num_entries;     /* release-stored after the entry */
+   uint32_t         entry_off[TERMSRV_BACKLOG_PAGE_ENTRIES]; /* in cells */
+   _Atomic uint32_t entry_w[TERMSRV_BACKLOG_PAGE_ENTRIES];   /* only grows */
+} TermSrvBacklogPage;
+
+_Static_assert(sizeof(TermSrvBacklogPage) <= TERMSRV_BACKLOG_HEADER_SIZE,
+               "the backlog page header must fit its header area");
+
 typedef enum
 {
    TSRV_MSG_ATTACH   = 1,  /* client: TermSrvAttachMode as one byte, optional */
@@ -122,7 +152,19 @@ typedef enum
     * RIS). NOTIFY and screen updates were not affected and need no such
     * reset. */
    TSRV_MSG_BACKLOG_RESET = 13,
-   TSRV_MSG_LAST     = TSRV_MSG_BACKLOG_RESET
+   /* client: ask for a backlog page, TermSrvMsgBacklogPageId. An unknown
+    * or evicted page gets no reply. */
+   TSRV_MSG_BACKLOG_PAGE_REQ = 14,
+   /* daemon: TermSrvMsgBacklogPageId + the page memfd (SCM_RIGHTS) */
+   TSRV_MSG_BACKLOG_PAGE = 15,
+   /* client: done with a page, TermSrvMsgBacklogPageId */
+   TSRV_MSG_BACKLOG_PAGE_RELEASE = 16,
+   /* client: TermSrvMsgBacklogMapReq */
+   TSRV_MSG_BACKLOG_MAP_REQ = 17,
+   /* daemon: a TermSrvMsgBacklogMapReq echoing the range covered, then per
+    * page what termsrv_backlog_map_page_append() packs */
+   TSRV_MSG_BACKLOG_MAP = 18,
+   TSRV_MSG_LAST     = TSRV_MSG_BACKLOG_MAP
 } TermSrvMsgType;
 
 typedef struct
@@ -136,6 +178,9 @@ typedef struct
    uint32_t cols;
    uint32_t rows;
    int32_t  shell_pid; /* -1 if unknown */
+   uint32_t first_page_id; /* backlog pages held, the last one is the head */
+   uint32_t page_count; /* 0: an empty store with no head, as after a reset
+                         * until rows are saved: nothing to ask for */
 } TermSrvMsgAttached;
 
 typedef struct
@@ -157,12 +202,26 @@ typedef struct
    uint8_t  bracketed_paste;
    uint8_t  focus_reporting;
    uint8_t  reserved[2];
+   uint32_t first_page_id; /* backlog pages held, the last one is the head */
+   uint32_t page_count; /* 0: an empty store with no head, as after a reset
+                         * until rows are saved: nothing to ask for */
 } TermSrvMsgNotify;
 
 typedef struct
 {
    int32_t exit_code;
 } TermSrvMsgExit;
+
+typedef struct
+{
+   uint32_t page_id;
+} TermSrvMsgBacklogPageId;
+
+typedef struct
+{
+   uint32_t first_page_id;
+   uint32_t count;
+} TermSrvMsgBacklogMapReq;
 
 /* A frame read from the shared memory with termsrv_shm_read() */
 typedef struct
@@ -287,6 +346,11 @@ int termsrv_attach_mode_parse(const void *payload, uint32_t size,
 int termsrv_msg_send(int fd, TermSrvMsgType type,
                      const void *payload, uint32_t size);
 
+/* Like termsrv_msg_send(), passing pass_fd along (SCM_RIGHTS) unless it is
+ * negative. The caller keeps its own copy of pass_fd. */
+int termsrv_msg_send_fd(int fd, TermSrvMsgType type,
+                        const void *payload, uint32_t size, int pass_fd);
+
 /* Gathers the bytes of a connection until they make whole messages.
  * Zero it before use. */
 typedef struct
@@ -294,25 +358,51 @@ typedef struct
    Eina_Binbuf *buf;
    size_t       start; /* first byte of buf not yet consumed */
    int          eof;   /* the peer will send nothing more */
+   uint64_t     base;  /* stream offset of the first byte of buf */
+   /* file descriptors received and not yet handed over, each with the
+    * stream offset where the read that brought it ended */
+   struct {
+      int      fd;
+      uint64_t end;
+   }           *fds;
+   unsigned int fds_count;
+   unsigned int fds_cap;
 } TermSrvReader;
+
+/* How many passed descriptors a reader queues before it stops reading */
+#define TERMSRV_READER_FDS_MAX 64
 
 /* Read what fd has available, without blocking, so that it is not reported
  * readable again for the same bytes. A file descriptor passed along is
- * closed. Returns 0, or -1 on error (end of file sets reader->eof). */
+ * kept, close-on-exec, for termsrv_reader_next_fd(). Returns 0, or -1 on
+ * error (end of file sets reader->eof). It stops reading, leaving the rest
+ * in the socket, once TERMSRV_READER_FDS_MAX descriptors are queued, so the
+ * caller must take the messages out with termsrv_reader_next*() after every
+ * fill, until they return 0: that frees the queue, and a level-triggered
+ * handler fires again for what is left. */
 int termsrv_reader_fill(TermSrvReader *reader, int fd);
 
 /* Take the next whole message out of reader. On success returns its type
  * and sets *payload_out to a malloc'd copy of the payload (NULL if empty)
- * that the caller frees. Returns 0 if no whole message is there, -1 if the
- * stream is invalid. */
+ * that the caller frees. A file descriptor that came with the message is
+ * closed. Returns 0 if no whole message is there, -1 if the stream is
+ * invalid. */
 int termsrv_reader_next(TermSrvReader *reader,
                         void **payload_out, uint32_t *size_out);
 
+/* Like termsrv_reader_next(), and *fd_out is the file descriptor that came
+ * with the message, owned by the caller, or -1 if it had none. */
+int termsrv_reader_next_fd(TermSrvReader *reader,
+                           void **payload_out, uint32_t *size_out,
+                           int *fd_out);
+
+/* Frees the reader, closing the file descriptors not handed over. */
 void termsrv_reader_clear(TermSrvReader *reader);
 
 /* Send ATTACHED with the screen memfd. Returns 0 on success, -1 on error. */
 int termsrv_send_attached(int fd, int shm_fd,
-                          uint32_t cols, uint32_t rows, int32_t shell_pid);
+                          uint32_t cols, uint32_t rows, int32_t shell_pid,
+                          uint32_t first_page_id, uint32_t page_count);
 
 /* Receive ATTACHED, blocking, before any other message: it must not go
  * through a TermSrvReader, which would lose the file descriptor that comes
@@ -339,5 +429,25 @@ int termsrv_backlog_line_append(void *buf, uint32_t bufsz, uint32_t *off,
 int termsrv_backlog_line_next(const void *payload, uint32_t size,
                               uint32_t *off, uint32_t *cols_out,
                               const TermSrvCell **cells_out);
+
+/* The payload of TSRV_MSG_BACKLOG_MAP is a TermSrvMsgBacklogMapReq, then per
+ * page its page_id and num_entries as uint32_t, followed by num_entries
+ * uint32_t widths in cells.
+ *
+ * Append one page to buf (of bufsz bytes, *off already used, at least
+ * sizeof(TermSrvMsgBacklogMapReq) once the echoed range is written). widths
+ * is TermSrvBacklogPage.entry_w of the page. Returns 0 on success, -1 if it
+ * does not fit or has more than TERMSRV_BACKLOG_PAGE_ENTRIES entries. */
+int termsrv_backlog_map_page_append(void *buf, uint32_t bufsz, uint32_t *off,
+                                    uint32_t page_id, uint32_t num_entries,
+                                    const _Atomic uint32_t *widths);
+
+/* Read the page at *off in payload, and advance *off. *widths points into
+ * payload, aligned for uint32_t if payload is. Returns 1 for a
+ * page, 0 at the end of the payload, -1 if it is malformed. */
+int termsrv_backlog_map_page_next(const void *payload, uint32_t size,
+                                  uint32_t *off, uint32_t *page_id,
+                                  uint32_t *num_entries,
+                                  const uint32_t **widths);
 
 #endif

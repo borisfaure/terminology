@@ -143,6 +143,8 @@ int tytest_termsrv_attached(void);
 int tytest_termsrv_attached_extra_fds(void);
 int tytest_termsrv_cell_layout(void);
 int tytest_termsrv_backlog_line(void);
+int tytest_termsrv_backlog_page_fd(void);
+int tytest_termsrv_backlog_map(void);
 int tytest_termtymux_frame_apply_same_size(void);
 int tytest_termtymux_frame_apply_resize(void);
 int tytest_termtymux_frame_apply_shrink_grow(void);
