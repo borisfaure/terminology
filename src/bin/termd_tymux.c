@@ -369,7 +369,12 @@ _cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssiz
    if (need > TERMSRV_MAX_MSG_PAYLOAD)
      return;
    if (off + need > TERMSRV_MAX_MSG_PAYLOAD)
-     _backlog_pending_flush(td);
+     {
+        _backlog_pending_flush(td);
+        td->backlog_pending = eina_binbuf_new();
+        if (!td->backlog_pending)
+          return;
+     }
 
    eina_binbuf_append_length(td->backlog_pending,
                              (const unsigned char *)&cols, sizeof(cols));

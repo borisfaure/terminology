@@ -422,6 +422,23 @@ def main():
     check("101" in seen_after_attach,
           "backlog: lines that scroll off after attach are streamed too")
 
+    # a flood needs several BACKLOG messages: the line that does not fit
+    # in the one being filled starts the next, it is not lost
+    b.send("seq 201 3200\r")
+    streamed = set()
+    end = time.time() + 20
+    while time.time() < end and "3170" not in streamed:
+        got = recv_msg(raw, buf, timeout=max(0.1, end - time.time()))
+        if got is None:
+            break
+        mtype, payload = got
+        if mtype == 12:
+            streamed.update(backlog_lines(payload))
+    missing = [n for n in range(201, 3171) if str(n) not in streamed]
+    check(not missing,
+          "backlog: no line is lost between two streamed messages"
+          " (%d missing, first %s)" % (len(missing), missing[:3]))
+
     raw.close()
     tymux("kill", NAME4)
     check(b.wait() is not None, "backlog: killing the session detaches it")
