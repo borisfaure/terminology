@@ -275,8 +275,8 @@ _sigterm_pid_send(pid_t pid)
    return kill(pid, SIGTERM);
 }
 
-int
-termsrv_daemon_kill(int sock)
+pid_t
+termsrv_daemon_pid(int sock)
 {
    struct ucred cred;
    socklen_t cred_len = sizeof(cred);
@@ -288,6 +288,16 @@ termsrv_daemon_kill(int sock)
         errno = EPERM;
         return -1;
      }
+   return cred.pid;
+}
+
+int
+termsrv_daemon_kill(int sock)
+{
+   pid_t pid = termsrv_daemon_pid(sock);
+
+   if (pid < 0)
+     return -1;
 #if defined(TERMSRV_PIDFD)
    {
       /* The kernel resolves the pidfd from the same record as SO_PEERCRED,
@@ -295,8 +305,8 @@ termsrv_daemon_kill(int sock)
        * that does not know the option, or the syscall, falls back to the
        * pid: any other failure is the caller's to see. */
       int pidfd = -1, ret, err;
+      socklen_t cred_len = sizeof(pidfd);
 
-      cred_len = sizeof(pidfd);
       if (getsockopt(sock, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &cred_len) < 0)
         {
            if (errno != ENOPROTOOPT && errno != EOPNOTSUPP)
@@ -315,7 +325,7 @@ termsrv_daemon_kill(int sock)
         }
    }
 #endif
-   return _sigterm_pid_send(cred.pid);
+   return _sigterm_pid_send(pid);
 }
 
 static void

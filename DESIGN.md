@@ -49,6 +49,7 @@ A simple documentation to navigate through the C files:
 * `src/bin/tymuxd_stubs.c`: stands in for the `termio` functions `tymuxd` has no widget for
 * `src/bin/typop.c`: the `typop` tool
 * `src/bin/tyq.c`: the `tyq` tool
+* `src/bin/tytest_tymux.c`: the live tests of `tytest`, which drive a real `tymuxd` through the native client
 * `src/bin/utf8.c`: handles conversion between Eina_Unicode and char *
 * `src/bin/utils.c`: small utilitarian functions
 * `src/bin/win.c`: handles the windows, splits, tabs

@@ -104,6 +104,13 @@ if tests
          depends: [terminology_exe, tymuxd],
          env: lsan_env,
          timeout: 60)
+
+    # Drives a real tymuxd through the native client built into tytest.
+    test('tymux-live',
+         tytest,
+         args: ['tymux_live_backlog'],
+         depends: [tymuxd],
+         timeout: 120)
   endif
 endif
 

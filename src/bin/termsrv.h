@@ -258,6 +258,12 @@ int termsrv_connect(const char *name);
  * EEXIST when a daemon already listens on the name. */
 int termsrv_listen_socket_new(const char *name, struct sockaddr_un *sa);
 
+/* The pid of the tymuxd listening on sock, a socket termsrv_connect()
+ * returned, as the kernel recorded it when the daemon started listening.
+ * Returns -1 with errno set on error, EPERM if the daemon belongs to
+ * another user. */
+pid_t termsrv_daemon_pid(int sock);
+
 /* Ask the tymuxd listening on sock, a socket termsrv_connect() returned,
  * to end its session by sending it SIGTERM. Returns 0 on success, -1 on
  * error with errno set, EPERM if the daemon belongs to another user. */

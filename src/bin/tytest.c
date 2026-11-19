@@ -23,6 +23,9 @@
 #include "tytest_common.h"
 
 #include "md5.h"
+#if defined(HAVE_TYMUX)
+#include "tytest_tymux.h"
+#endif
 
 int _log_domain = -1;
 
@@ -206,6 +209,18 @@ static struct {
        { NULL, NULL},
 };
 
+/* Tests that start processes and take seconds: 'tytest all' skips them,
+ * the tymux-live meson test names them. */
+static const struct {
+     const char *name;
+     tytest_func func;
+} _tytests_live[] = {
+#if defined(HAVE_TYMUX)
+       { "tymux_live_backlog", tytest_tymux_live_backlog},
+#endif
+       { NULL, NULL},
+};
+
 static int
 _run_this_tytest(const char *name, tytest_func func)
 {
@@ -226,6 +241,11 @@ _find_tytest(const char *name)
      {
         if (strcmp(name, _tytests[i].name) == 0)
           return _tytests[i].func;
+     }
+   for (i = 0; _tytests_live[i].name; i++)
+     {
+        if (strcmp(name, _tytests_live[i].name) == 0)
+          return _tytests_live[i].func;
      }
    return NULL;
 }

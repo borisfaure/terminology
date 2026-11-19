@@ -165,7 +165,8 @@ tybench_sources = [color_names,
 
 if host_os == 'linux'
   tytest_sources += ['termsrv.c', 'termsrv.h', 'termtymux.c', 'termtymux.h',
-                     'termd_tymux.c', 'termd_tymux.h']
+                     'termd_tymux.c', 'termd_tymux.h',
+                     'tytest_tymux.c', 'tytest_tymux.h']
 endif
 
 terminology_exe = executable('terminology',
