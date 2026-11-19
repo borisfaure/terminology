@@ -1179,7 +1179,7 @@ add_new_ts:
    if (ty->backlog_hook.func)
      ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w);
 
-   ty->backlog_beacon.screen_y++;
+   ty->backlog_beacon.screen_y += (w == 0) ? 1 : DIV_ROUND_UP(w, ty->w);
    ty->backlog_beacon.backlog_y++;
    if (ty->backlog_beacon.backlog_y >= (int)ty->backsize)
      {
@@ -5175,6 +5175,39 @@ tytest_backlog_hook(void)
    termpty_text_save_top(&ty, cells, 10);
    assert(count == 4);
    assert(termpty_backlog_length(&ty) == 5);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: an entry wider than the screen, as the line a tymux client
+ * rebuilds from wire chunks is, is counted by the rows it wraps over by
+ * termpty_text_save_top() itself, the way termpty_backlog_length() counts
+ * it when it walks the entries. */
+int
+tytest_backlog_wide_entry_rows(void)
+{
+   Termpty ty;
+   Termcell cells[25];
+   int j;
+
+   _ty_test_init(&ty, 10, 5);
+   termpty_backlog_size_set(&ty, 20);
+   memset(cells, 0, sizeof(cells));
+   for (j = 0; j < 25; j++)
+     cells[j].codepoint = 'a';
+
+   termpty_text_save_top(&ty, cells, 25);
+   assert(termpty_backlog_length(&ty) == 3);
+
+   /* a narrow line after it is one more row */
+   termpty_text_save_top(&ty, cells, 4);
+   assert(termpty_backlog_length(&ty) == 4);
+
+   /* the walk over the entries gives the same count as the beacon kept */
+   ty.backlog_beacon.screen_y = 0;
+   ty.backlog_beacon.backlog_y = 0;
+   assert(termpty_backlog_length(&ty) == 4);
 
    _ty_test_shutdown(&ty);
    return 0;
