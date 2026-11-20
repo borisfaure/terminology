@@ -25,7 +25,8 @@ typedef struct _TermTymux TermTymux;
  * exit. */
 typedef enum
 {
-   TERMTYMUX_END_DETACHED, /* our own chord, or the daemon/connection gone */
+   TERMTYMUX_END_DETACHED, /* our own chord, the daemon/connection gone, or
+                            * the daemon not taking what we send */
    TERMTYMUX_END_EXITED    /* TSRV_MSG_EXIT: the session's shell exited */
 } TermTymuxEndReason;
 
@@ -37,6 +38,11 @@ struct _TermTymux
    Termpty          *shadow_pty;
    Ecore_Fd_Handler *handler;
    TermSrvReader     reader;
+   Eina_Binbuf      *out;       /* messages the socket could not take yet */
+   Eina_Binbuf      *input;     /* input waiting to be framed into out */
+   size_t            input_off; /* how much of input is framed already */
+   Ecore_Timer      *out_timer; /* the daemon stuck taking nothing of out */
+   Eina_Bool         send_failed; /* nothing goes out, the detach is coming */
    TermSrvCell      *frame_cells; /* scratch buffer for termtymux_frame_read() */
    size_t            frame_cells_cap; /* cells frame_cells holds */
    const char       *name;        /* eina_stringshare; the session name */

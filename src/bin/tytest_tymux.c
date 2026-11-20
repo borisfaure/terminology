@@ -1813,3 +1813,78 @@ tytest_tymux_live_page_async(void)
 {
    return tytest_tymux_live_run(_live_page_async_body);
 }
+
+/* lines short enough for the tty's line buffer */
+#define PASTE_LINE 64
+#define PASTE_SIZE (2u << 20)
+
+static Eina_Bool
+_logical_line_done(Termpty *ty, const char *text)
+{
+   Eina_List *lines = _logical_lines(ty);
+   Eina_Bool found = EINA_FALSE;
+   char *line;
+
+   EINA_LIST_FREE(lines, line)
+     {
+        if (!strcmp(line, text)) found = EINA_TRUE;
+        free(line);
+     }
+   return found;
+}
+
+static Eina_Bool
+_paste_ready_done(void *data)
+{
+   return _logical_line_done(data, "ready-2");
+}
+
+static Eina_Bool
+_paste_counted_done(void *data)
+{
+   char count[32];
+
+   snprintf(count, sizeof(count), "%u", PASTE_SIZE);
+   return _logical_line_done(data, count);
+}
+
+/* A paste much bigger than what the client queues for control messages
+ * reaches the shell whole, and the client stays attached. */
+static int
+_live_paste_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   char *paste = malloc(PASTE_SIZE);
+   size_t k;
+
+   assert(paste);
+   for (k = 0; k < PASTE_SIZE; k++)
+     paste[k] = (k % PASTE_LINE == PASTE_LINE - 1) ? '\n' : 'a' + k % 26;
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty,
+                            "stty -echo; echo ready-$((1+1)); wc -c; "
+                            "stty echo\n"));
+   assert(tytest_tymux_wait(_paste_ready_done, ty, 5.0));
+
+   ty->paste_active = 1;
+   termpty_write(ty, paste, PASTE_SIZE);
+   ty->paste_active = 0;
+   /* end of file for wc, at the start of a line */
+   assert(tytest_tymux_type(ts, ty, "\x04"));
+   assert(tytest_tymux_wait(_paste_counted_done, ty, 30.0));
+   assert(ts->sock_fd >= 0 && !ts->send_failed);
+
+   tytest_tymux_stop(ts);
+   free(paste);
+   return 0;
+}
+
+int
+tytest_tymux_live_paste(void)
+{
+   return tytest_tymux_live_run(_live_paste_body);
+}

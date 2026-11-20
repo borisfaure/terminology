@@ -201,7 +201,6 @@ int tytest_termtymux_frame_apply_invalid(void);
 int tytest_termtymux_modes_apply(void);
 int tytest_termtymux_input_chunks_send(void);
 int tytest_termtymux_attach_escape_parse(void);
-int tytest_termtymux_write_hook_shutdown(void);
 int tytest_termtymux_resume_resends_size(void);
 int tytest_termtymux_pause_callback(void);
 int tytest_termtymux_backlog_external_only(void);
@@ -213,6 +212,13 @@ int tytest_termtymux_input_filter_long(void);
 int tytest_termtymux_end_reason(void);
 int tytest_termtymux_write_hook_detach_shutdown(void);
 int tytest_termtymux_title_compose(void);
+int tytest_termtymux_send_partial(void);
+int tytest_termtymux_send_stuck(void);
+int tytest_termtymux_send_stuck_flush(void);
+int tytest_termtymux_send_detach_drops_input(void);
+int tytest_termtymux_send_paste(void);
+int tytest_termtymux_send_control_first(void);
+int tytest_termtymux_send_exit_wins(void);
 #endif
 
 #endif

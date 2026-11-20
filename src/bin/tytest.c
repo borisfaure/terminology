@@ -246,7 +246,6 @@ static struct {
        { "termtymux_modes_apply", tytest_termtymux_modes_apply},
        { "termtymux_input_chunks_send", tytest_termtymux_input_chunks_send},
        { "termtymux_attach_escape_parse", tytest_termtymux_attach_escape_parse},
-       { "termtymux_write_hook_shutdown", tytest_termtymux_write_hook_shutdown},
        { "termtymux_resume_resends_size", tytest_termtymux_resume_resends_size},
        { "termtymux_pause_callback", tytest_termtymux_pause_callback},
        { "termtymux_backlog_external_only", tytest_termtymux_backlog_external_only},
@@ -260,6 +259,15 @@ static struct {
        { "termtymux_end_reason", tytest_termtymux_end_reason},
        { "termtymux_write_hook_detach_shutdown", tytest_termtymux_write_hook_detach_shutdown},
        { "termtymux_title_compose", tytest_termtymux_title_compose},
+       { "termtymux_send_partial", tytest_termtymux_send_partial},
+       { "termtymux_send_stuck", tytest_termtymux_send_stuck},
+       { "termtymux_send_stuck_flush", tytest_termtymux_send_stuck_flush},
+       { "termtymux_send_detach_drops_input",
+         tytest_termtymux_send_detach_drops_input},
+       { "termtymux_send_paste", tytest_termtymux_send_paste},
+       { "termtymux_send_control_first",
+         tytest_termtymux_send_control_first},
+       { "termtymux_send_exit_wins", tytest_termtymux_send_exit_wins},
 #endif
        { NULL, NULL},
 };
@@ -283,6 +291,7 @@ static const struct {
        { "tymux_live_scrollback_zero", tytest_tymux_live_scrollback_zero},
        { "tymux_live_fd_budget", tytest_tymux_live_fd_budget},
        { "tymux_live_page_async", tytest_tymux_live_page_async},
+       { "tymux_live_paste", tytest_tymux_live_paste},
 #endif
        { NULL, NULL},
 };
