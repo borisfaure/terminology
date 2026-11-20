@@ -355,6 +355,9 @@ struct tag_Termpty
     * termpty_backlog_external_*() put in it, as in a tymux shadow pty
     * mirroring the daemon's. Once sized, it keeps its size. */
    unsigned int backlog_external_only : 1;
+   /* Nothing renders the pty, as in tymuxd: its view keeps only the head
+    * mapped, with no window around a viewport. */
+   unsigned int backlog_head_only : 1;
    /* how far the scan of the incomplete sequence at the head of buf went */
    unsigned int seq_scanned;
    /* sequences that set decoding_error; a diagnostic, kept across resets */

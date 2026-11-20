@@ -43,6 +43,7 @@ static struct {
        { "backlog_hook_clear", tytest_backlog_hook_clear},
        { "backlog_hook_long_wrap", tytest_backlog_hook_long_wrap},
        { "backlog_clear_ids", tytest_backlog_clear_ids},
+       { "backlog_view_head_only", tytest_backlog_view_head_only},
        { "backlog_wide_entry_rows", tytest_backlog_wide_entry_rows},
        { "backlog_wide_entry_edges", tytest_backlog_wide_entry_edges},
        { "backlog_external", tytest_backlog_external},

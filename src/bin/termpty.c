@@ -6362,6 +6362,73 @@ tytest_backlog_clear_ids(void)
    return 0;
 }
 
+static int
+_ty_view_mapped_count(Termpty *ty)
+{
+   BacklogView *view = ty->backlog_view;
+   unsigned int i;
+   int n = 0;
+
+   for (i = 0; i < view->pages_count; i++)
+     n += view->pages[i].mapped != NULL;
+   return n;
+}
+
+/* Test: the view of a pty that nothing renders keeps only the head mapped,
+ * and lets go of the heads it left; a resize still rewraps the newest
+ * entry, which is in the head. */
+int
+tytest_backlog_view_head_only(void)
+{
+   const Termcell *cells;
+   Termpty ty;
+   ssize_t w = 0;
+   int i;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   /* the window around the bottom, for a pty that is rendered */
+   _ty_padded_feed(&ty, 1, 128 * 6, 0);
+   termpty_backlog_follow(&ty);
+   _ty_loop_run(0.01);
+   assert(ty.backlog_view->pages_count > 3);
+   assert(_ty_view_mapped_count(&ty) > 1);
+
+   ty.backlog_head_only = 1;
+   for (i = 0; i < 3; i++)
+     {
+        _ty_padded_feed(&ty, 1000 + i * 128, 1000 + i * 128 + 127, 0);
+        termpty_backlog_follow(&ty);
+        _ty_loop_run(0.01);
+        assert(_ty_view_mapped_count(&ty) == 1);
+        assert(ty.backlog_view->pages[ty.backlog_view->pages_count - 1]
+               .mapped);
+     }
+
+   /* a line that wrapped, its first row in the backlog */
+   _ty_feed(&ty, "\033[2J\033[H");
+   for (i = 0; i < 100; i++)
+     _ty_feed(&ty, "w");
+   _ty_feed(&ty, "\r\n");
+   for (i = 0; i < 22; i++)
+     _ty_feed(&ty, "z\r\n");
+   termpty_backlog_follow(&ty);
+   assert(BACKLOG_ROW_GET(&ty, 1)->w == 80);
+   assert(BACKLOG_ROW_GET(&ty, 1)->cells[79].att.autowrapped);
+   termpty_resize(&ty, 120, 24);
+   /* the whole line, once, scrolled back off the screen it fills */
+   cells = termpty_cellrow_get(&ty, -1, &w);
+   assert(cells && (w == 100) && (cells[99].codepoint == 'w'));
+   cells = termpty_cellrow_get(&ty, -2, &w);
+   assert(cells && (cells[0].codepoint != 'w'));
+   _ty_loop_run(0.01);
+   assert(_ty_view_mapped_count(&ty) == 1);
+   _ty_backlog_rows_check(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
 /* Test: a window that reaches compressed pages has them rebuilt on a
  * thread, rather than on the next read. */
 int

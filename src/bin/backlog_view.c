@@ -533,6 +533,8 @@ _page_kept(const BacklogView *view, const BacklogViewPage *page)
 {
    if (_page_is_head(view, page))
      return EINA_TRUE;
+   if (view->ty->backlog_head_only)
+     return EINA_FALSE;
    return backlog_window_keeps((int)(page - view->pages), _anchor_index(view));
 }
 
@@ -584,7 +586,8 @@ _pages_request_next(BacklogView *view)
    anchor = _anchor_index(view);
    if (_page_wanted(&view->pages[view->pages_count - 1]))
      page = &view->pages[view->pages_count - 1];
-   for (d = 0; d <= BACKLOG_KEEP_BEHIND && !page; d++)
+   for (d = 0; d <= BACKLOG_KEEP_BEHIND && !page &&
+        !view->ty->backlog_head_only; d++)
      {
         i = anchor - d;
         if (i >= 0 && _page_wanted(&view->pages[i]))
@@ -616,7 +619,8 @@ _window_update(BacklogView *view)
      return;
    if (view->released && view->release_anchor_id >= view->pages[0].id)
      release_index = (int)(view->release_anchor_id - view->pages[0].id);
-   if (backlog_window_needs_pass(_anchor_index(view), release_index))
+   if (view->ty->backlog_head_only ||
+       backlog_window_needs_pass(_anchor_index(view), release_index))
      _release_pass_schedule(view);
    _pages_request_next(view);
 }
