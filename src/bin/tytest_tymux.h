@@ -53,5 +53,6 @@ int tytest_tymux_live_resize_no_dup(void);
 int tytest_tymux_live_clear(void);
 int tytest_tymux_live_scrollback_config(void);
 int tytest_tymux_live_scrollback_zero(void);
+int tytest_tymux_live_fd_budget(void);
 
 #endif

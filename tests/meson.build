@@ -112,7 +112,7 @@ if tests
                 'tymux_live_pages_busy', 'tymux_live_window',
                 'tymux_live_compress', 'tymux_live_resize_no_dup',
                 'tymux_live_clear', 'tymux_live_scrollback_config',
-                'tymux_live_scrollback_zero'],
+                'tymux_live_scrollback_zero', 'tymux_live_fd_budget'],
          depends: [tymuxd],
          timeout: 120)
   endif

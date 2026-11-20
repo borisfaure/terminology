@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <Elementary.h>
@@ -1514,4 +1515,85 @@ int
 tytest_tymux_live_scrollback_zero(void)
 {
    return tytest_tymux_live_run(_live_scrollback_zero_body);
+}
+
+#define FD_LIMIT 64
+/* pages of TERMSRV_BACKLOG_ENTRIES_MAX entries: about 25 of them */
+#define FD_SCROLLBACK 100000
+#define FD_MARKER "fd-done"
+/* how long the daemon may take to get within its budget once the output
+ * stopped, well under the 5 s that pages wait before being compressed
+ * without fd pressure */
+#define FD_SETTLE_SECONDS 2.5
+
+static Eina_Bool
+_fd_marker_done(void *data)
+{
+   return _backlog_find(data, FD_MARKER) != 0;
+}
+
+typedef struct
+{
+   TermTymux *ts;
+   int        budget;
+} Fd_Wait;
+
+static Eina_Bool
+_fd_budget_done(void *data)
+{
+   Fd_Wait *wait = data;
+   int raw = tytest_tymux_daemon_memfds(wait->ts, "ty-backlog-");
+   int exported = tytest_tymux_daemon_memfds(wait->ts, "ty-export-");
+
+   return (raw >= 0) && (exported >= 0) && (raw + exported <= wait->budget);
+}
+
+/* A daemon started with few descriptors keeps its pages' memfds within a
+ * quarter of them, without waiting for the pages to idle. */
+static int
+_live_fd_budget_body(void)
+{
+   BacklogStoreGeometry geo;
+   struct rlimit rl;
+   TermTymux *ts;
+   Termpty *ty;
+   Fd_Wait wait;
+   char cmd[128];
+   double start;
+
+   _daemon_scrollback_set(FD_SCROLLBACK);
+   backlog_store_geometry_get(FD_SCROLLBACK, sysconf(_SC_PAGESIZE), &geo);
+   /* tymuxd inherits the limit */
+   assert(getrlimit(RLIMIT_NOFILE, &rl) == 0);
+   assert(rl.rlim_max >= FD_LIMIT);
+   rl.rlim_cur = FD_LIMIT;
+   assert(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+   wait.budget = FD_LIMIT / 4;
+   /* the daemon keeps more pages than that */
+   assert(geo.max_entries / geo.entries_per_page > (uint32_t)wait.budget);
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   wait.ts = ts;
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   /* quoted, so that the command line echoed as it is typed does not
+    * match, and pushed into the backlog */
+   snprintf(cmd, sizeof(cmd), "seq 1 %u; echo fd-''done; seq 1 30\n",
+            geo.max_entries + 2 * geo.entries_per_page);
+   assert(tytest_tymux_type(ts, ty, cmd));
+   assert(tytest_tymux_wait(_fd_marker_done, ty, 60.0));
+   start = _now();
+   assert(tytest_tymux_wait(_fd_budget_done, &wait, 30.0));
+   assert(_now() - start < FD_SETTLE_SECONDS);
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_fd_budget(void)
+{
+   return tytest_tymux_live_run(_live_fd_budget_body);
 }

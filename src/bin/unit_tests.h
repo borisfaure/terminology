@@ -145,6 +145,7 @@ int tytest_backlog_store_pop(void);
 int tytest_backlog_store_next_id(void);
 int tytest_backlog_store_links(void);
 int tytest_backlog_store_blocks(void);
+int tytest_backlog_store_fd_budget(void);
 int tytest_backlog_view_sync(void);
 int tytest_backlog_view_ring_full(void);
 int tytest_backlog_view_map_again(void);

@@ -93,8 +93,8 @@ Termcell *backlog_store_newest_get(BacklogStore *bs, uint32_t *w,
 void backlog_store_page_dirty(BacklogStore *bs, uint32_t page_id);
 
 /* The bytes that the store's pages use: the cells and headers of the raw
- * pages, the blobs and header copies of the compressed ones, and the pages
- * rebuilt from them. */
+ * pages, the blobs, or uncompressed copies, and header copies of the
+ * compressed ones, and the pages rebuilt from them. */
 size_t backlog_store_memory_get(const BacklogStore *bs);
 
 /* Take the newest entry back, to wrap it again. Its cells stay mapped:
@@ -183,11 +183,26 @@ void backlog_store_release(BacklogStore *bs, uint32_t page_id);
  * Compresses, on up to two threads, the sealed pages that no client holds
  * and that were idle for 5 seconds, unless they hardly shrink. A page that
  * a client asks for while it is compressed stays as it is. Drops the
- * rebuilt pages that were not used for 60 seconds. A job still running
- * when the store is freed is left to finish by itself. The main loop must
- * run for the jobs to complete. Returns whether a later call has work left
- * to do, as long as no page is released, sealed or written to meanwhile. */
+ * rebuilt pages that were not used for 60 seconds. While the MEMFD stores
+ * hold more memfds than backlog_store_fd_budget_set() allows, it first
+ * drops the rebuilt pages that no client holds, then compresses the sealed
+ * pages of all those stores that no client holds at once, the least
+ * recently used first; one that hardly shrinks is copied as it is into
+ * ordinary memory, so that its memfd is closed all the same. A job still
+ * running when the store is freed is left to finish by itself. The main
+ * loop must run for the jobs to complete. Returns whether a later call has
+ * work left to do, as long as no page is released, sealed or written to
+ * meanwhile. */
 Eina_Bool backlog_store_maintain(BacklogStore *bs, double now);
+
+/* The most memfds that the MEMFD stores of the process may hold together,
+ * their raw pages and the pages they rebuilt for clients: no limit by
+ * default. Beyond it, backlog_store_maintain() and the opening of a new
+ * page free some early. Only the stores' own memfds count: not the
+ * duplicates that are still on their way to clients. */
+void backlog_store_fd_budget_set(uint32_t max_raw_fds);
+/* The memfds that the MEMFD stores of the process hold. */
+uint32_t backlog_store_raw_fds_get(void);
 
 /* Write a TSRV_MSG_BACKLOG_MAP payload into buf for the pages in
  * [first, first + count): the TermSrvMsgBacklogMapReq echo of the range

@@ -5,12 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <Elementary.h>
 #include <Emile.h>
 #include "termpty.h"
 #include "termsrv.h"
+#include "backlog_store.h"
 #include "termd_tymux.h"
 
 int _log_domain = -1;
@@ -53,6 +55,22 @@ _cb_signal_exit(void *data EINA_UNUSED, int type EINA_UNUSED, void *event)
    return ECORE_CALLBACK_DONE;
 }
 
+/* Raw scrollback pages each hold a memfd: keep three quarters of the
+ * descriptors for the clients' sockets and everything else. */
+static void
+_fd_budget_set(void)
+{
+   struct rlimit rl;
+
+   if (getrlimit(RLIMIT_NOFILE, &rl) < 0)
+     {
+        ERR("getrlimit: %s", strerror(errno));
+        return;
+     }
+   if (rl.rlim_cur != RLIM_INFINITY)
+     backlog_store_fd_budget_set(MIN(rl.rlim_cur / 4, UINT32_MAX));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -81,6 +99,7 @@ main(int argc, char **argv)
      EINA_LOG_ERR("Could not create log domain 'tymuxd'");
 
    signal(SIGPIPE, SIG_IGN);
+   _fd_budget_set();
    ecore_event_handler_add(ECORE_EVENT_SIGNAL_EXIT, _cb_signal_exit, NULL);
 
    if (termsrv_ensure_tymux_dir() < 0)

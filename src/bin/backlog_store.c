@@ -81,11 +81,18 @@ typedef struct
    /* when the page was sealed, or last held or sent: it is compressed or
     * its export dropped once that is old enough */
    double                idle_since;
+   /* the failed tries at compressing the page, or once compress_poor at
+    * copying it */
    uint32_t              attempts;
    size_t                cells_size; /* the bytes of cells in use */
    uint32_t              header_size; /* the store's, kept for _page_close() */
    size_t                map_size;
    Eina_Binbuf          *blob;
+   /* blob holds the cells as they are: compression did not help, but the
+    * memfd had to go */
+   Eina_Bool             stored_raw;
+   /* compressing the page would not free enough to be worth it */
+   Eina_Bool             compress_poor;
    TermSrvBacklogPage   *export_map;
    size_t                export_size;
    int                   export_fd;
@@ -109,7 +116,12 @@ typedef struct
    void              *orphan_map;
    size_t             orphan_size;
    size_t             cells_size;
+   /* started to free a memfd: what compression does not help is copied */
+   Eina_Bool          pressure;
+   Eina_Bool          copy_only;
+   Eina_Bool          poor; /* compression was not worth it */
    Eina_Binbuf       *blob;
+   Eina_Binbuf       *raw; /* the copy of the cells, if poor under pressure */
    /* whether the worker or _job_abandon() got the job first */
    _Atomic int        claim;
    /* posted by a JOB_RUNNING worker once it no longer reads the cells */
@@ -165,6 +177,18 @@ struct tag_BacklogStore
 
 /* Compression jobs not ended yet, of every store */
 static unsigned int _jobs_alive = 0;
+/* The MEMFD stores of the process share a budget of memfds */
+static Eina_List *_memfd_stores = NULL;
+static uint32_t _memfds = 0;
+static uint32_t _memfd_budget = UINT32_MAX;
+
+static Eina_Bool
+_fds_over_budget(void)
+{
+   return _memfds > _memfd_budget;
+}
+
+static void _fds_relieve(void);
 
 void
 backlog_store_geometry_get(uint32_t scrollback, size_t sys_page_size,
@@ -229,15 +253,24 @@ _page_find_held(BacklogStore *bs, uint32_t page_id)
    return &bs->pages[idx];
 }
 
+/* The fds of pages are all memfds that _page_memfd_map() opened. */
+static void
+_page_fd_close(int *fd)
+{
+   if (*fd < 0)
+     return;
+   close(*fd);
+   *fd = -1;
+   _memfds--;
+}
+
 static void
 _page_export_drop(BacklogStorePage *page)
 {
    if (page->export_map)
      munmap(page->export_map, page->export_size);
    page->export_map = NULL;
-   if (page->export_fd >= 0)
-     close(page->export_fd);
-   page->export_fd = -1;
+   _page_fd_close(&page->export_fd);
 }
 
 /* A page whose job outlives the store has no header left: the job owns
@@ -257,8 +290,7 @@ _page_close(BacklogStorePage *page)
      }
    if (page->header)
      munmap(page->header, page->map_size);
-   if (page->fd >= 0)
-     close(page->fd);
+   _page_fd_close(&page->fd);
 }
 
 #if defined(__linux__)
@@ -292,6 +324,7 @@ _page_memfd_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
         return NULL;
      }
    *fd_out = fd;
+   _memfds++;
    return map;
 }
 #else
@@ -365,10 +398,8 @@ _page_compressed_set(BacklogStorePage *page, Eina_Binbuf *blob)
      return EINA_FALSE;
    memcpy(copy, page->header, page->header_size);
    munmap(page->header, page->map_size);
-   if (page->fd >= 0)
-     close(page->fd);
+   _page_fd_close(&page->fd);
    page->header = copy;
-   page->fd = -1;
    page->blob = blob;
    page->state = PAGE_COMPRESSED;
    return EINA_TRUE;
@@ -646,12 +677,8 @@ _page_detach(BacklogStore *bs, const BacklogStorePage *page)
    *detached = *page;
    memset(&detached->links, 0, sizeof(detached->links));
    memset(&detached->blocks, 0, sizeof(detached->blocks));
-   if (detached->fd >= 0)
-     close(detached->fd);
-   detached->fd = -1;
-   if (detached->export_fd >= 0)
-     close(detached->export_fd);
-   detached->export_fd = -1;
+   _page_fd_close(&detached->fd);
+   _page_fd_close(&detached->export_fd);
    bs->detached = eina_list_append(bs->detached, detached);
    return EINA_TRUE;
 }
@@ -726,6 +753,8 @@ backlog_store_new(const char *name, BacklogStoreBacking backing,
    sys_page_size = sysconf(_SC_PAGESIZE);
    backlog_store_geometry_get(scrollback, sys_page_size > 0 ? sys_page_size :
                               4096, &bs->geo);
+   if (backing == BACKLOG_STORE_MEMFD)
+     _memfd_stores = eina_list_append(_memfd_stores, bs);
    return bs;
 }
 
@@ -739,6 +768,8 @@ backlog_store_free(BacklogStore *bs)
 
    if (!bs)
      return;
+   if (bs->backing == BACKLOG_STORE_MEMFD)
+     _memfd_stores = eina_list_remove(_memfd_stores, bs);
    /* a page is not evicted while being compressed, so each job finds its
     * own */
    EINA_LIST_FREE(bs->jobs, job)
@@ -854,6 +885,13 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         if ((bs->count > 1) &&
             (bs->total_entries - bs->pages[0].entries >= bs->geo.max_entries))
           _evict(bs);
+     }
+   /* a flood fills pages faster than maintain runs */
+   if (added && _fds_over_budget())
+     {
+        _fds_relieve();
+        /* a job end that it ran may have evicted pages */
+        head_page = &bs->pages[bs->count - 1];
      }
    if (saved)
      {
@@ -1030,14 +1068,16 @@ _page_export(const BacklogStore *bs, BacklogStorePage *page)
    if (!map)
      return EINA_FALSE;
    memcpy(map, page->header, page->header_size);
-   if (!backlog_uncompress(page->blob, map + page->header_size,
-                           page->cells_size))
+   if (page->stored_raw)
+     memcpy(map + page->header_size, eina_binbuf_string_get(page->blob),
+            page->cells_size);
+   else if (!backlog_uncompress(page->blob, map + page->header_size,
+                                page->cells_size))
      {
         ERR("cannot rebuild page %u of '%s'", page->id,
             bs->name);
         munmap(map, size);
-        if (fd >= 0)
-          close(fd);
+        _page_fd_close(&fd);
         return EINA_FALSE;
      }
    page->export_map = (TermSrvBacklogPage *)map;
@@ -1258,6 +1298,34 @@ backlog_store_release(BacklogStore *bs, uint32_t page_id)
      }
 }
 
+static Eina_Bool
+_page_worth_compressing(size_t cells_size, const Eina_Binbuf *blob)
+{
+   size_t len = eina_binbuf_length_get(blob);
+
+   return (len <= COMPRESS_RATIO_MAX * cells_size) &&
+      (_page_gain(cells_size, len) >= (ssize_t)COMPRESS_GAIN_MIN);
+}
+
+/* Safe to call from any thread. */
+static Eina_Binbuf *
+_cells_copy(const TermSrvCell *cells, size_t size)
+{
+   unsigned char *copy;
+   Eina_Binbuf *raw;
+
+   if (size == 0)
+     return eina_binbuf_new();
+   copy = malloc(size);
+   if (!copy)
+     return NULL;
+   memcpy(copy, cells, size);
+   raw = eina_binbuf_manage_new(copy, size, EINA_FALSE);
+   if (!raw)
+     free(copy);
+   return raw;
+}
+
 static void
 _job_worker(void *data, Ecore_Thread *thread EINA_UNUSED)
 {
@@ -1266,7 +1334,16 @@ _job_worker(void *data, Ecore_Thread *thread EINA_UNUSED)
 
    if (!atomic_compare_exchange_strong(&job->claim, &queued, JOB_RUNNING))
      return;
-   job->blob = backlog_compress(job->cells, job->cells_size);
+   if (job->copy_only)
+     job->poor = EINA_TRUE;
+   else
+     {
+        job->blob = backlog_compress(job->cells, job->cells_size);
+        job->poor = job->blob &&
+           !_page_worth_compressing(job->cells_size, job->blob);
+     }
+   if (job->poor && job->pressure)
+     job->raw = _cells_copy(job->cells, job->cells_size);
    eina_semaphore_release(&job->done, 1);
 }
 
@@ -1279,6 +1356,8 @@ _job_free(BacklogStoreJob *job)
      munmap(job->orphan_map, job->orphan_size);
    if (job->blob)
      eina_binbuf_free(job->blob);
+   if (job->raw)
+     eina_binbuf_free(job->raw);
    free(job);
 }
 
@@ -1295,18 +1374,28 @@ _job_end(void *data, Ecore_Thread *thread EINA_UNUSED)
         bs->jobs = eina_list_remove(bs->jobs, job);
         if (page && page->state == PAGE_COMPRESSING)
           {
-             Eina_Bool worthwhile = job->blob &&
-                eina_binbuf_length_get(job->blob) <=
-                COMPRESS_RATIO_MAX * job->cells_size &&
-                _page_gain(job->cells_size,
-                           eina_binbuf_length_get(job->blob)) >=
-                (ssize_t)COMPRESS_GAIN_MIN;
-
              page->state = PAGE_RAW;
-             if (!job->blob)
+             if (job->poor)
+               {
+                  if (!page->compress_poor)
+                    {
+                       page->compress_poor = EINA_TRUE;
+                       page->attempts = 0;
+                    }
+                  if (job->pressure && (page->refs == 0) &&
+                      _fds_over_budget())
+                    {
+                       if (job->raw && _page_compressed_set(page, job->raw))
+                         {
+                            job->raw = NULL;
+                            page->stored_raw = EINA_TRUE;
+                         }
+                       else
+                         page->attempts++;
+                    }
+               }
+             else if (!job->blob)
                page->attempts++;
-             else if (!worthwhile)
-               page->attempts = COMPRESS_ATTEMPTS_MAX;
              /* a client got the page meanwhile: it needs the mapping */
              else if (page->refs == 0)
                {
@@ -1319,6 +1408,7 @@ _job_end(void *data, Ecore_Thread *thread EINA_UNUSED)
         _evict(bs);
      }
    _job_free(job);
+   _fds_relieve();
 }
 
 /* Also called by ecore_thread_run() itself when it cannot start the job,
@@ -1343,25 +1433,33 @@ _job_cancel(void *data, Ecore_Thread *thread EINA_UNUSED)
    _job_free(job);
 }
 
-static void
-_job_start(BacklogStore *bs, BacklogStorePage *page)
+/* Start compressing page, or under pressure copying it if compression is
+ * known not to help. Returns whether the job was started. */
+static Eina_Bool
+_job_start(BacklogStore *bs, BacklogStorePage *page, Eina_Bool pressure)
 {
    BacklogStoreJob *job;
+   uint32_t job_page_id = page->id;
 
    /* even a blob of nothing could not free enough */
-   if (_page_gain(page->cells_size, 0) < (ssize_t)COMPRESS_GAIN_MIN)
+   if (!page->compress_poor &&
+       (_page_gain(page->cells_size, 0) < (ssize_t)COMPRESS_GAIN_MIN))
      {
-        page->attempts = COMPRESS_ATTEMPTS_MAX;
-        return;
+        page->compress_poor = EINA_TRUE;
+        page->attempts = 0;
      }
+   if (page->compress_poor && !pressure)
+     return EINA_FALSE;
    job = calloc(1, sizeof(*job));
    if (!job || !eina_semaphore_new(&job->done, 0))
      {
         free(job);
         page->attempts++;
-        return;
+        return EINA_FALSE;
      }
    job->bs = bs;
+   job->pressure = pressure;
+   job->copy_only = page->compress_poor;
    atomic_init(&job->claim, JOB_QUEUED);
    job->cells = _page_cells(page->header, page->header_size);
    job->page_id = page->id;
@@ -1370,6 +1468,10 @@ _job_start(BacklogStore *bs, BacklogStorePage *page)
    bs->jobs = eina_list_append(bs->jobs, job);
    _jobs_alive++;
    ecore_thread_run(_job_worker, _job_end, _job_cancel, job);
+   /* when the job cannot run, the cancel callback was called already, and
+    * the end of another job may have evicted pages, not this one */
+   page = _page_find(bs, job_page_id);
+   return page && (page->state == PAGE_COMPRESSING);
 }
 
 /* Take a COMPRESSING page back from its job, RAW. If the worker already
@@ -1427,8 +1529,10 @@ _page_reopen(BacklogStore *bs, BacklogStorePage *page)
         page->export_map = NULL;
         page->export_fd = -1;
         page->state = PAGE_RAW;
+        page->stored_raw = EINA_FALSE;
      }
    page->attempts = 0;
+   page->compress_poor = EINA_FALSE;
    return EINA_TRUE;
 }
 
@@ -1495,6 +1599,87 @@ backlog_store_pop(BacklogStore *bs)
    return EINA_TRUE;
 }
 
+/* The sealed page that no client holds and that was used the longest ago,
+ * among the MEMFD stores with a job to spare, that a job can free the memfd
+ * of. Its store goes in *bs_out. */
+static BacklogStorePage *
+_fds_victim_find(BacklogStore **bs_out, uint32_t *jobs)
+{
+   BacklogStorePage *victim = NULL;
+   BacklogStore *bs;
+   const Eina_List *l;
+   uint32_t i;
+
+   *jobs = 0;
+   EINA_LIST_FOREACH(_memfd_stores, l, bs)
+     {
+        *jobs += eina_list_count(bs->jobs);
+        if (eina_list_count(bs->jobs) >= COMPRESS_JOBS_MAX)
+          continue;
+        for (i = 0; i + 1 < bs->count; i++)
+          {
+             BacklogStorePage *page = &bs->pages[i];
+
+             if ((page->state != PAGE_RAW) || (page->refs > 0) ||
+                 (page->attempts >= COMPRESS_ATTEMPTS_MAX))
+               continue;
+             if (!victim || (page->idle_since < victim->idle_since))
+               {
+                  victim = page;
+                  *bs_out = bs;
+               }
+          }
+     }
+   return victim;
+}
+
+/* While the MEMFD stores hold more memfds than the budget, drop the rebuilt
+ * pages nobody holds, which only costs a rebuild, then start jobs on hidden
+ * pages without their idle grace. A job frees the memfd of its page once it
+ * ends, which starts the next one. */
+static void
+_fds_relieve(void)
+{
+   static Eina_Bool relieving = EINA_FALSE;
+   BacklogStorePage *victim;
+   BacklogStore *bs;
+   const Eina_List *l;
+   uint32_t i, jobs;
+
+   /* a job end can run within ecore_thread_run() */
+   if (!_fds_over_budget() || relieving)
+     return;
+   relieving = EINA_TRUE;
+   EINA_LIST_FOREACH(_memfd_stores, l, bs)
+     {
+        for (i = 0; (i < bs->count) && _fds_over_budget(); i++)
+          {
+             if (bs->pages[i].refs == 0)
+               _page_export_drop(&bs->pages[i]);
+          }
+     }
+   for (;;)
+     {
+        victim = _fds_victim_find(&bs, &jobs);
+        if (!victim || ((uint64_t)_memfds <= (uint64_t)_memfd_budget + jobs) ||
+            !_job_start(bs, victim, EINA_TRUE))
+          break;
+     }
+   relieving = EINA_FALSE;
+}
+
+void
+backlog_store_fd_budget_set(uint32_t max_raw_fds)
+{
+   _memfd_budget = max_raw_fds;
+}
+
+uint32_t
+backlog_store_raw_fds_get(void)
+{
+   return _memfds;
+}
+
 Eina_Bool
 backlog_store_maintain(BacklogStore *bs, double now)
 {
@@ -1502,6 +1687,7 @@ backlog_store_maintain(BacklogStore *bs, double now)
    uint32_t i;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
+   _fds_relieve();
    for (i = 0; i < bs->count; i++)
      {
         BacklogStorePage *page = &bs->pages[i];
@@ -1519,11 +1705,11 @@ backlog_store_maintain(BacklogStore *bs, double now)
         BacklogStorePage *page = &bs->pages[i];
 
         if (page->state != PAGE_RAW || page->refs > 0 ||
-            page->attempts >= COMPRESS_ATTEMPTS_MAX)
+            page->compress_poor || page->attempts >= COMPRESS_ATTEMPTS_MAX)
           continue;
         if ((eina_list_count(bs->jobs) < COMPRESS_JOBS_MAX) &&
             (now - page->idle_since >= COMPRESS_IDLE_SECONDS))
-          _job_start(bs, page);
+          _job_start(bs, page, EINA_FALSE);
         else
           pending = EINA_TRUE;
      }
@@ -1645,12 +1831,15 @@ _test_store_new(BacklogStoreBacking backing, uint32_t max_entries)
 
 typedef void (*Test_Backing_Cb)(BacklogStoreBacking backing);
 
+/* Each test frees its stores: no memfd is left counted. */
 static void
 _test_backings_run(Test_Backing_Cb cb)
 {
    cb(BACKLOG_STORE_ANON);
+   assert(backlog_store_raw_fds_get() == 0);
 #if defined(__linux__)
    cb(BACKLOG_STORE_MEMFD);
+   assert(backlog_store_raw_fds_get() == 0);
 #endif
 }
 
@@ -2225,7 +2414,7 @@ _test_compress_skip(BacklogStoreBacking backing)
    assert(eina_list_count(bs->jobs) == 1);
    _test_jobs_wait(bs);
    assert(_page_find(bs, 0)->state == PAGE_RAW);
-   assert(_page_find(bs, 0)->attempts == 3);
+   assert(_page_find(bs, 0)->compress_poor);
    backlog_store_maintain(bs, ecore_time_get() + 600.0);
    assert(eina_list_count(bs->jobs) == 0);
    backlog_store_free(bs);
@@ -2243,9 +2432,9 @@ _test_compress_skip(BacklogStoreBacking backing)
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
    assert(eina_list_count(bs->jobs) == 0);
    assert(_page_find(bs, 0)->state == PAGE_RAW);
-   assert(_page_find(bs, 0)->attempts == 3);
+   assert(_page_find(bs, 0)->compress_poor);
    assert(_page_find(bs, 1)->state == PAGE_RAW);
-   assert(_page_find(bs, 1)->attempts == 3);
+   assert(_page_find(bs, 1)->compress_poor);
    backlog_store_free(bs);
    ecore_shutdown();
 }
@@ -3452,6 +3641,256 @@ int
 tytest_backlog_store_blocks(void)
 {
    _test_backings_run(_test_blocks);
+   return 0;
+}
+
+#if defined(__linux__)
+/* Noise that compression cannot shrink, the same for the same seed */
+static void
+_test_noise_row(Termcell *row, uint32_t seed)
+{
+   unsigned char *bytes = (unsigned char *)row;
+   size_t i;
+
+   for (i = 0; i < TEST_ROW_W * sizeof(Termcell); i++)
+     {
+        seed = seed * 1664525u + 1013904223u;
+        bytes[i] = seed >> 24;
+     }
+}
+
+/* Noise on the even pages of a store, letters on the odd ones */
+static void
+_test_budget_row(Termcell *row, uint32_t store, uint32_t entry)
+{
+   if ((entry / _TEST_ENTRIES) % 2 == 0)
+     _test_noise_row(row, (store << 20) | entry);
+   else
+     _test_row_fill(row, TEST_ROW_W, 'a' + entry % 26);
+}
+
+/* Seal pages pages, and leave a head of one entry. */
+static void
+_test_budget_fill(BacklogStore *bs, uint32_t store, uint32_t pages)
+{
+   Termcell row[TEST_ROW_W];
+   uint32_t i;
+
+   for (i = 0; i <= pages * _TEST_ENTRIES; i++)
+     {
+        _test_budget_row(row, store, i);
+        assert(backlog_store_append(bs, row, TEST_ROW_W, EINA_FALSE,
+                                    EINA_FALSE, NULL));
+     }
+   assert(backlog_store_count(bs) == pages + 1);
+}
+
+/* Compare page_id, as a client maps it, with what _test_budget_fill()
+ * stored. */
+static void
+_test_budget_check(BacklogStore *bs, uint32_t store, uint32_t page_id)
+{
+   const TermSrvBacklogPage *page = _test_page_map(bs, page_id);
+   const TermSrvCell *cells = _test_page_cells(page);
+   uint32_t i, n = atomic_load(&page->num_entries);
+   Termcell row[TEST_ROW_W];
+
+   assert(n > 0);
+   for (i = 0; i < n; i++)
+     {
+        _test_budget_row(row, store, page_id * _TEST_ENTRIES + i);
+        assert(_test_off(page)[i] == i * TEST_ROW_W);
+        assert(atomic_load(&_test_w(page)[i]) == TEST_ROW_W);
+        assert(!memcmp(&cells[_test_off(page)[i]], row, sizeof(row)));
+     }
+   _test_page_unmap(bs, page);
+}
+#endif
+
+/* Test: while the MEMFD stores of the process hold more memfds than their
+ * budget, the pages nobody holds are compressed at once, the oldest first,
+ * across stores, and those that do not shrink are copied as they are, so
+ * that their memfd closes too. They come back byte for byte, and as a head
+ * again. A held page keeps its memfd, the rebuilt pages nobody holds go
+ * first, a new page starts the work, and an ANON store holds no memfd. */
+int
+tytest_backlog_store_fd_budget(void)
+{
+#if defined(__linux__)
+   const TermSrvBacklogPage *page;
+   BacklogStore *bs[2], *anon;
+   BacklogStorePage *p;
+   Termcell row[TEST_ROW_W];
+   unsigned int fds;
+   uint32_t i, j;
+
+   ecore_init();
+   assert(backlog_store_raw_fds_get() == 0);
+   fds = _test_fd_count();
+   for (i = 0; i < 2; i++)
+     {
+        bs[i] = backlog_store_new("test", BACKLOG_STORE_MEMFD,
+                                  _TEST_SCROLLBACK);
+        assert(bs[i]);
+        _test_budget_fill(bs[i], i, 6);
+     }
+   assert(backlog_store_raw_fds_get() == 2 * 7);
+   assert(_test_fd_count() == fds + 2 * 7);
+
+   backlog_store_hold(bs[0], 1);
+   backlog_store_fd_budget_set(4);
+   backlog_store_maintain(bs[0], ecore_time_get() + 0.1);
+   assert(eina_list_count(bs[0]->jobs) == COMPRESS_JOBS_MAX);
+   assert(eina_list_count(bs[1]->jobs) == COMPRESS_JOBS_MAX);
+   _test_jobs_wait(NULL);
+   assert(backlog_store_raw_fds_get() <= 4 + 2);
+   assert(_test_fd_count() == fds + backlog_store_raw_fds_get());
+   p = _page_find(bs[0], 1);
+   assert(p->state == PAGE_RAW && p->fd >= 0);
+   for (i = 0; i < 2; i++)
+     for (j = 0; j < 6; j += 2)
+       {
+          p = _page_find(bs[i], j);
+          assert(p->state == PAGE_COMPRESSED && p->stored_raw);
+          assert(p->fd < 0);
+          assert(_page_memory(p, p->cells_size) ==
+                 p->header_size + p->cells_size);
+       }
+   /* only the newest of a store can be left */
+   for (i = 0; i < 2; i++)
+     for (j = 1; j < 6; j += 2)
+       {
+          p = _page_find(bs[i], j);
+          assert(!p->stored_raw);
+          if ((j < 5) && ((i != 0) || (j != 1)))
+            assert(p->state == PAGE_COMPRESSED);
+       }
+
+   /* rebuilt for clients, and dropped unless held */
+   backlog_store_hold(bs[1], 0);
+   for (i = 0; i < 2; i++)
+     for (j = 0; j < 7; j++)
+       _test_budget_check(bs[i], i, j);
+   assert(backlog_store_raw_fds_get() > 4 + 2);
+   backlog_store_maintain(bs[0], ecore_time_get());
+   for (i = 0; i < 2; i++)
+     for (j = 0; j < 6; j++)
+       assert((_page_find(bs[i], j)->export_fd >= 0) == (i == 1 && j == 0));
+   _test_jobs_wait(NULL);
+   assert(backlog_store_raw_fds_get() <= 4 + 2);
+   assert(_test_fd_count() == fds + backlog_store_raw_fds_get());
+   backlog_store_release(bs[0], 1);
+   backlog_store_release(bs[1], 0);
+   for (i = 0; i < 2; i++)
+     backlog_store_free(bs[i]);
+   assert(backlog_store_raw_fds_get() == 0);
+
+   /* a page stored raw becomes the head again */
+   backlog_store_fd_budget_set(0);
+   bs[0] = backlog_store_new("test", BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   assert(bs[0]);
+   _test_budget_fill(bs[0], 0, 1);
+   backlog_store_maintain(bs[0], ecore_time_get());
+   _test_jobs_wait(NULL);
+   assert(_page_find(bs[0], 0)->stored_raw);
+   assert(backlog_store_pop(bs[0]));
+   assert(backlog_store_pop(bs[0]));
+   assert(backlog_store_count(bs[0]) == 1);
+   p = _page_find(bs[0], 0);
+   assert(p->state == PAGE_RAW && !p->stored_raw && !p->blob);
+   assert(p->fd >= 0);
+   _test_budget_row(row, 0, _TEST_ENTRIES - 1);
+   assert(backlog_store_append(bs[0], row, TEST_ROW_W, EINA_FALSE,
+                               EINA_FALSE, NULL));
+   page = _test_page_map(bs[0], 0);
+   assert(atomic_load(&page->num_entries) == _TEST_ENTRIES);
+   _test_page_unmap(bs[0], page);
+   _test_budget_check(bs[0], 0, 0);
+   backlog_store_free(bs[0]);
+
+   /* a page that a client takes while it is copied keeps its memfd, and
+    * once released is only copied */
+   bs[0] = backlog_store_new("test", BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   assert(bs[0]);
+   _test_budget_fill(bs[0], 0, 1);
+   assert(_page_find(bs[0], 0)->state == PAGE_COMPRESSING);
+   backlog_store_hold(bs[0], 0);
+   _test_jobs_wait(NULL);
+   p = _page_find(bs[0], 0);
+   assert(p->state == PAGE_RAW && p->fd >= 0);
+   assert(p->compress_poor && !p->stored_raw);
+   backlog_store_release(bs[0], 0);
+   backlog_store_maintain(bs[0], ecore_time_get());
+   assert(((BacklogStoreJob *)eina_list_data_get(bs[0]->jobs))->copy_only);
+   _test_jobs_wait(NULL);
+   assert(_page_find(bs[0], 0)->stored_raw);
+   _test_budget_check(bs[0], 0, 0);
+   backlog_store_free(bs[0]);
+
+   /* a page whose copies keep failing is given up on */
+   backlog_store_fd_budget_set(UINT32_MAX);
+   bs[0] = backlog_store_new("test", BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   assert(bs[0]);
+   _test_budget_fill(bs[0], 0, 1);
+   backlog_store_maintain(bs[0], ecore_time_get() + 6.0);
+   _test_jobs_wait(NULL);
+   p = _page_find(bs[0], 0);
+   assert(p->state == PAGE_RAW);
+   assert(p->compress_poor && (p->attempts == 0));
+   p->attempts = COMPRESS_ATTEMPTS_MAX;
+   backlog_store_fd_budget_set(0);
+   backlog_store_maintain(bs[0], ecore_time_get() + 600.0);
+   assert(!bs[0]->jobs);
+   assert(_page_find(bs[0], 0)->state == PAGE_RAW);
+   backlog_store_free(bs[0]);
+
+   /* a held page evicted meanwhile lets go of its memfd, keeps its
+    * mapping, and is no longer the store's to free */
+   backlog_store_fd_budget_set(UINT32_MAX);
+   bs[0] = _test_store_new(BACKLOG_STORE_MEMFD, 300);
+   _test_pages_fill(bs[0], 0, 300);
+   backlog_store_hold(bs[0], 0);
+   page = backlog_store_page_get(bs[0], 0);
+   backlog_store_fd_budget_set(0);
+   _test_pages_fill(bs[0], 300, 300);
+   assert(eina_list_count(bs[0]->detached) == 1);
+   _test_jobs_wait(NULL);
+   assert(_test_fd_count() == fds + backlog_store_raw_fds_get());
+   assert(backlog_store_raw_fds_get() <= backlog_store_count(bs[0]));
+   _test_page_mapping_check(page, 0);
+   backlog_store_release(bs[0], 0);
+   assert(!bs[0]->detached);
+   assert(_test_fd_count() == fds + backlog_store_raw_fds_get());
+   backlog_store_free(bs[0]);
+   assert(backlog_store_raw_fds_get() == 0);
+
+   /* opening a page starts the work, without waiting for maintain */
+   bs[0] = backlog_store_new("test", BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   assert(bs[0]);
+   _test_budget_fill(bs[0], 0, 2);
+   assert(eina_list_count(bs[0]->jobs) == 2);
+   _test_jobs_wait(NULL);
+   assert(_page_find(bs[0], 0)->stored_raw);
+   assert(_page_find(bs[0], 1)->state == PAGE_COMPRESSED);
+   assert(!_page_find(bs[0], 1)->stored_raw);
+   assert(backlog_store_raw_fds_get() == 1);
+   _test_budget_check(bs[0], 0, 0);
+   _test_budget_check(bs[0], 0, 1);
+   backlog_store_free(bs[0]);
+
+   /* an ANON store is left to its idle grace */
+   anon = backlog_store_new("test", BACKLOG_STORE_ANON, _TEST_SCROLLBACK);
+   assert(anon);
+   _test_budget_fill(anon, 0, 2);
+   backlog_store_maintain(anon, ecore_time_get() + 0.1);
+   assert(!anon->jobs);
+   assert(backlog_store_raw_fds_get() == 0);
+   backlog_store_free(anon);
+
+   backlog_store_fd_budget_set(UINT32_MAX);
+   assert(_test_fd_count() == fds);
+   ecore_shutdown();
+#endif
    return 0;
 }
 
