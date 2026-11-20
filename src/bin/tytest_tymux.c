@@ -678,8 +678,11 @@ _pages_check_oldest(int fd, TermSrvReader *reader, uint32_t first,
    uint32_t size, i;
    int type, page_fd = -1;
    long expected = -1;
+   const uint32_t *off;
+   const _Atomic uint32_t *w;
    Eina_Bool ok = EINA_TRUE;
-   size_t map_size = TERMSRV_BACKLOG_PAGE_SIZE;
+   size_t map_size;
+   struct stat st;
 
    if (termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) < 0)
      return EINA_FALSE;
@@ -700,18 +703,26 @@ _pages_check_oldest(int fd, TermSrvReader *reader, uint32_t first,
    reply = payload;
    ok = reply->page_id == first;
    free(payload);
+   if (fstat(page_fd, &st) < 0)
+     {
+        close(page_fd);
+        return EINA_FALSE;
+     }
+   map_size = st.st_size;
    page = mmap(NULL, map_size, PROT_READ, MAP_SHARED, page_fd, 0);
    close(page_fd);
    if (page == MAP_FAILED)
      return EINA_FALSE;
    cells = (const TermSrvCell *)((const unsigned char *)page +
-                                 TERMSRV_BACKLOG_HEADER_SIZE);
+                                 page->header_size);
    ok = ok && page->magic == TERMSRV_BACKLOG_MAGIC &&
       page->page_id == first && page->num_entries == num_entries;
+   off = termsrv_backlog_entry_off((TermSrvBacklogPage *)page);
+   w = termsrv_backlog_entry_w((TermSrvBacklogPage *)page,
+                               page->entries_per_page);
    for (i = 0; ok && i < num_entries; i++)
      {
-        long n = _pages_entry_number(cells + page->entry_off[i],
-                                     page->entry_w[i]);
+        long n = _pages_entry_number(cells + off[i], w[i]);
 
         if (expected < 0)
           expected = (n >= 0) ? n + 1 : -1;
@@ -833,6 +844,7 @@ _live_pages_busy_body(void)
    void *payload;
    uint32_t size;
    int fd, shm_fd, type, page_fd = -1;
+   struct stat st;
    uint8_t mode = TSRV_ATTACH_READONLY;
    size_t after_page = 0;
 
@@ -882,12 +894,14 @@ _live_pages_busy_body(void)
      }
    assert(after_page > 4096);
    assert(page_fd >= 0);
-   page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
-               page_fd, 0);
+   assert(fstat(page_fd, &st) == 0);
+   page = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, page_fd, 0);
    assert(page != MAP_FAILED);
    assert(page->magic == TERMSRV_BACKLOG_MAGIC);
    assert(page->page_id == attached.first_page_id);
-   munmap((void *)page, TERMSRV_BACKLOG_PAGE_SIZE);
+   assert(page->header_size % 4096 == 0);
+   assert((size_t)st.st_size == termsrv_backlog_page_size(page->header_size));
+   munmap((void *)page, st.st_size);
    close(page_fd);
    assert(!reader.eof);
 
@@ -1021,6 +1035,7 @@ _daemon_oldest_number(uint32_t *first_page_id)
    int fd, shm_fd, type, page_fd = -1;
    uint8_t mode = TSRV_ATTACH_READONLY;
    long value;
+   struct stat st;
 
    fd = termsrv_connect(SESSION);
    assert(fd >= 0);
@@ -1043,15 +1058,19 @@ _daemon_oldest_number(uint32_t *first_page_id)
      }
    while (type > 0 && type != TSRV_MSG_BACKLOG_PAGE);
    assert(type == TSRV_MSG_BACKLOG_PAGE && page_fd >= 0);
-   page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
-               page_fd, 0);
+   assert(fstat(page_fd, &st) == 0);
+   page = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, page_fd, 0);
    assert(page != MAP_FAILED);
    close(page_fd);
    value = _pages_entry_number((const TermSrvCell *)
                                ((const unsigned char *)page +
-                                TERMSRV_BACKLOG_HEADER_SIZE) +
-                               page->entry_off[0], page->entry_w[0]);
-   munmap((void *)page, TERMSRV_BACKLOG_PAGE_SIZE);
+                                page->header_size) +
+                               termsrv_backlog_entry_off
+                               ((TermSrvBacklogPage *)page)[0],
+                               termsrv_backlog_entry_w
+                               ((TermSrvBacklogPage *)page,
+                                page->entries_per_page)[0]);
+   munmap((void *)page, st.st_size);
    termsrv_reader_clear(&reader);
    close(fd);
    return value;

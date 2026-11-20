@@ -23,6 +23,8 @@ typedef struct
 {
    uint32_t            id;
    TermSrvBacklogPage *mapped;     /* read-only, or NULL */
+   uint32_t            header_size;       /* of the mapping, checked when */
+   uint32_t            entries_per_page;  /* it was made: not the header's */
    uint32_t           *widths;     /* final widths, or NULL if unknown */
    uint32_t            num_widths;
    uint32_t            pushed;     /* entries the shadow pty holds */

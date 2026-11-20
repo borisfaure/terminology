@@ -16,11 +16,27 @@ typedef enum
    BACKLOG_STORE_MEMFD
 } BacklogStoreBacking;
 
-/* A store that evicts its oldest pages once the others still hold
- * max_entries entries. The memfds of a MEMFD store are named
- * "ty-backlog-<name>-<id>". Returns NULL on failure. */
+typedef struct
+{
+   uint32_t entries_per_page;
+   uint32_t max_entries;
+   uint32_t header_size;
+   size_t   page_size;
+} BacklogStoreGeometry;
+
+/* The page geometry for a scrollback of scrollback entries, with pages
+ * whose header is a multiple of sys_page_size: entries_per_page is
+ * scrollback / 16 rounded up to a power of two within
+ * [TERMSRV_BACKLOG_ENTRIES_MIN, TERMSRV_BACKLOG_ENTRIES_MAX], and
+ * max_entries is scrollback rounded up to a whole number of pages. */
+void backlog_store_geometry_get(uint32_t scrollback, size_t sys_page_size,
+                                BacklogStoreGeometry *geo);
+
+/* A store that evicts its oldest pages once the others still hold as many
+ * entries as the geometry of scrollback gives. The memfds of a MEMFD
+ * store are named "ty-backlog-<name>-<id>". Returns NULL on failure. */
 BacklogStore *backlog_store_new(const char *name, BacklogStoreBacking backing,
-                                uint32_t max_entries);
+                                uint32_t scrollback);
 
 /* Frees the store, along with the pages still held: the mappings that
  * backlog_store_page_get() returned are invalid from then on. */

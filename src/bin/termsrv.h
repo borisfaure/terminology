@@ -97,22 +97,21 @@ typedef struct
 #define TERMSRV_SHM_CELLS(shm) \
    ((TermSrvCell *)((uint8_t *)(shm) + TERMSRV_SHM_HEADER_SIZE))
 
-/* A backlog page is a memfd: a TERMSRV_BACKLOG_HEADER_SIZE header, then the
- * cells of its entries packed with no gap, entry_off[] in cells. A page takes
- * no new entry once it holds TERMSRV_BACKLOG_PAGE_ENTRIES entries or
- * TERMSRV_BACKLOG_PAGE_SEAL_CELLS cells. The entry in progress may still
- * grow to TERMSRV_BACKLOG_ENTRY_MAX_CELLS, so it always fits. The memfd is
- * sparse: only the cells actually written take memory. */
+/* A backlog page is a memfd: a header_size header, then the cells of its
+ * entries packed with no gap, entry_off[] in cells. The header is the
+ * TermSrvBacklogPage fields followed by entry_off[entries_per_page] and
+ * entry_w[entries_per_page]; header_size is a multiple of the system page
+ * size so the cells start page aligned. A page takes no new entry once it
+ * holds entries_per_page entries or TERMSRV_BACKLOG_PAGE_SEAL_CELLS cells.
+ * The entry in progress may still grow to TERMSRV_BACKLOG_ENTRY_MAX_CELLS,
+ * so it always fits. The memfd is sparse: only the cells actually written
+ * take memory. */
 #define TERMSRV_BACKLOG_MAGIC              0x544D4250u /* "TMBP" */
 #define TERMSRV_BACKLOG_VERSION            1u
-#define TERMSRV_BACKLOG_PAGE_ENTRIES       256u
+#define TERMSRV_BACKLOG_ENTRIES_MIN        64u
+#define TERMSRV_BACKLOG_ENTRIES_MAX        4096u
 #define TERMSRV_BACKLOG_PAGE_SEAL_CELLS    (1u << 20)
 #define TERMSRV_BACKLOG_ENTRY_MAX_CELLS    ((1u << 22) - 1) /* Termsave.w */
-#define TERMSRV_BACKLOG_HEADER_SIZE        4096u
-#define TERMSRV_BACKLOG_PAGE_SIZE \
-   (TERMSRV_BACKLOG_HEADER_SIZE + \
-    ((size_t)TERMSRV_BACKLOG_PAGE_SEAL_CELLS + \
-     TERMSRV_BACKLOG_ENTRY_MAX_CELLS) * sizeof(TermSrvCell))
 
 typedef struct
 {
@@ -120,12 +119,46 @@ typedef struct
    uint32_t         version;
    uint32_t         page_id;
    _Atomic uint32_t num_entries;     /* release-stored after the entry */
-   uint32_t         entry_off[TERMSRV_BACKLOG_PAGE_ENTRIES]; /* in cells */
-   _Atomic uint32_t entry_w[TERMSRV_BACKLOG_PAGE_ENTRIES];   /* only grows */
+   uint32_t         header_size;     /* bytes, a multiple of the system page */
+   uint32_t         entries_per_page;
+   /* then uint32_t entry_off[entries_per_page] (in cells), then
+    * _Atomic uint32_t entry_w[entries_per_page] (only grows) */
 } TermSrvBacklogPage;
 
-_Static_assert(sizeof(TermSrvBacklogPage) <= TERMSRV_BACKLOG_HEADER_SIZE,
-               "the backlog page header must fit its header area");
+static inline uint32_t *
+termsrv_backlog_entry_off(TermSrvBacklogPage *page)
+{
+   return (uint32_t *)(page + 1);
+}
+
+/* entries_per_page is the value the caller trusts, not the shared
+ * header's. */
+static inline _Atomic uint32_t *
+termsrv_backlog_entry_w(TermSrvBacklogPage *page, uint32_t entries_per_page)
+{
+   return (_Atomic uint32_t *)(termsrv_backlog_entry_off(page) +
+                               entries_per_page);
+}
+
+static inline size_t
+termsrv_backlog_header_size(uint32_t entries_per_page, size_t sys_page_size)
+{
+   size_t need = sizeof(TermSrvBacklogPage) +
+      2 * sizeof(uint32_t) * (size_t)entries_per_page;
+
+   if (sys_page_size == 0)
+     sys_page_size = 4096;
+
+   return (need + sys_page_size - 1) / sys_page_size * sys_page_size;
+}
+
+static inline size_t
+termsrv_backlog_page_size(uint32_t header_size)
+{
+   return (size_t)header_size +
+      ((size_t)TERMSRV_BACKLOG_PAGE_SEAL_CELLS +
+       TERMSRV_BACKLOG_ENTRY_MAX_CELLS) * sizeof(TermSrvCell);
+}
 
 typedef enum
 {
@@ -409,7 +442,7 @@ int termsrv_recv_attached(int fd, int *shm_fd_out,
  * Append one page to buf (of bufsz bytes, *off already used, at least
  * sizeof(TermSrvMsgBacklogMapReq) once the echoed range is written). widths
  * is TermSrvBacklogPage.entry_w of the page. Returns 0 on success, -1 if it
- * does not fit or has more than TERMSRV_BACKLOG_PAGE_ENTRIES entries. */
+ * does not fit or has more than TERMSRV_BACKLOG_ENTRIES_MAX entries. */
 static inline int
 termsrv_backlog_map_page_append(void *buf, uint32_t bufsz, uint32_t *off,
                                 uint32_t page_id, uint32_t num_entries,
@@ -420,7 +453,7 @@ termsrv_backlog_map_page_append(void *buf, uint32_t bufsz, uint32_t *off,
    unsigned char *out = buf;
    uint32_t i;
 
-   if (num_entries > TERMSRV_BACKLOG_PAGE_ENTRIES ||
+   if (num_entries > TERMSRV_BACKLOG_ENTRIES_MAX ||
        *off > bufsz || need > (uint64_t)(bufsz - *off))
      return -1;
    memcpy(out + *off, &page_id, sizeof(page_id));
@@ -452,7 +485,7 @@ termsrv_backlog_map_page_next(const void *payload, uint32_t size,
    if (*off > size || size - *off < 2 * sizeof(uint32_t))
      return -1;
    memcpy(&count, in + *off + sizeof(uint32_t), sizeof(count));
-   if (count > TERMSRV_BACKLOG_PAGE_ENTRIES ||
+   if (count > TERMSRV_BACKLOG_ENTRIES_MAX ||
        (uint64_t)count * sizeof(uint32_t) >
        (uint64_t)(size - *off - 2 * sizeof(uint32_t)))
      return -1;

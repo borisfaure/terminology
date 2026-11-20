@@ -1968,8 +1968,8 @@ tytest_termsrv_backlog_page_fd(void)
 int
 tytest_termsrv_backlog_map(void)
 {
-   _Alignas(uint32_t) unsigned char buf[2048];
-   _Atomic uint32_t widths[TERMSRV_BACKLOG_PAGE_ENTRIES];
+   _Alignas(uint32_t) unsigned char buf[4 * (TERMSRV_BACKLOG_ENTRIES_MAX + 4)];
+   _Atomic uint32_t widths[TERMSRV_BACKLOG_ENTRIES_MAX];
    const uint32_t *got;
    uint32_t off = 0, end, page_id, num_entries, bad;
 
@@ -2005,7 +2005,7 @@ tytest_termsrv_backlog_map(void)
                                         &num_entries, &got) < 0);
 
    /* more entries than a page holds */
-   bad = TERMSRV_BACKLOG_PAGE_ENTRIES + 1;
+   bad = TERMSRV_BACKLOG_ENTRIES_MAX + 1;
    memcpy(buf, &(uint32_t){ 9 }, sizeof(uint32_t));
    memcpy(buf + sizeof(uint32_t), &bad, sizeof(bad));
    memset(buf + 2 * sizeof(uint32_t), 0, bad * sizeof(uint32_t));
