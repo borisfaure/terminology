@@ -178,6 +178,10 @@ Eina_Bool backlog_store_page_fd_async(BacklogStore *bs, uint32_t page_id,
 const TermSrvBacklogPage *backlog_store_page_get(BacklogStore *bs,
                                                  uint32_t page_id);
 
+/* The bytes that backlog_store_page_get() maps for page_id, 0 for an unknown
+ * page or one that is not rebuilt. */
+size_t backlog_store_page_map_size(BacklogStore *bs, uint32_t page_id);
+
 /* Whether page_id is held, whatever state it is in. */
 Eina_Bool backlog_store_page_exists(BacklogStore *bs, uint32_t page_id);
 

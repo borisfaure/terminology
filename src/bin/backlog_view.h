@@ -28,6 +28,9 @@ typedef struct
    const TermSrvBacklogPage *mapped;     /* or NULL */
    size_t                    map_size;   /* to unmap it with, 0 if the
                                           * source keeps the mapping */
+   size_t                    mapped_size;      /* bytes the mapping holds:
+                                                * map_size, or what the store
+                                                * mapped if it keeps it */
    uint32_t                  header_size;      /* of the mapping, checked */
    uint32_t                  entries_per_page; /* when it was handed over:
                                                 * not the header's */

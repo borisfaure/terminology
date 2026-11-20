@@ -1575,6 +1575,7 @@ _tt_page_attach(BacklogViewPage *page, TermSrvBacklogPage *mapped)
 {
    page->mapped = mapped;
    page->map_size = termsrv_backlog_page_size(mapped->header_size);
+   page->mapped_size = page->map_size;
    page->header_size = mapped->header_size;
    page->entries_per_page = mapped->entries_per_page;
 }

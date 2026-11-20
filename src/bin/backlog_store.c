@@ -1345,6 +1345,20 @@ backlog_store_page_get(BacklogStore *bs, uint32_t page_id)
    return page->export_map;
 }
 
+size_t
+backlog_store_page_map_size(BacklogStore *bs, uint32_t page_id)
+{
+   BacklogStorePage *page;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, 0);
+   page = _page_find(bs, page_id);
+   if (!page)
+     return 0;
+   if (page->state != PAGE_COMPRESSED)
+     return page->map_size;
+   return page->export_map ? page->export_size : 0;
+}
+
 Eina_Bool
 backlog_store_page_exists(BacklogStore *bs, uint32_t page_id)
 {

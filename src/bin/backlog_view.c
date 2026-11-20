@@ -18,9 +18,6 @@
 # define MAP_NORESERVE 0
 #endif
 
-#define PAGE_CELLS_MAX \
-   ((size_t)TERMSRV_BACKLOG_PAGE_SEAL_CELLS + TERMSRV_BACKLOG_ENTRY_MAX_CELLS)
-
 static Termcell *_blank_cells = NULL;
 
 /* What the entries of the pages that are not mapped point at: one
@@ -78,6 +75,15 @@ _page_entry_w_get(const BacklogViewPage *page)
                                      page->entries_per_page);
 }
 
+/* How many cells the mapping of page holds after its header. */
+static size_t
+_page_cells_mapped(const BacklogViewPage *page)
+{
+   if (page->mapped_size <= page->header_size)
+     return 0;
+   return (page->mapped_size - page->header_size) / sizeof(Termcell);
+}
+
 /* The cells and width of entry k of page. An entry that would not fit in
  * the page is read as empty. Returns NULL if there are no cells to point
  * at. */
@@ -101,7 +107,7 @@ _page_entry_get(const BacklogViewPage *page, uint32_t k, uint32_t *w)
    *w = atomic_load_explicit(&_page_entry_w_get(page)[k],
                             memory_order_acquire);
    if ((*w > TERMSRV_BACKLOG_ENTRY_MAX_CELLS) ||
-       ((size_t)off + *w > PAGE_CELLS_MAX))
+       ((size_t)off + *w > _page_cells_mapped(page)))
      {
         off = 0;
         *w = 0;
@@ -846,6 +852,9 @@ backlog_view_page_set(BacklogView *view, uint32_t page_id,
      }
    page->mapped = mapped;
    page->map_size = size;
+   page->mapped_size = size;
+   if (!size && view->store)
+     page->mapped_size = backlog_store_page_map_size(view->store, page_id);
    page->header_size = header_size;
    page->entries_per_page = entries_per_page;
    page->generation = atomic_load_explicit(&mapped->generation,
@@ -1042,6 +1051,7 @@ _local_page_moved(void *data, uint32_t page_id)
         return;
      }
    page->mapped = mapped;
+   page->mapped_size = backlog_store_page_map_size(view->store, page_id);
    _page_entries_repoint(view, page);
    view->changed = EINA_TRUE;
 }
@@ -1329,6 +1339,7 @@ _test_page_attach(BacklogViewPage *page, TermSrvBacklogPage *mapped)
 {
    page->mapped = mapped;
    page->map_size = termsrv_backlog_page_size(mapped->header_size);
+   page->mapped_size = page->map_size;
    page->header_size = mapped->header_size;
    page->entries_per_page = mapped->entries_per_page;
 }
@@ -1558,6 +1569,86 @@ tytest_backlog_view_map_short(void)
    assert(src.map_first == 4 && src.map_count == 6);
 
    _test_view_free(view, ty);
+   return 0;
+}
+
+/* Test: an entry that lies beyond the bytes the page is mapped to, as a
+ * header written by another process may, reads as empty instead of past the
+ * mapping. The pages after it are protected, so a read there faults. */
+int
+tytest_backlog_view_entry_beyond_mapping(void)
+{
+   const uint32_t w[] = { 1, 1 };
+   Termpty *ty = _test_pty_new(10, 2, 32);
+   Test_Source src;
+   BacklogView *view = _test_view_new(ty, &src);
+   TermSrvBacklogPage *mapped = _test_page_new(0, 2, w, 'a');
+   BacklogViewPage *page;
+   uint32_t cells_mapped;
+   int err;
+
+   _pages_range_set(view, 0, 1);
+   page = &view->pages[0];
+   _test_page_attach(page, mapped);
+   page->mapped_size = mapped->header_size + 4096;
+   err = mprotect((char *)mapped + page->mapped_size,
+                  page->map_size - page->mapped_size, PROT_NONE);
+   assert(!err);
+   cells_mapped = 4096 / sizeof(Termcell);
+   termsrv_backlog_entry_off(mapped)[1] = cells_mapped;
+
+   assert(backlog_view_sync(view));
+   assert(termpty_backlog_length(ty) == 2);
+   assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'a');
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 0);
+
+   _test_view_free(view, ty);
+   return 0;
+}
+
+/* Test: the head of a local view grows as an entry outgrows its mapping, in
+ * place or moving: the view learns the new size, and reads the entry that
+ * lies past the old one. */
+int
+tytest_backlog_view_local_grow(void)
+{
+   enum { BIG = 100000 };
+   Termcell small[10];
+   Termcell *big = calloc(BIG, sizeof(Termcell));
+   Termpty *ty = _test_pty_new(10, 2, 32);
+   BacklogStore *bs = backlog_store_new("view-grow", BACKLOG_STORE_ANON, 2000);
+   BacklogView *view;
+   BacklogViewPage *page;
+   Termcell *cells;
+   size_t old_size;
+   uint32_t w;
+
+   assert(big && bs);
+   memset(small, 0, sizeof(small));
+   big[BIG - 1].codepoint = 'x';
+   assert(backlog_store_append(bs, small, 10, BACKLOG_STORE_NEW, EINA_FALSE,
+                               NULL));
+   view = backlog_view_local_new(ty, bs);
+   assert(view);
+   _pages_range_set(view, 0, 1);
+   _local_page_map(view, 0);
+   page = &view->pages[0];
+   assert(page->mapped);
+   old_size = backlog_store_page_map_size(bs, 0);
+   assert(page->mapped_size == old_size);
+
+   assert(backlog_store_append(bs, big, BIG, BACKLOG_STORE_NEW, EINA_FALSE,
+                               NULL));
+   assert(backlog_store_page_map_size(bs, 0) > old_size);
+   assert(page->mapped_size == backlog_store_page_map_size(bs, 0));
+   assert(page->mapped == backlog_store_page_get(bs, 0));
+   assert((BIG + 10) * sizeof(Termcell) > old_size - page->header_size);
+   cells = _page_entry_get(page, 1, &w);
+   assert(w == BIG && cells[BIG - 1].codepoint == 'x');
+
+   _test_view_free(view, ty);
+   backlog_store_free(bs);
+   free(big);
    return 0;
 }
 

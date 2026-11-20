@@ -156,6 +156,8 @@ int tytest_backlog_view_sync(void);
 int tytest_backlog_view_ring_full(void);
 int tytest_backlog_view_map_again(void);
 int tytest_backlog_view_map_empty(void);
+int tytest_backlog_view_entry_beyond_mapping(void);
+int tytest_backlog_view_local_grow(void);
 int tytest_backlog_view_map_short(void);
 int tytest_backlog_view_map_echo(void);
 int tytest_backlog_view_pending_evicted(void);
