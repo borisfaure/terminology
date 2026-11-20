@@ -116,6 +116,21 @@ typedef struct
    Eina_Semaphore     done;
 } BacklogStoreJob;
 
+/* The rebuild of a COMPRESSED page of an ANON store, ahead of its use: the
+ * worker reads its own copies, as the page may let go of its blob */
+typedef struct
+{
+   BacklogStore       *bs; /* NULL once the store is gone */
+   uint32_t            page_id;
+   Eina_Binbuf        *blob;
+   TermSrvBacklogPage *header;
+   uint32_t            header_size;
+   size_t              cells_size;
+   size_t              map_size;
+   void               *map; /* the rebuilt page, NULL if it failed */
+   Eina_Bool           ran; /* else the job was cancelled before it ran */
+} BacklogStorePrefetch;
+
 struct tag_BacklogStore
 {
    const char         *name;
@@ -128,6 +143,9 @@ struct tag_BacklogStore
    uint32_t            head_cells;
    uint64_t            total_entries;
    Eina_List          *jobs;
+   Eina_List          *prefetches;
+   void              (*prefetch_cb)(void *data, uint32_t page_id);
+   void               *prefetch_data;
    /* evicted pages still held, each a BacklogStorePage of its own */
    Eina_List          *detached;
    /* heads that backlog_store_pop() dropped, after the count pages in
@@ -287,19 +305,12 @@ _page_memfd_map(const BacklogStore *bs EINA_UNUSED,
 }
 #endif
 
-/* Map the first size bytes of a new page: anonymous memory, or for a MEMFD
- * store a memfd named "<kind>-<name>-<page_id>" of a whole page, that
- * clients map, returned in *fd_out. *fd_out is -1 otherwise. Returns NULL
- * on failure. */
+/* Safe to call from any thread. */
 static void *
-_page_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
-          size_t size, int *fd_out)
+_page_anon_map(size_t size)
 {
    void *map;
 
-   *fd_out = -1;
-   if (bs->backing == BACKLOG_STORE_MEMFD)
-     return _page_memfd_map(bs, kind, page_id, size, fd_out);
    map = mmap(NULL, size, PROT_READ | PROT_WRITE,
               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
    if (map == MAP_FAILED)
@@ -315,6 +326,20 @@ _page_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
      WRN("madvise: %s", strerror(errno));
 #endif
    return map;
+}
+
+/* Map the first size bytes of a new page: anonymous memory, or for a MEMFD
+ * store a memfd named "<kind>-<name>-<page_id>" of a whole page, that
+ * clients map, returned in *fd_out. *fd_out is -1 otherwise. Returns NULL
+ * on failure. */
+static void *
+_page_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
+          size_t size, int *fd_out)
+{
+   *fd_out = -1;
+   if (bs->backing == BACKLOG_STORE_MEMFD)
+     return _page_memfd_map(bs, kind, page_id, size, fd_out);
+   return _page_anon_map(size);
 }
 
 /* The resident memory that compressing the cells of a page into a blob of
@@ -556,7 +581,10 @@ _page_new(BacklogStore *bs, uint32_t page_id)
         page->header = bs->spare;
         page->fd = -1;
         bs->spare = NULL;
-        memset(page->header, 0, bs->geo.header_size);
+        /* what lies past the entries' offsets and widths is never read */
+        memset(page->header, 0,
+               MIN(bs->geo.header_size, sizeof(TermSrvBacklogPage) +
+                   2 * sizeof(uint32_t) * bs->geo.entries_per_page));
      }
    else
      page->header = _page_map(bs, "ty-backlog", page_id,
@@ -705,6 +733,7 @@ void
 backlog_store_free(BacklogStore *bs)
 {
    BacklogStorePage *detached;
+   BacklogStorePrefetch *prefetch;
    BacklogStoreJob *job;
    uint32_t i;
 
@@ -726,6 +755,8 @@ backlog_store_free(BacklogStore *bs)
         job->orphan_size = page->map_size;
         page->header = NULL;
      }
+   EINA_LIST_FREE(bs->prefetches, prefetch)
+     prefetch->bs = NULL;
    for (i = 0; i < bs->count + bs->parked; i++)
      {
         _page_refs_release(bs, &bs->pages[i]);
@@ -748,14 +779,17 @@ backlog_store_free(BacklogStore *bs)
  * entry's offset and width before num_entries counts it. */
 Eina_Bool
 backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
-                     Eina_Bool extends, Eina_Bool refs)
+                     BacklogStoreJoin join, Eina_Bool refs,
+                     BacklogStoreSaved *saved)
 {
    TermSrvBacklogPage *head = NULL;
    BacklogStorePage *head_page = NULL;
-   uint32_t n = 0, cur_w, add;
+   uint32_t n = 0, cur_w, add, first_id;
+   Eina_Bool grew = EINA_FALSE, added = EINA_FALSE;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
    EINA_SAFETY_ON_TRUE_RETURN_VAL(w < 0 || (w > 0 && !cells), EINA_FALSE);
+   first_id = bs->first_id;
 
    if (bs->count)
      {
@@ -764,47 +798,73 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         n = head_page->entries;
      }
 
-   if (extends && n > 0)
+   if ((join == BACKLOG_STORE_EXTEND_WRAPPED) && n > 0)
      {
         cur_w = head_page->widths[n - 1];
+        if (!cur_w ||
+            !_page_cells(head, bs->geo.header_size)
+            [bs->head_cells - 1].att.autowrapped)
+          join = BACKLOG_STORE_NEW;
+     }
+   if (join && n > 0)
+     {
+        grew = EINA_TRUE;
+        cur_w = head_page->widths[n - 1];
         add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS - cur_w);
-        if (add == 0)
-          return EINA_TRUE;
+        if (add > 0)
+          {
+             if (refs && !_page_refs_add(head_page, cells, add))
+               return EINA_FALSE;
+             memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
+                    cells, add * sizeof(Termcell));
+             atomic_store_explicit(&_page_entry_w(bs, head)[n - 1],
+                                   cur_w + add, memory_order_release);
+             head_page->widths[n - 1] = cur_w + add;
+             bs->head_cells += add;
+          }
+     }
+   else
+     {
+        if (!head || n >= bs->geo.entries_per_page ||
+            bs->head_cells >= TERMSRV_BACKLOG_PAGE_SEAL_CELLS)
+          {
+             head = _page_add(bs);
+             if (!head)
+               return EINA_FALSE;
+             head_page = &bs->pages[bs->count - 1];
+             n = 0;
+             added = EINA_TRUE;
+          }
+        add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS);
         if (refs && !_page_refs_add(head_page, cells, add))
           return EINA_FALSE;
-        memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
-               cells, add * sizeof(Termcell));
-        atomic_store_explicit(&_page_entry_w(bs, head)[n - 1], cur_w + add,
+        if (add > 0)
+          memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
+                 cells, add * sizeof(Termcell));
+        _page_entry_off(head)[n] = bs->head_cells;
+        atomic_store_explicit(&_page_entry_w(bs, head)[n], add,
                               memory_order_release);
-        head_page->widths[n - 1] = cur_w + add;
+        atomic_store_explicit(&head->num_entries, n + 1,
+                              memory_order_release);
+        head_page->entries = n + 1;
+        head_page->widths[n] = add;
         bs->head_cells += add;
-        return EINA_TRUE;
+        bs->total_entries++;
+        n++;
+        /* only then can the oldest page go */
+        if ((bs->count > 1) &&
+            (bs->total_entries - bs->pages[0].entries >= bs->geo.max_entries))
+          _evict(bs);
      }
-
-   if (!head || n >= bs->geo.entries_per_page ||
-       bs->head_cells >= TERMSRV_BACKLOG_PAGE_SEAL_CELLS)
+   if (saved)
      {
-        head = _page_add(bs);
-        if (!head)
-          return EINA_FALSE;
-        head_page = &bs->pages[bs->count - 1];
-        n = 0;
+        saved->w = head_page->widths[n - 1];
+        saved->cells = (Termcell *)_page_cells(head, bs->geo.header_size) +
+           bs->head_cells - saved->w;
+        saved->added = add;
+        saved->extended = grew;
+        saved->pages_changed = added || (first_id != bs->first_id);
      }
-   add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS);
-   if (refs && !_page_refs_add(head_page, cells, add))
-     return EINA_FALSE;
-   if (add > 0)
-     memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
-            cells, add * sizeof(Termcell));
-   _page_entry_off(head)[n] = bs->head_cells;
-   atomic_store_explicit(&_page_entry_w(bs, head)[n], add,
-                         memory_order_release);
-   atomic_store_explicit(&head->num_entries, n + 1, memory_order_release);
-   head_page->entries = n + 1;
-   head_page->widths[n] = add;
-   bs->head_cells += add;
-   bs->total_entries++;
-   _evict(bs);
    return EINA_TRUE;
 }
 
@@ -1016,6 +1076,132 @@ backlog_store_page_exists(BacklogStore *bs, uint32_t page_id)
    return _page_find(bs, page_id) != NULL;
 }
 
+Eina_Bool
+backlog_store_page_ready(BacklogStore *bs, uint32_t page_id)
+{
+   BacklogStorePage *page;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
+   page = _page_find(bs, page_id);
+   return page && (page->state != PAGE_COMPRESSED || page->export_map);
+}
+
+void
+backlog_store_prefetch_cb_set(BacklogStore *bs,
+                              void (*cb)(void *data, uint32_t page_id),
+                              void *data)
+{
+   EINA_SAFETY_ON_NULL_RETURN(bs);
+   bs->prefetch_cb = cb;
+   bs->prefetch_data = data;
+}
+
+static void
+_prefetch_worker(void *data, Ecore_Thread *thread EINA_UNUSED)
+{
+   BacklogStorePrefetch *prefetch = data;
+   unsigned char *map = _page_anon_map(prefetch->map_size);
+
+   prefetch->ran = EINA_TRUE;
+   if (!map)
+     return;
+   memcpy(map, prefetch->header, prefetch->header_size);
+   if (!backlog_uncompress(prefetch->blob, map + prefetch->header_size,
+                           prefetch->cells_size))
+     {
+        munmap(map, prefetch->map_size);
+        return;
+     }
+   prefetch->map = map;
+}
+
+/* Install the rebuilt page, unless the page got one meanwhile, or is gone */
+static void
+_prefetch_done(void *data, Ecore_Thread *thread EINA_UNUSED)
+{
+   BacklogStorePrefetch *prefetch = data;
+   BacklogStore *bs = prefetch->bs;
+
+   if (bs)
+     {
+        BacklogStorePage *page = _page_find(bs, prefetch->page_id);
+
+        bs->prefetches = eina_list_remove(bs->prefetches, prefetch);
+        if (page && (page->state == PAGE_COMPRESSED) && !page->export_map &&
+            prefetch->map)
+          {
+             page->export_map = prefetch->map;
+             page->export_size = prefetch->map_size;
+             page->export_fd = -1;
+             page->idle_since = ecore_time_get();
+             prefetch->map = NULL;
+          }
+        else if (!prefetch->map && prefetch->ran)
+          ERR("cannot rebuild page %u of '%s' ahead", prefetch->page_id,
+              bs->name);
+        if (bs->prefetch_cb)
+          bs->prefetch_cb(bs->prefetch_data, prefetch->page_id);
+     }
+   if (prefetch->map)
+     munmap(prefetch->map, prefetch->map_size);
+   eina_binbuf_free(prefetch->blob);
+   free(prefetch->header);
+   free(prefetch);
+}
+
+static BacklogStorePrefetch *
+_prefetch_find(BacklogStore *bs, uint32_t page_id)
+{
+   BacklogStorePrefetch *prefetch;
+   Eina_List *l;
+
+   EINA_LIST_FOREACH(bs->prefetches, l, prefetch)
+     {
+        if (prefetch->page_id == page_id)
+          return prefetch;
+     }
+   return NULL;
+}
+
+Eina_Bool
+backlog_store_page_prefetch(BacklogStore *bs, uint32_t page_id)
+{
+   BacklogStorePrefetch *prefetch;
+   BacklogStorePage *page;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
+   page = _page_find(bs, page_id);
+   if (!page || (bs->backing != BACKLOG_STORE_ANON) ||
+       (page->state != PAGE_COMPRESSED) || page->export_map)
+     return EINA_FALSE;
+   if (_prefetch_find(bs, page_id))
+     return EINA_TRUE;
+   prefetch = calloc(1, sizeof(*prefetch));
+   if (!prefetch)
+     return EINA_FALSE;
+   prefetch->header = malloc(page->header_size);
+   prefetch->blob = eina_binbuf_new();
+   if (!prefetch->header || !prefetch->blob ||
+       !eina_binbuf_append_buffer(prefetch->blob, page->blob))
+     {
+        eina_binbuf_free(prefetch->blob);
+        free(prefetch->header);
+        free(prefetch);
+        return EINA_FALSE;
+     }
+   memcpy(prefetch->header, page->header, page->header_size);
+   prefetch->bs = bs;
+   prefetch->page_id = page_id;
+   prefetch->header_size = page->header_size;
+   prefetch->cells_size = page->cells_size;
+   prefetch->map_size = page->map_size;
+   bs->prefetches = eina_list_append(bs->prefetches, prefetch);
+   /* when the job cannot run, the cancel callback is called at once */
+   ecore_thread_run(_prefetch_worker, _prefetch_done, _prefetch_done,
+                    prefetch);
+   return EINA_TRUE;
+}
+
 void
 backlog_store_hold(BacklogStore *bs, uint32_t page_id)
 {
@@ -1047,10 +1233,12 @@ backlog_store_release(BacklogStore *bs, uint32_t page_id)
      {
         if (page->id != page_id)
           continue;
+        /* a view lets go of the pages it held once they are evicted */
         if (--page->refs == 0)
           {
              bs->detached = eina_list_remove_list(bs->detached, l);
-             _page_close(page);
+             if (!_page_recycle(bs, page))
+               _page_close(page);
              free(page);
           }
         return;
@@ -1294,31 +1482,39 @@ backlog_store_pop(BacklogStore *bs)
    return EINA_TRUE;
 }
 
-void
+Eina_Bool
 backlog_store_maintain(BacklogStore *bs, double now)
 {
+   Eina_Bool pending = EINA_FALSE;
    uint32_t i;
 
-   EINA_SAFETY_ON_NULL_RETURN(bs);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
    for (i = 0; i < bs->count; i++)
      {
         BacklogStorePage *page = &bs->pages[i];
 
-        if (page->export_map && page->refs == 0 &&
-            now - page->idle_since >= EXPORT_STALE_SECONDS)
+        if (!page->export_map || page->refs > 0)
+          continue;
+        if (now - page->idle_since >= EXPORT_STALE_SECONDS)
           _page_export_drop(page);
+        else
+          pending = EINA_TRUE;
      }
    /* the head is still written to */
-   for (i = 0; i + 1 < bs->count &&
-        eina_list_count(bs->jobs) < COMPRESS_JOBS_MAX; i++)
+   for (i = 0; i + 1 < bs->count; i++)
      {
         BacklogStorePage *page = &bs->pages[i];
 
-        if (page->state == PAGE_RAW && page->refs == 0 &&
-            page->attempts < COMPRESS_ATTEMPTS_MAX &&
-            now - page->idle_since >= COMPRESS_IDLE_SECONDS)
+        if (page->state != PAGE_RAW || page->refs > 0 ||
+            page->attempts >= COMPRESS_ATTEMPTS_MAX)
+          continue;
+        if ((eina_list_count(bs->jobs) < COMPRESS_JOBS_MAX) &&
+            (now - page->idle_since >= COMPRESS_IDLE_SECONDS))
           _job_start(bs, page);
+        else
+          pending = EINA_TRUE;
      }
+   return pending || bs->jobs || bs->prefetches;
 }
 
 uint32_t
@@ -1506,7 +1702,7 @@ _test_pages(BacklogStoreBacking backing)
    for (i = 0; i < 600; i++)
      {
         _test_row_fill(row, 1, i);
-        assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE, NULL));
      }
    assert(backlog_store_count(bs) == 3);
    assert(backlog_store_first_id(bs) == 0);
@@ -1516,7 +1712,7 @@ _test_pages(BacklogStoreBacking backing)
    for (i = 0; i < 3; i++)
      {
         _test_row_fill(row, 10, 'a' + 10 * i);
-        assert(backlog_store_append(bs, row, 10, i > 0, EINA_TRUE));
+        assert(backlog_store_append(bs, row, 10, i > 0, EINA_TRUE, NULL));
      }
    assert(backlog_store_count(bs) == 3);
    assert(atomic_load(&page->num_entries) == 600 - 2 * 256 + 1);
@@ -1542,9 +1738,9 @@ _test_pages(BacklogStoreBacking backing)
         atomic_store(&rw->num_entries, 0x7fffffff);
         atomic_store(&_test_w(rw)[last], 0xffffffff);
         _test_row_fill(row, 10, 'a');
-        assert(backlog_store_append(bs, row, 10, EINA_TRUE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, 10, EINA_TRUE, EINA_TRUE, NULL));
         assert(atomic_load(&_test_w(rw)[last]) == 40);
-        assert(backlog_store_append(bs, row, 10, EINA_FALSE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, 10, EINA_FALSE, EINA_TRUE, NULL));
         assert(atomic_load(&rw->num_entries) == last + 2);
         munmap(rw, bs->geo.page_size);
      }
@@ -1563,9 +1759,9 @@ _test_pages(BacklogStoreBacking backing)
    bs = backlog_store_new("test", backing, _TEST_SCROLLBACK);
    assert(bs);
    assert(backlog_store_append(bs, big, TERMSRV_BACKLOG_ENTRY_MAX_CELLS - 5,
-                               EINA_TRUE, EINA_TRUE));
+                               EINA_TRUE, EINA_TRUE, NULL));
    _test_row_fill(row, 10, 'a');
-   assert(backlog_store_append(bs, row, 10, EINA_TRUE, EINA_TRUE));
+   assert(backlog_store_append(bs, row, 10, EINA_TRUE, EINA_TRUE, NULL));
    page = _test_page_map(bs, 0);
    assert(atomic_load(&page->num_entries) == 1);
    assert(atomic_load(&_test_w(page)[0]) == TERMSRV_BACKLOG_ENTRY_MAX_CELLS);
@@ -1574,7 +1770,7 @@ _test_pages(BacklogStoreBacking backing)
    assert(page_cells[TERMSRV_BACKLOG_ENTRY_MAX_CELLS - 1].codepoint == 'e');
    _test_page_unmap(bs, page);
 
-   assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE, NULL));
    assert(backlog_store_count(bs) == 2);
    page = _test_page_map(bs, 1);
    assert(atomic_load(&page->num_entries) == 1);
@@ -1607,7 +1803,7 @@ _test_evict(BacklogStoreBacking backing)
    bs = _test_store_new(backing, 300);
    assert(bs);
    _test_row_fill(row, 1, 0);
-   assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE, NULL));
    if (backing == BACKLOG_STORE_MEMFD)
      {
         page0_fd = dup(backlog_store_page_fd(bs, 0));
@@ -1617,7 +1813,7 @@ _test_evict(BacklogStoreBacking backing)
    for (i = 1; i < 1000; i++)
      {
         _test_row_fill(row, 1, i);
-        assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE, NULL));
      }
 
    assert(backlog_store_first_id(bs) > 0);
@@ -1681,7 +1877,7 @@ _test_map(BacklogStoreBacking backing)
    assert(bs);
    _test_row_fill(row, 7, 'a');
    for (i = 0; i < 600; i++)
-     assert(backlog_store_append(bs, row, i % 7, EINA_FALSE, EINA_TRUE));
+     assert(backlog_store_append(bs, row, i % 7, EINA_FALSE, EINA_TRUE, NULL));
    assert(backlog_store_count(bs) == 3);
    atomic_store(&_page_entry_w(bs, bs->pages[0].header)[1], 0x0badf00du);
 
@@ -1780,7 +1976,7 @@ _test_pages_fill(BacklogStore *bs, uint32_t first, uint32_t count)
    for (i = first; i < first + count; i++)
      {
         _test_row_fill(row, TEST_ROW_W, 'a' + i % 26);
-        assert(backlog_store_append(bs, row, TEST_ROW_W, EINA_FALSE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, TEST_ROW_W, EINA_FALSE, EINA_TRUE, NULL));
      }
 }
 
@@ -1937,7 +2133,7 @@ _test_compress(BacklogStoreBacking backing)
    assert(bs);
    for (i = 0; i < 3; i++)
      assert(backlog_store_append(bs, big, TERMSRV_BACKLOG_PAGE_SEAL_CELLS,
-                                 EINA_FALSE, EINA_TRUE));
+                                 EINA_FALSE, EINA_TRUE, NULL));
    assert(backlog_store_count(bs) == 3);
    jobs_alive = _jobs_alive;
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
@@ -2010,7 +2206,7 @@ _test_compress_skip(BacklogStoreBacking backing)
              seed = seed * 1664525u + 1013904223u;
              bytes[j] = seed >> 24;
           }
-        assert(backlog_store_append(bs, row, TEST_ROW_W, EINA_FALSE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, TEST_ROW_W, EINA_FALSE, EINA_TRUE, NULL));
      }
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
    assert(eina_list_count(bs->jobs) == 1);
@@ -2025,10 +2221,10 @@ _test_compress_skip(BacklogStoreBacking backing)
    bs = backlog_store_new("test", backing, _TEST_SCROLLBACK);
    assert(bs);
    for (i = 0; i < 256; i++)
-     assert(backlog_store_append(bs, NULL, 0, EINA_FALSE, EINA_TRUE));
+     assert(backlog_store_append(bs, NULL, 0, EINA_FALSE, EINA_TRUE, NULL));
    _test_row_fill(row, 1, 'a');
    for (i = 0; i < 257; i++)
-     assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE));
+     assert(backlog_store_append(bs, row, 1, EINA_FALSE, EINA_TRUE, NULL));
    assert(backlog_store_count(bs) == 3);
    assert(_page_find(bs, 0)->cells_size == 0);
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
@@ -2064,7 +2260,7 @@ _test_compress_widths(BacklogStoreBacking backing)
         uint32_t w = _test_varying_w(i);
 
         _test_row_fill(row, w, 'a' + i % 26);
-        assert(backlog_store_append(bs, row, w, EINA_FALSE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, w, EINA_FALSE, EINA_TRUE, NULL));
      }
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
    _test_jobs_wait(bs);
@@ -2167,7 +2363,7 @@ tytest_backlog_store_anon(void)
    for (i = 0; i < 1000; i++)
      {
         _test_row_fill(row, TEST_ANON_ROW_W, i * TEST_ANON_ROW_W);
-        assert(backlog_store_append(bs, row, TEST_ANON_ROW_W, EINA_FALSE, EINA_TRUE));
+        assert(backlog_store_append(bs, row, TEST_ANON_ROW_W, EINA_FALSE, EINA_TRUE, NULL));
      }
    assert(backlog_store_count(bs) == 4);
    for (i = 0; i < backlog_store_count(bs); i++)
@@ -2260,8 +2456,12 @@ _test_held_evict(BacklogStoreBacking backing)
    assert(_test_range_mapped(raw, bs->geo.page_size));
 #endif
    backlog_store_release(bs, 0);
+   /* an ANON store keeps the mapping for its next page */
+   if (backing == BACKLOG_STORE_ANON)
+     assert(bs->spare == (TermSrvBacklogPage *)raw);
 #if defined(__linux__)
-   assert(!_test_range_mapped(raw, bs->geo.page_size));
+   else
+     assert(!_test_range_mapped(raw, bs->geo.page_size));
 #endif
    assert(!bs->detached);
    backlog_store_release(bs, 0);
@@ -2313,7 +2513,8 @@ _test_held_evict(BacklogStoreBacking backing)
 }
 
 /* Test: an evicted page that is held keeps its mapping, raw or rebuilt,
- * until its last release or until the store is freed. */
+ * until its last release, which recycles a raw one of an ANON store, or
+ * until the store is freed. */
 int
 tytest_backlog_store_held_evict(void)
 {
@@ -2419,7 +2620,7 @@ _test_pop_head(BacklogStoreBacking backing)
 
    assert(backlog_store_pop(bs));
    _test_row_fill(row, 5, 'A');
-   assert(backlog_store_append(bs, row, 5, EINA_TRUE, EINA_TRUE));
+   assert(backlog_store_append(bs, row, 5, EINA_TRUE, EINA_TRUE, NULL));
    assert(atomic_load(&page->num_entries) == 2);
    assert(atomic_load(&_test_w(page)[1]) == TEST_ROW_W + 5);
    assert(_test_page_cells(page)[_test_off(page)[1] + TEST_ROW_W]
@@ -2720,7 +2921,7 @@ _test_pop_compressing(BacklogStoreBacking backing)
    assert(bs);
    for (i = 0; i < 3; i++)
      assert(backlog_store_append(bs, big, TERMSRV_BACKLOG_PAGE_SEAL_CELLS,
-                                 EINA_FALSE, EINA_TRUE));
+                                 EINA_FALSE, EINA_TRUE, NULL));
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
    assert(eina_list_count(bs->jobs) == 2);
    job = _test_job_find(bs, 1);
@@ -2731,7 +2932,7 @@ _test_pop_compressing(BacklogStoreBacking backing)
    assert(backlog_store_pop(bs));
    assert(job->claim == JOB_RUNNING && !job->bs);
    assert(_page_find(bs, 1)->state == PAGE_RAW);
-   assert(backlog_store_append(bs, big, 10, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, big, 10, EINA_FALSE, EINA_TRUE, NULL));
    _test_jobs_wait(NULL);
    assert(_page_find(bs, 1)->state == PAGE_RAW);
    raw = _test_page_map(bs, 1);
@@ -2804,7 +3005,7 @@ _test_links_append(BacklogStore *bs, const uint16_t *ids, int n,
         row[i].codepoint = 'a' + i;
         row[i].att.link_id = ids[i];
      }
-   assert(backlog_store_append(bs, row, n, extends, EINA_TRUE));
+   assert(backlog_store_append(bs, row, n, extends, EINA_TRUE, NULL));
 }
 
 /* Wide enough for the pages to be worth compressing */
@@ -2816,7 +3017,7 @@ _test_links_plain(BacklogStore *bs, uint32_t count)
 
    memset(row, 0, sizeof(row));
    for (i = 0; i < count; i++)
-     assert(backlog_store_append(bs, row, 16, EINA_FALSE, EINA_FALSE));
+     assert(backlog_store_append(bs, row, 16, EINA_FALSE, EINA_FALSE, NULL));
 }
 
 /* Test: every page releases the link ids of its cells once, when it is
@@ -2987,10 +3188,10 @@ _test_links_many(BacklogStoreBacking backing)
    assert(cells);
    for (i = 0; i < n; i++)
      cells[i].att.link_id = 5;
-   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE, NULL));
    assert(backlog_store_pop(bs));
    assert(links.total[5] == n && links.calls == 4 && links.largest == 65535);
-   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE, NULL));
    backlog_store_free(bs);
    assert(links.total[5] == 2 * n && links.calls == 8 &&
           links.largest == 65535);
@@ -3061,7 +3262,7 @@ _test_blocks_append(BacklogStore *bs, const unsigned int *ids, int n,
         row[i].codepoint = _test_block_codepoint(ids[i], i, 0);
         row[i].att.link_id = link_id;
      }
-   assert(backlog_store_append(bs, row, n, extends, EINA_TRUE));
+   assert(backlog_store_append(bs, row, n, extends, EINA_TRUE, NULL));
 }
 
 /* Test: the blocks a page's cells show are released once, like links, when
@@ -3164,11 +3365,11 @@ _test_blocks_many(BacklogStoreBacking backing)
    assert(cells);
    for (i = 0; i < n; i++)
      cells[i].codepoint = _test_block_codepoint(5, i & 0x1ff, 0);
-   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE, NULL));
    assert(backlog_store_pop(bs));
    assert(blocks.total[5] == n && blocks.calls == 4 &&
           blocks.largest == 65535);
-   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE, EINA_TRUE, NULL));
    backlog_store_free(bs);
    assert(blocks.total[5] == 2 * n && blocks.calls == 8);
    free(cells);
@@ -3240,12 +3441,12 @@ tytest_backlog_store_termpty(void)
 
    /* the newest entry, new then extended in place */
    _test_row_fill(row, TEST_ROW_W, 'a');
-   assert(backlog_store_append(bs, row, TEST_ROW_W, EINA_FALSE, EINA_TRUE));
+   assert(backlog_store_append(bs, row, TEST_ROW_W, EINA_FALSE, EINA_TRUE, NULL));
    cells = backlog_store_newest_get(bs, &w, &page_id);
    assert(cells && w == TEST_ROW_W && page_id == 0);
    assert(cells[0].codepoint == 'a');
    _test_row_fill(row, TEST_ROW_W, 'A');
-   assert(backlog_store_append(bs, row, 3, EINA_TRUE, EINA_TRUE));
+   assert(backlog_store_append(bs, row, 3, EINA_TRUE, EINA_TRUE, NULL));
    assert(backlog_store_newest_get(bs, &w, &page_id) == cells);
    assert(w == TEST_ROW_W + 3 && cells[TEST_ROW_W].codepoint == 'A');
    assert(backlog_store_pop(bs));

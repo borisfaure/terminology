@@ -2456,9 +2456,7 @@ termio_internal_render(Termio *sd,
    inv = sd->pty->termstate.reverse;
    termpty_backscroll_adjust(sd->pty, &sd->scroll);
    _link_hover_follow(sd);
-#ifdef HAVE_TYMUX
-   if (sd->tymux) termtymux_viewport_set(sd->tymux, sd->scroll);
-#endif
+   termpty_backlog_viewport_set(sd->pty, sd->scroll);
 
    /* Make selection bottom to top */
    sel_start_x = sd->pty->selection.start.x;

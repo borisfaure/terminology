@@ -10,6 +10,7 @@
 #include "win.h"
 #include "termio.h"
 #include "termpty.h"
+#include "backlog.h"
 #include "config.h"
 #include "controls.h"
 #include "media.h"
@@ -1113,7 +1114,11 @@ elm_main(int argc, char **argv)
      {
         _start(&instance, need_scale_wizard);
      }
+   /* not in tymuxd, which links termpty too: its timer maintains the
+    * memfd store it shares with its clients */
+   termpty_backlog_maintain_set(EINA_TRUE);
    elm_run();
+   termpty_backlog_maintain_set(EINA_FALSE);
 
    ecore_con_url_shutdown();
    ecore_con_shutdown();

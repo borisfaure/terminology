@@ -21,6 +21,29 @@ termpty_backlog_length(Termpty *ty);
 int64_t
 termpty_backlog_memory_get(void);
 
+/* Whether a timer compresses the hidden pages of the stores of the
+ * registered ptys, which it does only while some page may need it. */
+void
+termpty_backlog_maintain_set(Eina_Bool enabled);
+/* Some page may need compressing: start the timer again if it stopped. */
+void
+termpty_backlog_maintain_wake(void);
+#if defined(BINARY_TYTEST)
+Eina_Bool
+termpty_backlog_maintain_armed(void);
+#endif
+
+/* Bring the ring up to date with the rows saved into the store since it was
+ * last read: what reads the ring through termpty does it already. */
+void
+termpty_backlog_follow(Termpty *ty);
+
+/* Tells ty how far back, in rows, the terminal is scrolled, after
+ * termpty_backscroll_adjust() clamped it: the pages around what is shown
+ * are kept mapped, and the others let go of. */
+void
+termpty_backlog_viewport_set(Termpty *ty, int scroll);
+
 /* Point a new newest entry at w cells, of page_id of the store. */
 void
 termpty_backlog_push(Termpty *ty, Termcell *cells, ssize_t w,

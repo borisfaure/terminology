@@ -114,6 +114,8 @@ typedef struct
 #define TERMSRV_BACKLOG_ENTRIES_MAX        4096u
 #define TERMSRV_BACKLOG_PAGE_SEAL_CELLS    (1u << 20)
 #define TERMSRV_BACKLOG_ENTRY_MAX_CELLS    ((1u << 22) - 1) /* Termsave.w */
+/* the smallest system page: every header_size is a multiple of it */
+#define TERMSRV_BACKLOG_HEADER_ALIGN       4096u
 
 typedef struct
 {

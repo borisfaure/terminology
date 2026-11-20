@@ -9,6 +9,7 @@
 #include "termpty.h"
 #include "termsrv.h"
 #include "backlog.h"
+#include "backlog_store.h"
 #include "backlog_view.h"
 #include "backlog_window.h"
 
@@ -135,7 +136,7 @@ _page_entries_repoint(BacklogView *view, BacklogViewPage *page)
    for (k = 0; k < page->pushed; k++)
      {
         uint32_t w;
-        Termcell *cells = _page_entry_get(page, k, &w);
+        Termcell *cells = _page_entry_get(page, page->dropped + k, &w);
 
         if (!cells)
           return;
@@ -158,6 +159,102 @@ _page_unmap(BacklogView *view, BacklogViewPage *page)
    free(page->widths);
 }
 
+/* A full ring that takes one more entry lets its oldest go, into its free
+ * slot: counted as dropped from its page. Returns EINA_FALSE if no page
+ * holds any. */
+static Eina_Bool
+_entry_slide(BacklogView *view)
+{
+   unsigned int i;
+
+   if (EINA_LIKELY(view->pages_count && view->pages[0].pushed))
+     {
+        view->pages[0].pushed--;
+        view->pages[0].dropped++;
+        view->pushed_total--;
+        return EINA_TRUE;
+     }
+   for (i = 0; i < view->pages_count; i++)
+     {
+        BacklogViewPage *page = &view->pages[i];
+
+        if (!page->pushed)
+          continue;
+        page->pushed--;
+        page->dropped++;
+        view->pushed_total--;
+        return EINA_TRUE;
+     }
+   return EINA_FALSE;
+}
+
+/* The oldest entry of a full ring, which the next push turns into its free
+ * slot: it is only read again once it comes back, pointed at its cells
+ * again, so it never points into a page that is gone by then. */
+static inline void
+_entry_slid_blank(Termpty *ty)
+{
+   Termsave *oldest = &ty->back[ty->backpos];
+
+   oldest->cells = _blank_cells_get();
+   if (!oldest->cells)
+     oldest->w = 0;
+}
+
+/* When the newest entry of a full ring is dropped, the entry in its free
+ * slot, the last one that left it, comes back as the oldest one: it is
+ * counted and pointed at its cells again, or cleared if its page or the
+ * entry itself is gone. */
+static void
+_entry_unslide(BacklogView *view)
+{
+   Termsave *slot = BACKLOG_ROW_GET(view->ty, 0);
+   BacklogViewPage *page = NULL;
+   unsigned int i;
+
+   if (!slot->cells)
+     return;
+   for (i = 0; i < view->pages_count && !view->pages[i].pushed; i++)
+     ;
+   if ((i < view->pages_count) && view->pages[i].dropped)
+     page = &view->pages[i];
+   else if ((i > 0) && (i <= view->pages_count))
+     page = &view->pages[i - 1];
+   if (page && page->dropped && (page->id == slot->page_id))
+     {
+        Eina_Bool known;
+        uint32_t entries = _page_entries_get(page, &known), w;
+        Termcell *cells = NULL;
+
+        if (known && (page->dropped - 1 < entries))
+          cells = _page_entry_get(page, page->dropped - 1, &w);
+        if (cells)
+          {
+             page->dropped--;
+             page->pushed++;
+             if (page->pushed == 1)
+               page->last_w = w;
+             view->pushed_total++;
+             slot->cells = cells;
+             slot->w = w;
+             return;
+          }
+     }
+   slot->cells = NULL;
+   slot->w = 0;
+}
+
+/* Returns how many entries were dropped. */
+static size_t
+_entries_drop_newest(BacklogView *view, size_t count)
+{
+   Termpty *ty = view->ty;
+
+   if (view->store && count && (view->pushed_total + 1 >= ty->backsize))
+     _entry_unslide(view);
+   return termpty_backlog_external_drop_newest(ty, count);
+}
+
 /* Drops the oldest page and its entries. */
 static void
 _page_forget_oldest(BacklogView *view)
@@ -170,6 +267,8 @@ _page_forget_oldest(BacklogView *view)
    view->pages_count--;
    memmove(view->pages, view->pages + 1,
            view->pages_count * sizeof(*view->pages));
+   if (view->settled)
+     view->settled--;
 }
 
 /* Drops the head, that the source took back, and its entries. */
@@ -179,9 +278,10 @@ _page_forget_newest(BacklogView *view)
    BacklogViewPage *page = &view->pages[view->pages_count - 1];
 
    if (page->pushed)
-     termpty_backlog_external_drop_newest(view->ty, page->pushed);
+     _entries_drop_newest(view, page->pushed);
    _page_unmap(view, page);
    view->pages_count--;
+   view->settled = 0;
 }
 
 /* The head gives back its newest entries when the screen of the source is
@@ -193,26 +293,51 @@ _pages_retract(BacklogView *view)
 {
    unsigned int i, j;
 
-   for (i = 0; i < view->pages_count; i++)
+   for (i = view->settled; i < view->pages_count; i++)
      {
         BacklogViewPage *page = &view->pages[i];
         Eina_Bool known;
         uint32_t entries = _page_entries_get(page, &known), w;
         size_t drop;
         Termcell *cells;
+        Eina_Bool short_drop;
 
-        if (!known || entries >= page->pushed)
+        if (!known || entries >= page->dropped + page->pushed)
           continue;
-        drop = page->pushed - entries + _pages_pushed_after(view, page);
-        view->pushed_total -=
-           termpty_backlog_external_drop_newest(view->ty, drop);
-        page->pushed = entries;
-        for (j = i + 1; j < view->pages_count; j++)
-          view->pages[j].pushed = 0;
-        /* it may have grown again since it was pushed */
-        if (entries > 0)
+        if (entries > page->dropped)
+          drop = page->dropped + page->pushed - entries;
+        else
+          drop = page->pushed;
+        drop += _pages_pushed_after(view, page);
+        /* an entry of this page, or of an older one, may come back */
+        short_drop = _entries_drop_newest(view, drop) < drop;
+        if (entries >= page->dropped)
+          page->pushed = entries - page->dropped;
+        else
           {
-             cells = _page_entry_get(page, entries - 1, &w);
+             page->dropped = entries;
+             page->pushed = 0;
+          }
+        for (j = i + 1; j < view->pages_count; j++)
+          {
+             view->pages[j].dropped = 0;
+             view->pages[j].pushed = 0;
+          }
+        /* the ring held fewer entries than counted: it is empty now */
+        if (short_drop)
+          {
+             for (j = 0; j <= i; j++)
+               view->pages[j].pushed = 0;
+          }
+        view->pushed_total = 0;
+        for (j = 0; j < view->pages_count; j++)
+          view->pushed_total += view->pages[j].pushed;
+        view->settled = 0;
+        /* it may have grown again since it was pushed */
+        if (page->pushed > 0)
+          {
+             cells = _page_entry_get(page, page->dropped + page->pushed - 1,
+                                     &w);
              if (cells)
                {
                   termpty_backlog_external_set(view->ty, 1, cells, w);
@@ -234,7 +359,7 @@ _pages_generation_check(BacklogView *view)
    Eina_Bool changed = EINA_FALSE;
    unsigned int i;
 
-   for (i = 0; i < view->pages_count; i++)
+   for (i = view->settled; i < view->pages_count; i++)
      {
         BacklogViewPage *page = &view->pages[i];
         uint32_t generation;
@@ -266,7 +391,7 @@ _page_release(BacklogView *view, BacklogViewPage *page)
    n = atomic_load_explicit(&mapped->num_entries, memory_order_acquire);
    /* the entries already pushed keep their widths, whatever the header
     * says now */
-   n = MIN(MAX(n, page->pushed), page->entries_per_page);
+   n = MIN(MAX(n, page->dropped + page->pushed), page->entries_per_page);
    widths = malloc(MAX(n, 1) * sizeof(uint32_t));
    if (!widths)
      return;
@@ -281,6 +406,24 @@ _page_release(BacklogView *view, BacklogViewPage *page)
    view->src.page_release(view->data, page->id);
 }
 
+/* The sealed pages, oldest first, whose entries are known and were all
+ * pushed or let go of are left alone by the syncs that follow, until the
+ * pages change: only the head grows or gives entries back. */
+static void
+_pages_settle(BacklogView *view)
+{
+   while (view->settled + 1 < view->pages_count)
+     {
+        const BacklogViewPage *page = &view->pages[view->settled];
+        Eina_Bool known;
+        uint32_t entries = _page_entries_get(page, &known);
+
+        if (!known || (page->dropped + page->pushed != entries))
+          return;
+        view->settled++;
+     }
+}
+
 static Eina_Bool
 _sync(BacklogView *view)
 {
@@ -291,8 +434,10 @@ _sync(BacklogView *view)
 
    changed = _pages_generation_check(view);
    changed |= _pages_retract(view);
-   newer = view->pushed_total;
-   for (i = 0; i < view->pages_count; i++)
+   newer = 0;
+   for (i = view->settled; i < view->pages_count; i++)
+     newer += view->pages[i].pushed;
+   for (i = view->settled; i < view->pages_count; i++)
      {
         BacklogViewPage *page = &view->pages[i];
         Eina_Bool known;
@@ -304,7 +449,8 @@ _sync(BacklogView *view)
         if (page->pushed > 0)
           {
              uint32_t w;
-             Termcell *cells = _page_entry_get(page, page->pushed - 1, &w);
+             Termcell *cells = _page_entry_get(page, page->dropped +
+                                               page->pushed - 1, &w);
 
              if (cells && (w != page->last_w))
                {
@@ -313,32 +459,44 @@ _sync(BacklogView *view)
                   changed = EINA_TRUE;
                }
           }
-        while (page->pushed < entries)
+        while (page->dropped + page->pushed < entries)
           {
              uint32_t w;
-             Termcell *cells = _page_entry_get(page, page->pushed, &w);
+             Termcell *cells = _page_entry_get(page, page->dropped +
+                                               page->pushed, &w);
+             Eina_Bool slid = EINA_FALSE;
 
              if (!cells)
                return changed;
-             /* the ring holds backsize - 1 entries: the source only went
-              * past it while we have not seen its eviction yet */
+             /* the ring holds backsize - 1 entries. A remote source only
+              * went past it while its eviction is not known yet: the oldest
+              * page makes room. The store of a local one keeps more than
+              * the ring, and the ring keeps the newest entries. */
              if (view->pushed_total + 1 >= ty->backsize)
                {
-                  if (i == 0)
-                    return changed;
-                  _page_forget_oldest(view);
-                  i--;
-                  page = &view->pages[i];
-                  changed = EINA_TRUE;
-                  continue;
+                  if (view->store)
+                    slid = _entry_slide(view);
+                  if (!slid)
+                    {
+                       if (i == 0)
+                         return changed;
+                       _page_forget_oldest(view);
+                       i--;
+                       page = &view->pages[i];
+                       changed = EINA_TRUE;
+                       continue;
+                    }
                }
-             termpty_backlog_external_push(ty, cells, w);
+             if (slid)
+               _entry_slid_blank(ty);
+             termpty_backlog_push(ty, cells, w, page->id);
              page->pushed++;
              page->last_w = w;
              view->pushed_total++;
              changed = EINA_TRUE;
           }
      }
+   _pages_settle(view);
    return changed;
 }
 
@@ -615,8 +773,6 @@ backlog_view_range_set(BacklogView *view, uint32_t first_id, uint32_t count)
    view->changed |= _pages_range_set(view, first_id, count);
 }
 
-#define PAGE_HEADER_ALIGN 4096u
-
 /* Whether the geometry read once from a page header lets every entry be
  * read within a mapping of size bytes, 0 meaning a whole page. */
 static Eina_Bool
@@ -626,8 +782,9 @@ _page_geometry_valid(uint32_t header_size, uint32_t entries_per_page,
    if (entries_per_page < TERMSRV_BACKLOG_ENTRIES_MIN ||
        entries_per_page > TERMSRV_BACKLOG_ENTRIES_MAX)
      return EINA_FALSE;
-   if (header_size < termsrv_backlog_header_size(entries_per_page,
-                                                 PAGE_HEADER_ALIGN))
+   if (header_size <
+       termsrv_backlog_header_size(entries_per_page,
+                                   TERMSRV_BACKLOG_HEADER_ALIGN))
      return EINA_FALSE;
    return !size || termsrv_backlog_page_size(header_size) <= size;
 }
@@ -660,7 +817,7 @@ backlog_view_page_set(BacklogView *view, uint32_t page_id,
    header_size = mapped->header_size;
    entries_per_page = mapped->entries_per_page;
    if (!page || !_page_geometry_valid(header_size, entries_per_page, size) ||
-       page->pushed > entries_per_page ||
+       page->dropped + page->pushed > entries_per_page ||
        page->num_widths > entries_per_page)
      {
         if (page)
@@ -685,9 +842,13 @@ backlog_view_page_set(BacklogView *view, uint32_t page_id,
    free(page->widths);
    page->widths = NULL;
    page->num_widths = 0;
+   view->settled = MIN(view->settled, (unsigned int)(page - view->pages));
    _page_entries_repoint(view, page);
    view->changed = EINA_TRUE;
-   _sync(view);
+   /* A local view syncs where its pty reads the ring, which may be the one
+    * mapping the page, in the middle of a walk over the ring. */
+   if (!view->store)
+     _sync(view);
    _pages_request_next(view);
    /* the sync may have dropped older pages */
    page = backlog_view_page_find(view, page_id);
@@ -706,6 +867,7 @@ backlog_view_map_set(BacklogView *view, const void *payload, uint32_t size)
 
    EINA_SAFETY_ON_NULL_RETURN(view);
    view->map_pending = EINA_FALSE;
+   view->settled = 0;
    if (size >= sizeof(echo))
      memcpy(&echo, payload, sizeof(echo));
    while (termsrv_backlog_map_page_next(payload, size, &off, &id, &num,
@@ -791,6 +953,175 @@ backlog_view_source_lost(BacklogView *view)
      }
 }
 
+/* An in-process store answers at once, but for a compressed page, which is
+ * rebuilt on a thread first. */
+static void
+_local_page_map(BacklogView *view, uint32_t page_id)
+{
+   BacklogStore *bs = view->store;
+   const TermSrvBacklogPage *page = NULL;
+
+   /* a hold on an evicted page would not count, but its release would */
+   if (backlog_store_page_exists(bs, page_id))
+     {
+        backlog_store_hold(bs, page_id);
+        page = backlog_store_page_get(bs, page_id);
+        if (!page)
+          backlog_store_release(bs, page_id);
+     }
+   backlog_view_page_set(view, page_id, page, 0);
+}
+
+static Eina_Bool
+_local_page_request(void *data, uint32_t page_id)
+{
+   BacklogView *view = data;
+
+   if (!backlog_store_page_ready(view->store, page_id) &&
+       backlog_store_page_prefetch(view->store, page_id))
+     return EINA_TRUE;
+   _local_page_map(view, page_id);
+   return EINA_TRUE;
+}
+
+/* A page that was read meanwhile is not waited for any more */
+static void
+_local_page_prefetched(void *data, uint32_t page_id)
+{
+   BacklogView *view = data;
+
+   termpty_backlog_maintain_wake();
+   if (view->page_pending && (view->page_pending_id == page_id))
+     _local_page_map(view, page_id);
+}
+
+static void
+_local_page_release(void *data, uint32_t page_id)
+{
+   BacklogView *view = data;
+
+   backlog_store_release(view->store, page_id);
+   termpty_backlog_maintain_wake();
+}
+
+static Eina_Bool
+_local_map_request(void *data, uint32_t first, uint32_t count)
+{
+   BacklogView *view = data;
+   uint32_t epp = backlog_store_geometry(view->store)->entries_per_page;
+   uint64_t size = sizeof(TermSrvMsgBacklogMapReq) +
+      (uint64_t)count * (2 + epp) * sizeof(uint32_t);
+   uint32_t len;
+   void *buf;
+
+   size = MIN(size, (uint64_t)UINT32_MAX);
+   buf = malloc(size);
+   if (!buf)
+     return EINA_FALSE;
+   len = backlog_store_map_write(view->store, first, count, buf, size);
+   backlog_view_map_set(view, buf, len);
+   free(buf);
+   return EINA_TRUE;
+}
+
+static const BacklogViewSource _local_source =
+{
+   _local_page_request,
+   _local_page_release,
+   _local_map_request
+};
+
+BacklogView *
+backlog_view_local_new(Termpty *ty, BacklogStore *bs)
+{
+   BacklogView *view;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, NULL);
+   view = backlog_view_new(ty, &_local_source, NULL);
+   if (!view)
+     return NULL;
+   view->data = view;
+   view->store = bs;
+   backlog_store_prefetch_cb_set(bs, _local_page_prefetched, view);
+   return view;
+}
+
+Eina_Bool
+backlog_view_local_sync(BacklogView *view)
+{
+   uint32_t first_id, count;
+   BacklogViewPage *head;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(view, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(view->store, EINA_FALSE);
+   view->stale = EINA_FALSE;
+   first_id = backlog_store_first_id(view->store);
+   count = backlog_store_count(view->store);
+   if ((first_id != view->store_first_id) || (count != view->store_count))
+     {
+        view->store_first_id = first_id;
+        view->store_count = count;
+        backlog_view_range_set(view, first_id, count);
+        /* a page sealed, or one went */
+        termpty_backlog_maintain_wake();
+     }
+   /* The head's entries go in with their cells, even while a rebuild
+    * keeps the view waiting: the newest row must be read right, to wrap it
+    * again on a resize. A head is never compressed. */
+   if (view->pages_count)
+     {
+        head = &view->pages[view->pages_count - 1];
+        if (!head->mapped)
+          _local_page_map(view, head->id);
+     }
+   return backlog_view_sync(view);
+}
+
+void
+backlog_view_local_saved(BacklogView *view)
+{
+   EINA_SAFETY_ON_NULL_RETURN(view);
+   view->stale = EINA_TRUE;
+}
+
+Eina_Bool
+backlog_view_entry_map(BacklogView *view, const Termsave *ts)
+{
+   BacklogViewPage *page;
+   uint32_t page_id = ts->page_id;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(view, EINA_FALSE);
+   if (!view->store || !ts->cells || (ts->cells != _blank_cells))
+     return EINA_TRUE;
+   page = backlog_view_page_find(view, page_id);
+   if (!page)
+     return EINA_FALSE;
+   /* A walk over the whole scrollback maps one page after the other: the
+    * last one mapped for a read, beyond the window, is let go of first. Its
+    * memory stays until the main loop runs again, for the reader that may
+    * still be looking at it. */
+   if (view->read_page && (view->read_page_id != page_id))
+     {
+        BacklogViewPage *read = backlog_view_page_find(view,
+                                                       view->read_page_id);
+
+        view->read_page = EINA_FALSE;
+        if (read && read->mapped && !_page_kept(view, read))
+          _page_release(view, read);
+     }
+   if (!page->mapped)
+     _local_page_map(view, page_id);
+   page = backlog_view_page_find(view, page_id);
+   if (!page || !page->mapped)
+     return EINA_FALSE;
+   if (!_page_kept(view, page))
+     {
+        view->read_page = EINA_TRUE;
+        view->read_page_id = page_id;
+     }
+   return EINA_TRUE;
+}
+
 BacklogView *
 backlog_view_new(Termpty *ty, const BacklogViewSource *src, void *data)
 {
@@ -814,8 +1145,12 @@ backlog_view_free(BacklogView *view)
      return;
    if (view->release_idler)
      ecore_idler_del(view->release_idler);
+   if (view->store)
+     backlog_store_prefetch_cb_set(view->store, NULL, NULL);
    while (view->pages_count)
      _page_forget_oldest(view);
+   if (view->ty->backlog_view == view)
+     view->ty->backlog_view = NULL;
    free(view->pages);
    free(view);
 }
@@ -1008,6 +1343,7 @@ tytest_backlog_view_sync(void)
    Termpty *ty = _test_pty_new(10, 2, 32);
    Test_Source src;
    BacklogView *view = _test_view_new(ty, &src);
+   int scroll;
 
    _pages_range_set(view, 0, 1);
    _test_page_attach(&view->pages[0], _test_page_new(0, 3, first_w, 'a'));
@@ -1046,13 +1382,16 @@ tytest_backlog_view_sync(void)
    assert(BACKLOG_ROW_GET(ty, 4)->cells[0].codepoint == 'c');
    assert(BACKLOG_ROW_GET(ty, 6)->cells[0].codepoint == 'a');
 
-   /* page 0 is evicted */
+   /* page 0 is evicted, under a terminal scrolled back to it */
+   scroll = termpty_backlog_length(ty);
    _pages_range_set(view, 1, 2);
    assert(view->pages_count == 2);
    assert(view->pushed_total == 3);
    assert(termpty_backlog_length(ty) == 3);
    assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'z');
    assert(BACKLOG_ROW_GET(ty, 4)->cells == NULL);
+   termpty_backscroll_adjust(ty, &scroll);
+   assert(scroll == 3);
 
    _test_view_free(view, ty);
    return 0;
@@ -1427,6 +1766,38 @@ tytest_backlog_view_head_shrink(void)
    assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'b');
    assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'a');
    assert(BACKLOG_ROW_GET(ty, 3)->cells == NULL);
+
+   _test_view_free(view, ty);
+   return 0;
+}
+
+/* Test: a head that gives back more entries than the ring still holds
+ * leaves the count of the entries held right: none, then those pushed
+ * again. */
+int
+tytest_backlog_view_retract_short(void)
+{
+   const uint32_t w[] = { 1, 1, 1, 1, 1 };
+   Termpty *ty = _test_pty_new(10, 2, 32);
+   Test_Source src;
+   BacklogView *view = _test_view_new(ty, &src);
+   TermSrvBacklogPage *head;
+
+   _pages_range_set(view, 0, 1);
+   head = _test_page_new(0, 5, w, 'a');
+   _test_page_attach(&view->pages[0], head);
+   assert(backlog_view_sync(view));
+   assert(view->pushed_total == 5);
+
+   /* the ring lost the 3 oldest, then the head goes down to 2 */
+   termpty_backlog_external_drop_oldest(ty, 3);
+   atomic_store(&head->num_entries, 2);
+   assert(backlog_view_sync(view));
+   assert(view->pages[0].pushed == 2);
+   assert(view->pushed_total == 2);
+   assert(termpty_backlog_length(ty) == 2);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'b');
+   assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'a');
 
    _test_view_free(view, ty);
    return 0;

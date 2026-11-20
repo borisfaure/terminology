@@ -11,6 +11,7 @@
 #include "backlog.h"
 #include "termsrv.h"
 #include "backlog_store.h"
+#include "backlog_view.h"
 #include "utf8.h"
 #include "simd/simd.h"
 #include "keyin.h"
@@ -1137,50 +1138,31 @@ _mark_autowrapped(Termcell *cells, ssize_t n)
 void
 termpty_text_save_top(Termpty *ty, Termcell *cells, ssize_t w_max)
 {
-   Termsave *ts;
-   Termcell *saved;
-   uint32_t saved_w, page_id;
+   BacklogStoreSaved saved;
    ssize_t w;
-   Eina_Bool extends;
 
-   if (!ty->backlog_store)
+   if (!ty->backlog_store || !ty->backlog_view)
      return;
 
    w = termpty_line_length(cells, w_max);
    if (w > 1)
      _mark_autowrapped(cells, w - 1);
-   ts = BACKLOG_ROW_GET(ty, 1);
-   extends = ts->cells && ts->w && ts->cells[ts->w - 1].att.autowrapped;
-   /* without a link table or a block, no cell holds a reference */
-   if (!backlog_store_append(ty->backlog_store, cells, w, extends,
+   /* the ring is only filled where it is read: the store knows the newest
+    * entry. Without a link table or a block, no cell holds a reference. */
+   if (!backlog_store_append(ty->backlog_store, cells, w,
+                             BACKLOG_STORE_EXTEND_WRAPPED,
                              (ty->hl.size != 0) ||
-                             (ty->block.blocks != NULL)))
+                             (ty->block.blocks != NULL),
+                             &saved))
      return;
-   saved = backlog_store_newest_get(ty->backlog_store, &saved_w, &page_id);
-   if (EINA_UNLIKELY(!saved))
-     return;
-
-   /* the store starts a new entry instead when backlog_store_pop() emptied
-    * the page of the one to extend */
-   if (extends && (saved == ts->cells))
-     {
-        int old_rows = termpty_backlog_entry_rows(ty, ts->w);
-
-        termpty_cells_refs_take(ty, cells, saved_w - ts->w);
-        ts->w = saved_w;
-        /* a beacon reset to the bottom does not count the entry yet */
-        if (ty->backlog_beacon.backlog_y >= 1)
-          ty->backlog_beacon.screen_y += termpty_backlog_entry_rows(ty, ts->w)
-                                       - old_rows;
-        if (ty->backlog_hook.func)
-          ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w, EINA_TRUE);
-        return;
-     }
-
-   termpty_cells_refs_take(ty, cells, saved_w);
-   termpty_backlog_push(ty, saved, saved_w, page_id);
+   termpty_cells_refs_take(ty, cells, saved.added);
+   backlog_view_local_saved(ty->backlog_view);
+   /* a page sealed may be compressed, even if nothing reads the ring */
+   if (saved.pages_changed)
+     termpty_backlog_maintain_wake();
    if (ty->backlog_hook.func)
-     ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w, EINA_FALSE);
+     ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w,
+                           saved.extended);
 }
 
 
@@ -1200,9 +1182,11 @@ termpty_row_length(Termpty *ty, int y)
 void
 termpty_backscroll_adjust(Termpty *ty, int *scroll)
 {
-   int backlog_y = ty->backlog_beacon.backlog_y;
-   int screen_y = ty->backlog_beacon.screen_y;
+   int backlog_y, screen_y;
 
+   backlog_view_local_follow(ty->backlog_view);
+   backlog_y = ty->backlog_beacon.backlog_y;
+   screen_y = ty->backlog_beacon.screen_y;
    if ((ty->backsize == 0) || (*scroll <= 0))
      {
         *scroll = 0;
@@ -1242,12 +1226,16 @@ static Termcell*
 _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
                                  const Termsave **tsp)
 {
-   int backlog_y = ty->backlog_beacon.backlog_y;
-   int screen_y = ty->backlog_beacon.screen_y;
+   int backlog_y, screen_y;
    Termsave *ts;
    int nb_lines;
    int first_loop = EINA_TRUE;
 
+   /* every reader of a backlog row comes here: the ring must hold what the
+    * store holds now, not entries of pages it evicted since */
+   backlog_view_local_follow(ty->backlog_view);
+   backlog_y = ty->backlog_beacon.backlog_y;
+   screen_y = ty->backlog_beacon.screen_y;
    requested_y = -requested_y;
 
    /* check if going from 0,0 is faster than using the beacon */
@@ -1280,6 +1268,9 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
           {
              /* found the line */
              int delta = screen_y - requested_y;
+
+             if (EINA_UNLIKELY(ty->backlog_view != NULL))
+               backlog_view_entry_map(ty->backlog_view, ts);
              *wret = ts->w - delta * ty->w;
              if (*wret > ty->w)
                *wret = ty->w;
@@ -1306,6 +1297,9 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
           {
              /* found the line */
              int delta = screen_y - requested_y;
+
+             if (EINA_UNLIKELY(ty->backlog_view != NULL))
+               backlog_view_entry_map(ty->backlog_view, ts);
              *wret = ts->w - delta * ty->w;
              if (*wret > ty->w)
                *wret = ty->w;
@@ -1335,7 +1329,6 @@ _termpty_cellrow_live_get(Termpty *ty, int y_requested, ssize_t *wret,
      }
    if (!ty->back)
      return NULL;
-
    return _termpty_cellrow_from_beacon_get(ty, y_requested, wret, tsp);
 }
 
@@ -1369,7 +1362,7 @@ termpty_cellrow_get_writeable(Termpty *ty, int y_requested, ssize_t *wret)
 
    if (!ts)
      return cells;
-   if (!ty->backlog_store)
+   if (!ty->backlog_store || !backlog_view_entry_map(ty->backlog_view, ts))
      return NULL;
    backlog_store_page_dirty(ty->backlog_store, ts->page_id);
    return cells;
@@ -1707,6 +1700,8 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
    if (ty->backlog_store)
      {
         Termsave *ts;
+
+        backlog_view_local_follow(ty->backlog_view);
         ts = BACKLOG_ROW_GET(ty, 1);
         if (ts->cells && ts->w && ts->cells[ts->w - 1].att.autowrapped)
           {
@@ -5354,6 +5349,7 @@ _ty_lines_get(Termpty *ty, Ty_Line *lines, int max)
    int y, n = 0, entries = 0;
    size_t len = 0;
 
+   termpty_backlog_follow(ty);
    while ((entries + 1 < (int)ty->backsize) &&
           BACKLOG_ROW_GET(ty, entries + 1)->cells)
      entries++;
@@ -5416,6 +5412,7 @@ _ty_backlog_pages_check(Termpty *ty)
    uint32_t first = backlog_store_first_id(ty->backlog_store);
    uint32_t count = backlog_store_count(ty->backlog_store);
    int y;
+   termpty_backlog_follow(ty);
 
    for (y = 1; (y < (int)ty->backsize) && BACKLOG_ROW_GET(ty, y)->cells; y++)
      {
@@ -5432,6 +5429,7 @@ _ty_backlog_rows_check(Termpty *ty)
 {
    ssize_t rows = 0;
    int y;
+   termpty_backlog_follow(ty);
 
    for (y = 1; (y < (int)ty->backsize) && BACKLOG_ROW_GET(ty, y)->cells; y++)
      rows += termpty_backlog_entry_rows(ty, BACKLOG_ROW_GET(ty, y)->w);
@@ -5577,6 +5575,7 @@ tytest_termpty_store_resize_no_dup(void)
    _ty_resize_lines_feed(&ty, 3);
    /* the first row of the long line is in the backlog, the rest on the
     * screen */
+   termpty_backlog_follow(&ty);
    assert(BACKLOG_ROW_GET((&ty), 1)->w == 80);
    _ty_resize_lines_check(&ty, 3);
    for (round = 0; round < 3; round++)
@@ -5593,6 +5592,7 @@ tytest_termpty_store_resize_no_dup(void)
         /* the pages stay 64 entries long, all the lines stay visible */
         termpty_backlog_size_set(&ty, 1000);
         _ty_resize_lines_feed(&ty, pre);
+        termpty_backlog_follow(t);
         newest = BACKLOG_ROW_GET(t, 1);
         older = BACKLOG_ROW_GET(t, 2);
         if (newest->cells && older->cells && (newest->w == 80) &&
@@ -5611,8 +5611,10 @@ tytest_termpty_store_resize_no_dup(void)
    _ty_test_init(&ty, 80, 8);
    _ty_resize_lines_feed(&ty, 127);
    assert(backlog_store_first_id(ty.backlog_store) == 1);
+   termpty_backlog_follow(&ty);
    assert(BACKLOG_ROW_GET((&ty), 1)->w == 80);
    termpty_resize(&ty, 120, 9);
+   termpty_backlog_follow(&ty);
    assert(BACKLOG_ROW_GET((&ty), 1)->w == strlen("pre126"));
    _ty_backlog_pages_check(&ty);
    _ty_test_shutdown(&ty);
@@ -5795,6 +5797,7 @@ tytest_backlog_hook_long_wrap(void)
    assert(count.new_entries == 1);
    assert(count.extensions == WRAPPED_ROWS - 1);
 
+   termpty_backlog_follow(ty);
    ts = BACKLOG_ROW_GET(ty, 1);
    assert(ts->w == 10 * WRAPPED_ROWS);
    assert(ts->cells[0].codepoint == 'a');
@@ -5808,6 +5811,7 @@ tytest_backlog_hook_long_wrap(void)
    termpty_text_save_top(ty, cells, 10);
    assert(count.new_entries == 2);
    assert(count.extensions == WRAPPED_ROWS - 1);
+   termpty_backlog_follow(ty);
    assert(BACKLOG_ROW_GET(ty, 2)->w == 10 * WRAPPED_ROWS);
 
    termpty_backlog_hook_set(ty, NULL, NULL);
@@ -5867,6 +5871,7 @@ tytest_backlog_hook_wrap_replay(void)
    {
       Termpty *ty = &dst;
       assert(termpty_backlog_length(&dst) == termpty_backlog_length(&src));
+      termpty_backlog_follow(ty);
       assert(BACKLOG_ROW_GET(ty, 1)->w == 0);
    }
 
@@ -6010,5 +6015,573 @@ tytest_paste_write(void)
    _ty_test_shutdown(&ty);
    return 0;
 }
+
+#if defined(BINARY_TYTEST)
+
+static Eina_Bool
+_ty_loop_quit_cb(void *data EINA_UNUSED)
+{
+   ecore_main_loop_quit();
+   return ECORE_CALLBACK_CANCEL;
+}
+
+/* Runs the main loop, idlers and thread ends included, for a while */
+static void
+_ty_loop_run(double seconds)
+{
+   ecore_timer_add(seconds, _ty_loop_quit_cb, NULL);
+   ecore_main_loop_begin();
+}
+
+/* Lets the view release what is out of its window, then compresses what
+ * it let go of, as if it had been idle long enough, and drops the pages
+ * rebuilt for reads. */
+static void
+_ty_backlog_settle(Termpty *ty)
+{
+   int i;
+
+   _ty_loop_run(0.01);
+   for (i = 0; i < 1000; i++)
+     {
+        if (!backlog_store_maintain(ty->backlog_store,
+                                    ecore_time_get() + 3600.0))
+          return;
+        _ty_loop_run(0.01);
+     }
+   assert(!"the store does not settle");
+}
+
+#define TY_PAD "-------------------------------------------------------------"
+
+/* Lines first to last, each its number then TY_PAD, so that their pages are
+ * worth compressing; the number of link_line in a hyperlink. */
+static void
+_ty_padded_feed(Termpty *ty, int first, int last, int link_line)
+{
+   char buf[128];
+   int i;
+
+   for (i = first; i <= last; i++)
+     {
+        if (i == link_line)
+          snprintf(buf, sizeof(buf), "\033]8;;http://line/%d\033\\%d"
+                   "\033]8;;\033\\" TY_PAD "\r\n", i, i);
+        else
+          snprintf(buf, sizeof(buf), "%d" TY_PAD "\r\n", i);
+        _ty_feed(ty, buf);
+     }
+}
+
+/* The number that backlog row y starts with */
+static int
+_ty_backlog_number(Termpty *ty, int y)
+{
+   return atoi(_ty_backlog_text(ty, y));
+}
+
+/* Every entry of the ring, its free slot too, points at memory that can be
+ * read: its cells, or the blank. */
+static void
+_ty_backlog_ring_readable(Termpty *ty)
+{
+   volatile Eina_Unicode sum = 0;
+   size_t y;
+   termpty_backlog_follow(ty);
+
+   for (y = 0; y < ty->backsize; y++)
+     {
+        const Termsave *ts = BACKLOG_ROW_GET(ty, y);
+
+        if (!ts->cells || !ts->w)
+          continue;
+        sum += ts->cells[0].codepoint + ts->cells[ts->w - 1].codepoint;
+     }
+   (void)sum;
+}
+
+/* The pages of the store that are compressed and not rebuilt */
+static int
+_ty_store_compressed_count(Termpty *ty)
+{
+   uint32_t first = backlog_store_first_id(ty->backlog_store);
+   uint32_t count = backlog_store_count(ty->backlog_store), i;
+   int n = 0;
+
+   for (i = 0; i < count; i++)
+     n += !backlog_store_page_ready(ty->backlog_store, first + i);
+   return n;
+}
+
+/* Test: the scrollback of a terminal reads back as its text once its pages
+ * are compressed and unmapped, through termpty_cellrow_get() and through a
+ * selection, and a page rebuilt for a read is compressed again once the
+ * reader moved on. */
+int
+tytest_backlog_view_local_compressed_read(void)
+{
+   struct ty_sb sb = { 0 };
+   Termio sd;
+   Termpty ty;
+   uint32_t first;
+   int len;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 10000);
+   /* the screen keeps the last 23 and the cursor row */
+   _ty_numbers_feed(&ty, 1, 10023, 0, 0);
+   len = termpty_backlog_length(&ty);
+   assert(len == 10000);
+   termpty_backlog_viewport_set(&ty, 0);
+   _ty_backlog_settle(&ty);
+   first = backlog_store_first_id(ty.backlog_store);
+   assert(backlog_store_count(ty.backlog_store) == 10);
+   assert(!backlog_store_page_ready(ty.backlog_store, first));
+   assert(!backlog_store_page_ready(ty.backlog_store, first + 4));
+   assert(_ty_store_compressed_count(&ty) == 10 - 3);
+   _ty_backlog_ring_readable(&ty);
+
+   assert(!strcmp(_ty_backlog_text(&ty, len), "1"));
+   assert(!strcmp(_ty_backlog_text(&ty, len - 4999), "5000"));
+   assert(!strcmp(_ty_backlog_text(&ty, len - 9998), "9999"));
+
+   memset(&sd, 0, sizeof(sd));
+   sd.pty = &ty;
+   sd.grid.w = ty.w;
+   sd.grid.h = ty.h;
+   termio_selection_get(&sd, 0, -len, ty.w - 1, -len + 2, &sb, EINA_TRUE);
+   assert(sb.buf && !strncmp(sb.buf, "1\n2\n3", 5));
+   ty_sb_free(&sb);
+   _ty_backlog_pages_check(&ty);
+   _ty_backlog_ring_readable(&ty);
+
+   /* the view still at the bottom, page 0 goes back to its blob */
+   assert(backlog_store_page_ready(ty.backlog_store, first));
+   _ty_backlog_settle(&ty);
+   assert(!backlog_store_page_ready(ty.backlog_store, first));
+   assert(_ty_store_compressed_count(&ty) == 10 - 3);
+   _ty_backlog_ring_readable(&ty);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: a hyperlink of an old line survives its page being compressed and
+ * rebuilt: the cells still carry its id. Writing to them, as highlighting
+ * the link does, makes the page raw again rather than keep a stale blob,
+ * and it is compressed again later. */
+int
+tytest_backlog_view_link_after_rebuild(void)
+{
+   const Termcell *cells;
+   Termcell *wcells;
+   const Term_Link *link;
+   Termpty ty;
+   uint32_t first;
+   ssize_t w = 0;
+   int len, y;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 2023, 10);
+   len = termpty_backlog_length(&ty);
+   assert(len == 2000);
+   termpty_backlog_viewport_set(&ty, 0);
+   _ty_backlog_settle(&ty);
+   first = backlog_store_first_id(ty.backlog_store);
+   assert(!backlog_store_page_ready(ty.backlog_store, first));
+
+   y = -(len - 10 + 1);
+   cells = termpty_cellrow_get(&ty, y, &w);
+   assert(cells && (cells[0].codepoint == '1') && cells[0].att.link_id);
+   link = &ty.hl.links[cells[0].att.link_id];
+   assert(link->url && !strcmp(link->url, "http://line/10"));
+   assert(link->refcount == 2);
+
+   wcells = termpty_cellrow_get_writeable(&ty, y, &w);
+   assert(wcells == cells);
+   wcells[0].att.bold = 1;
+   /* raw again: maintenance starts compressing it, where it would only
+    * have dropped the rebuilt copy of a compressed page */
+   termpty_backlog_viewport_set(&ty, 0);
+   _ty_loop_run(0.01);
+   backlog_store_maintain(ty.backlog_store, ecore_time_get() + 3600.0);
+   assert(backlog_store_page_ready(ty.backlog_store, first));
+   _ty_backlog_settle(&ty);
+   assert(!backlog_store_page_ready(ty.backlog_store, first));
+
+   cells = termpty_cellrow_get(&ty, y, &w);
+   assert(cells[0].att.bold && (&ty.hl.links[cells[0].att.link_id] == link));
+   assert(link->refcount == 2);
+   _ty_backlog_ring_readable(&ty);
+
+   /* the store gives its references back as it goes */
+   _ty_test_shutdown(&ty);
+   free(ty.hl.links);
+   return 0;
+}
+
+/* Test: taking the newest entry back from an empty head reopens the page
+ * before it, compressed, whether the view holds it or not: the ring then
+ * points into its new mapping, and never into one that is gone. */
+int
+tytest_backlog_view_local_pop_compressed(void)
+{
+   Termpty ty;
+   uint32_t first, prev;
+   int pass, len, i;
+
+   for (pass = 0; pass < 2; pass++)
+     {
+        _ty_test_init(&ty, 80, 24);
+        termpty_backlog_size_set(&ty, 0);
+        /* 64 entries a page, 5 pages */
+        termpty_backlog_size_set(&ty, 300);
+        _ty_padded_feed(&ty, 1, 4 * 64 + 1 + 23, 0);
+        first = backlog_store_first_id(ty.backlog_store);
+        assert(backlog_store_count(ty.backlog_store) == 5);
+        prev = first + 3;
+        len = termpty_backlog_length(&ty);
+        assert(len == 4 * 64 + 1);
+        /* at the top, the window lets go of the pages before the head */
+        termpty_backlog_viewport_set(&ty, len);
+        _ty_backlog_settle(&ty);
+        assert(!backlog_store_page_ready(ty.backlog_store, prev));
+        /* the view holds it rebuilt, or does not */
+        if (pass)
+          assert(_ty_backlog_number(&ty, 2) == 256);
+        _ty_backlog_ring_readable(&ty);
+
+        assert(termpty_backlog_pop(&ty));
+        assert(termpty_backlog_pop(&ty));
+        assert(termpty_backlog_length(&ty) == len - 2);
+        assert(_ty_backlog_number(&ty, 1) == 255);
+        _ty_backlog_ring_readable(&ty);
+        _ty_backlog_pages_check(&ty);
+
+        /* and the parked head takes the rows the screen lets go of next:
+         * 258 to 267 */
+        _ty_padded_feed(&ty, 1000, 1009, 0);
+        len = termpty_backlog_length(&ty);
+        assert(len == 255 + 10);
+        for (i = 1; i <= len; i++)
+          assert(_ty_backlog_number(&ty, i) ==
+                 ((i <= 10) ? 268 - i : 255 - (i - 11)));
+        termpty_backlog_viewport_set(&ty, 0);
+        _ty_backlog_settle(&ty);
+        _ty_backlog_ring_readable(&ty);
+        _ty_backlog_rows_check(&ty);
+        _ty_test_shutdown(&ty);
+     }
+   return 0;
+}
+
+/* Test: a full ring keeps the newest entries, one leaving it for each new
+ * one, rather than a page at a time; taking the newest back shows the last
+ * one that left again, as long as its page is still there, as a ring
+ * without a store did. */
+int
+tytest_backlog_view_local_slide(void)
+{
+   Termpty ty;
+   int i;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   /* a page of 64 entries, the ring holds 64 */
+   termpty_backlog_size_set(&ty, 64);
+   _ty_padded_feed(&ty, 1, 150 + 23, 0);
+   assert(termpty_backlog_length(&ty) == 64);
+   for (i = 1; i <= 64; i++)
+     assert(_ty_backlog_number(&ty, i) == 150 - i + 1);
+   _ty_backlog_pages_check(&ty);
+   _ty_backlog_ring_readable(&ty);
+
+   /* 87 left the ring last, its page is still in the store */
+   assert(termpty_backlog_pop(&ty));
+   assert(termpty_backlog_length(&ty) == 64);
+   assert(_ty_backlog_number(&ty, 1) == 149);
+   assert(_ty_backlog_number(&ty, 64) == 86);
+   assert(termpty_backlog_pop(&ty));
+   assert(termpty_backlog_length(&ty) == 63);
+   assert(_ty_backlog_number(&ty, 63) == 86);
+   _ty_backlog_rows_check(&ty);
+   _ty_backlog_ring_readable(&ty);
+
+   /* and fills up again in order */
+   _ty_padded_feed(&ty, 500, 509, 0);
+   assert(termpty_backlog_length(&ty) == 64);
+   assert(_ty_backlog_number(&ty, 10) == 151);
+   assert(_ty_backlog_number(&ty, 11) == 148);
+   assert(_ty_backlog_number(&ty, 64) == 95);
+   _ty_backlog_pages_check(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: a window that reaches compressed pages has them rebuilt on a
+ * thread, rather than on the next read. */
+int
+tytest_backlog_view_local_prefetch(void)
+{
+   BacklogView *view;
+   Termpty ty;
+   uint32_t first;
+   int len, i;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 2023, 0);
+   len = termpty_backlog_length(&ty);
+   termpty_backlog_viewport_set(&ty, 0);
+   _ty_backlog_settle(&ty);
+   first = backlog_store_first_id(ty.backlog_store);
+   view = ty.backlog_view;
+   assert(!backlog_store_page_ready(ty.backlog_store, first + 5));
+
+   /* the top of the viewport in page 7: read from it, page 6 is asked for
+    * and rebuilt ahead */
+   termpty_backlog_viewport_set(&ty, len - 7 * 128 - 10);
+   assert(view->anchor_id == first + 7);
+   assert(view->page_pending && (view->page_pending_id == first + 6));
+   assert(!backlog_view_page_find(view, first + 6)->mapped);
+   for (i = 0; i < 500 && view->page_pending; i++)
+     _ty_loop_run(0.01);
+   for (i = first + 5; i <= (int)first + 8; i++)
+     assert(backlog_view_page_find(view, i)->mapped);
+   assert(!backlog_view_page_find(view, first + 4)->mapped);
+   _ty_backlog_ring_readable(&ty);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: rows saved while a page is being rebuilt ahead, across the sealing
+ * of the head, a line wrapped over it included, are read back as they were
+ * written: the new head is followed at once, and the wrapped line stays one
+ * entry. */
+int
+tytest_backlog_view_local_seal_pending(void)
+{
+   char wrapped[128];
+   const Termsave *ts;
+   BacklogView *view;
+   Termpty ty;
+   uint32_t first;
+   int i, y;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 2023, 0);
+   termpty_backlog_viewport_set(&ty, 0);
+   _ty_backlog_settle(&ty);
+   first = backlog_store_first_id(ty.backlog_store);
+   view = ty.backlog_view;
+   termpty_backlog_viewport_set(&ty, termpty_backlog_length(&ty) - 7 * 128 -
+                                10);
+   assert(view->page_pending && (view->page_pending_id == first + 6));
+
+   /* the head holds 80 entries: the 23 lines of the screen and 24 more,
+    * then a line of two rows as its last entry, then the next ones open a
+    * new page */
+   assert(backlog_store_count(ty.backlog_store) == 16);
+   _ty_padded_feed(&ty, 3000, 3023, 0);
+   memset(wrapped, 'W', 100);
+   strcpy(wrapped + 100, "\r\n");
+   _ty_feed(&ty, wrapped);
+   _ty_padded_feed(&ty, 4000, 4029, 0);
+   assert(view->page_pending);
+   assert(backlog_store_count(ty.backlog_store) == 17);
+
+   /* 4000 to 4006 left the screen after it */
+   assert(_ty_backlog_number(&ty, 1) == 4006);
+   termpty_backlog_follow(&ty);
+   for (y = 1; y <= 8; y++)
+     {
+        ts = BACKLOG_ROW_GET((&ty), y);
+        assert(ts->cells && ts->cells[0].codepoint);
+     }
+   ts = BACKLOG_ROW_GET((&ty), 8);
+   assert((ts->w == 100) && (ts->cells[0].codepoint == 'W') &&
+          (ts->cells[99].codepoint == 'W'));
+   assert(ts->page_id == first + 15);
+   assert(BACKLOG_ROW_GET((&ty), 7)->page_id == first + 16);
+   assert(_ty_backlog_number(&ty, 10) == 3023);
+   for (i = 0; i < 500 && view->page_pending; i++)
+     _ty_loop_run(0.01);
+   _ty_backlog_rows_check(&ty);
+   _ty_backlog_ring_readable(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: a cell of the backlog read alone, as termio's hover does between a
+ * read from the pty and the next render, is read from what the store holds
+ * now: not from an entry of a page it evicted meanwhile, along with the
+ * link its cells name. */
+int
+tytest_backlog_view_cell_follow(void)
+{
+   const Term_Link *link;
+   const Termcell *cell;
+   uint16_t link_id;
+   ssize_t w = 0;
+   Termpty ty;
+   int len;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 64);
+   _ty_numbers_feed(&ty, 1, 10 + 23, 10, 0);
+   len = termpty_backlog_length(&ty);
+   cell = termpty_cell_get(&ty, -(len - 10 + 1), 0);
+   assert(cell && cell->att.link_id);
+   link_id = cell->att.link_id;
+   assert(termpty_cellrow_get(&ty, -1, &w));
+
+   /* nothing reads the ring while the page of line 10 goes */
+   _ty_numbers_feed(&ty, 34, 300, 0, 0);
+   link = &ty.hl.links[link_id];
+   assert(!link->url);
+   cell = termpty_cell_get(&ty, -1, 0);
+   assert(cell && !cell->att.link_id);
+   assert(cell[0].codepoint == '2' && cell[1].codepoint == '7' &&
+          cell[2].codepoint == '7');
+   _ty_backlog_pages_check(&ty);
+
+   _ty_test_shutdown(&ty);
+   free(ty.hl.links);
+   return 0;
+}
+
+/* Test: saving rows that seal pages starts the maintenance timer again,
+ * even while nothing reads the ring. */
+int
+tytest_backlog_maintain_wake(void)
+{
+   Termpty ty;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 64);
+   termpty_save_register(&ty);
+   termpty_backlog_maintain_set(EINA_TRUE);
+   assert(termpty_backlog_maintain_armed());
+   /* nothing to do: it stops */
+   _ty_loop_run(1.2);
+   assert(!termpty_backlog_maintain_armed());
+
+   _ty_padded_feed(&ty, 1, 200, 0);
+   assert(termpty_backlog_maintain_armed());
+
+   termpty_backlog_maintain_set(EINA_FALSE);
+   termpty_save_unregister(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: when the backlog shrinks under a terminal scrolled back, from
+ * either end or by a page leaving the store, termio's scroll offset is
+ * clamped by termpty_backscroll_adjust() to what is left. */
+int
+tytest_backlog_view_scroll_clamp(void)
+{
+   Termpty ty;
+   int scroll;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 100);
+   _ty_numbers_feed(&ty, 1, 100 + 23, 0, 0);
+   assert(termpty_backlog_length(&ty) == 100);
+   scroll = 100;
+   termpty_backscroll_adjust(&ty, &scroll);
+   assert(scroll == 100);
+
+   assert(termpty_backlog_pop(&ty));
+   termpty_backscroll_adjust(&ty, &scroll);
+   assert(scroll == 99);
+
+   /* 128 kept: the store evicts its oldest page of 64 */
+   termpty_backlog_size_set(&ty, 128);
+   _ty_numbers_feed(&ty, 200, 200 + 64 + 40, 0, 0);
+   scroll = 1000;
+   termpty_backscroll_adjust(&ty, &scroll);
+   assert(scroll == termpty_backlog_length(&ty));
+   assert(scroll <= 128);
+   termpty_backlog_size_set(&ty, 64);
+   scroll = 1000;
+   termpty_backscroll_adjust(&ty, &scroll);
+   assert(scroll == 64);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+#if defined(__linux__)
+static int
+_ty_fd_count(void)
+{
+   Eina_Iterator *it = eina_file_ls("/proc/self/fd");
+   const char *name;
+   int n = 0;
+
+   assert(it);
+   EINA_ITERATOR_FOREACH(it, name)
+     {
+        n++;
+        eina_stringshare_del(name);
+     }
+   eina_iterator_free(it);
+   return n;
+}
+#endif
+
+/* Test: many terminals with a long scrollback hold no descriptor for it,
+ * and compressing it gives back at least half of what it takes. */
+int
+tytest_backlog_store_anon_no_fd(void)
+{
+#if defined(__linux__)
+   const int count = 50;
+   Termpty *tys = calloc(count, sizeof(Termpty));
+   size_t raw = 0, settled = 0;
+   int fds, i;
+
+   assert(tys);
+   eina_init();
+   ecore_init();
+   fds = _ty_fd_count();
+   for (i = 0; i < count; i++)
+     {
+        _ty_test_init(&tys[i], 80, 24);
+        termpty_backlog_size_set(&tys[i], 0);
+        termpty_backlog_size_set(&tys[i], 10000);
+        _ty_numbers_feed(&tys[i], 1, 10023, 0, 0);
+        termpty_backlog_viewport_set(&tys[i], 0);
+        raw += backlog_store_memory_get(tys[i].backlog_store);
+     }
+   assert(_ty_fd_count() == fds);
+   for (i = 0; i < count; i++)
+     {
+        _ty_backlog_settle(&tys[i]);
+        settled += backlog_store_memory_get(tys[i].backlog_store);
+     }
+   assert(_ty_fd_count() == fds);
+   assert(settled * 2 <= raw);
+   for (i = 0; i < count; i++)
+     _ty_test_shutdown(&tys[i]);
+   free(tys);
+   ecore_shutdown();
+   eina_shutdown();
+#endif
+   return 0;
+}
+
+#endif /* BINARY_TYTEST */
 
 #endif /* BINARY_TYFUZZ || BINARY_TYTEST */

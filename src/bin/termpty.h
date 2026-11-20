@@ -243,6 +243,9 @@ struct tag_Termpty
     * without a store, such as the shadow pty of a tymux client, holds
     * the entries termpty_backlog_external_*() put in its ring. */
    struct tag_BacklogStore *backlog_store;
+   /* the window of mapped pages that the entries point into: owned with
+    * the store, set by the client of a tymux session otherwise */
+   struct tag_BacklogView *backlog_view;
    Termsave *back;
    size_t backsize, backpos;
    /* the scrollback asked for, in lines, which the store rounds up */
@@ -436,7 +439,13 @@ void       termpty_config_update(Termpty *ty, Config *config);
 /* the application rewrote the palette; invalidates the truecolour cache */
 void       termpty_palette_changed(Termpty *ty);
 
+/* The cells of row y, negative in the backlog. A backlog row of a pty with
+ * a store is read from its page, mapped for it if it was not: the cells are
+ * valid until the main loop runs again. */
 const Termcell *termpty_cellrow_get(Termpty *ty, int y, ssize_t *wret);
+/* The same, to be written to. The writer must not change the link_id of
+ * backlog cells: the store counts the references of its pages from the
+ * ids it was given. */
 Termcell       *termpty_cellrow_get_writeable(Termpty *ty, int y, ssize_t *wret);
 Termcell       *termpty_cell_get(Termpty *ty, int y_requested, int x_requested);
 ssize_t         termpty_row_length(Termpty *ty, int y);

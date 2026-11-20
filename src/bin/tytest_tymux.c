@@ -314,7 +314,7 @@ _backlog_entry_show(Termpty *ty, int backlog_y)
         scroll += (w == 0) ? 1 : DIV_ROUND_UP(w, ty->w);
      }
    termpty_backscroll_adjust(ty, &scroll);
-   termtymux_viewport_set(ts, scroll);
+   termpty_backlog_viewport_set(ts->shadow_pty, scroll);
    wait.ts = ts;
    wait.page_id = ts->view->pages[i].id;
    tytest_tymux_wait(_page_mapped_done, &wait, 5.0);
@@ -1089,7 +1089,7 @@ _live_window_body(void)
 
    assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
    /* as termio does from its first render on */
-   termtymux_viewport_set(ts, 0);
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
    termtymux_resize(ts, 80, SCREEN_ROWS);
    assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
    assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
@@ -1099,13 +1099,13 @@ _live_window_body(void)
 
    /* 20000 lines went past a scrollback of 10000 */
    assert(ts->view->pages[0].id > 0);
-   termtymux_viewport_set(ts, termpty_backlog_length(ty));
+   termpty_backlog_viewport_set(ts->shadow_pty, termpty_backlog_length(ty));
    assert(tytest_tymux_wait(_window_oldest_done, ty, 10.0));
    oldest = _backlog_number(ty, _backlog_entries(ty));
    assert(_daemon_oldest_number(&first_page_id) == oldest);
    assert(ts->view->pages[0].id == first_page_id);
 
-   termtymux_viewport_set(ts, 0);
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
    assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
 
    expected.ts = ts;
@@ -1154,7 +1154,7 @@ _live_compress_body(void)
    Compress_Wait wait;
 
    assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
-   termtymux_viewport_set(ts, 0);
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
    termtymux_resize(ts, 80, SCREEN_ROWS);
    assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
    assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
@@ -1165,14 +1165,14 @@ _live_compress_body(void)
     * some must have been let go of once the window settled at the bottom */
    assert(ts->view->pages_count >
           BACKLOG_KEEP_BEHIND + BACKLOG_RELEASE_HYSTERESIS);
-   termtymux_viewport_set(ts, 0);
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
    assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
 
    wait.ts = ts;
    assert(tytest_tymux_wait(_compress_memfds_done, &wait, 30.0));
    assert(_client_pages_mapped(ts) < (int)ts->view->pages_count);
 
-   termtymux_viewport_set(ts, termpty_backlog_length(ty));
+   termpty_backlog_viewport_set(ts->shadow_pty, termpty_backlog_length(ty));
    assert(_backlog_run_padded(ty, SEQ_CHECKED, COMPRESS_PAD) == SEQ_CHECKED);
    assert(tytest_tymux_daemon_memfds(ts, "ty-export-") > 0);
 

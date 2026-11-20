@@ -3,9 +3,14 @@
 #include "termpty.h"
 #include "termsrv.h"
 #include "backlog_store.h"
+#include "backlog_view.h"
 #include "backlog.h"
 
+#define BACKLOG_MAINTAIN_SECONDS 1.0
+
 static Eina_List *ptys = NULL;
+static Ecore_Timer *_maintain_timer = NULL;
+static Eina_Bool _maintain_enabled = EINA_FALSE;
 
 int64_t
 termpty_backlog_memory_get(void)
@@ -20,6 +25,69 @@ termpty_backlog_memory_get(void)
           bytes += backlog_store_memory_get(ty->backlog_store);
      }
    return bytes;
+}
+
+static Eina_Bool
+_maintain_cb(void *data EINA_UNUSED)
+{
+   double now = ecore_time_get();
+   Eina_Bool pending = EINA_FALSE;
+   const Eina_List *l;
+   Termpty *ty;
+
+   EINA_LIST_FOREACH(ptys, l, ty)
+     {
+        if (ty->backlog_store)
+          pending |= backlog_store_maintain(ty->backlog_store, now);
+     }
+   if (pending)
+     return ECORE_CALLBACK_RENEW;
+   _maintain_timer = NULL;
+   return ECORE_CALLBACK_CANCEL;
+}
+
+void
+termpty_backlog_maintain_wake(void)
+{
+   if (_maintain_enabled && !_maintain_timer)
+     _maintain_timer = ecore_timer_add(BACKLOG_MAINTAIN_SECONDS,
+                                       _maintain_cb, NULL);
+}
+
+void
+termpty_backlog_maintain_set(Eina_Bool enabled)
+{
+   _maintain_enabled = enabled;
+   if (enabled)
+     termpty_backlog_maintain_wake();
+   else if (_maintain_timer)
+     {
+        ecore_timer_del(_maintain_timer);
+        _maintain_timer = NULL;
+     }
+}
+
+#if defined(BINARY_TYTEST)
+Eina_Bool
+termpty_backlog_maintain_armed(void)
+{
+   return _maintain_timer != NULL;
+}
+#endif
+
+void
+termpty_backlog_viewport_set(Termpty *ty, int scroll)
+{
+   if (!ty->backlog_view)
+     return;
+   backlog_view_local_follow(ty->backlog_view);
+   backlog_view_viewport_set(ty->backlog_view, scroll);
+}
+
+void
+termpty_backlog_follow(Termpty *ty)
+{
+   backlog_view_local_follow(ty->backlog_view);
 }
 
 void
@@ -58,6 +126,9 @@ termpty_backlog_free(Termpty *ty)
 {
    if (!ty)
      return;
+   /* the view holds pages of the store */
+   if (ty->backlog_store)
+     backlog_view_free(ty->backlog_view);
    backlog_store_free(ty->backlog_store);
    ty->backlog_store = NULL;
    free(ty->back);
@@ -82,9 +153,11 @@ termpty_clear_backlog(Termpty *ty)
 ssize_t
 termpty_backlog_length(Termpty *ty)
 {
-   int backlog_y = ty->backlog_beacon.backlog_y;
-   int screen_y = ty->backlog_beacon.screen_y;
+   int backlog_y, screen_y;
 
+   backlog_view_local_follow(ty->backlog_view);
+   backlog_y = ty->backlog_beacon.backlog_y;
+   screen_y = ty->backlog_beacon.screen_y;
    if (!ty->backsize)
      return 0;
 
@@ -128,30 +201,17 @@ termpty_backlog_push(Termpty *ty, Termcell *cells, ssize_t w,
 Eina_Bool
 termpty_backlog_pop(Termpty *ty)
 {
-   Termsave *ts;
-
-   if (!ty->backlog_store || !backlog_store_pop(ty->backlog_store))
+   if (!ty->backlog_view || !ty->backlog_store)
      return EINA_FALSE;
-   ts = BACKLOG_ROW_GET(ty, 1);
-   ts->cells = NULL;
-   ts->w = 0;
-   /* Once the ring is full, its free slot still holds the entry before the
-    * oldest one, which going back one slot shows again: not if the store
-    * evicted its page already. */
-   ts = BACKLOG_ROW_GET(ty, 0);
-   if (ts->cells &&
-       (ts->page_id < backlog_store_first_id(ty->backlog_store)))
-     {
-        ts->cells = NULL;
-        ts->w = 0;
-     }
-   ty->backpos = (ty->backpos + ty->backsize - 1) % ty->backsize;
-   _backlog_beacon_reset(ty);
+   backlog_view_local_follow(ty->backlog_view);
+   if (!backlog_store_pop(ty->backlog_store))
+     return EINA_FALSE;
+   backlog_view_local_sync(ty->backlog_view);
    return EINA_TRUE;
 }
 
 /* A ring of backsize slots, keeping the newest entries of the current one,
- * in order. */
+ * in order, for a pty without a store. */
 static Eina_Bool
 _ring_resize(Termpty *ty, size_t backsize)
 {
@@ -177,6 +237,28 @@ _ring_resize(Termpty *ty, size_t backsize)
      }
    free(old_back);
    _backlog_beacon_reset(ty);
+   return EINA_TRUE;
+}
+
+/* A new ring of backsize slots, filled again from the store by a new view
+ * with the newest entries. */
+static Eina_Bool
+_ring_view_new(Termpty *ty, size_t backsize)
+{
+   Termsave *back = calloc(backsize, sizeof(Termsave));
+
+   if (!back)
+     return EINA_FALSE;
+   backlog_view_free(ty->backlog_view);
+   free(ty->back);
+   ty->back = back;
+   ty->backsize = backsize;
+   ty->backpos = 0;
+   _backlog_beacon_reset(ty);
+   ty->backlog_view = backlog_view_local_new(ty, ty->backlog_store);
+   if (!ty->backlog_view)
+     return EINA_FALSE;
+   backlog_view_local_sync(ty->backlog_view);
    return EINA_TRUE;
 }
 
@@ -222,7 +304,7 @@ termpty_backlog_size_set(Termpty *ty, size_t size)
    /* The ring holds max_entries lines: the store keeps at least as many,
     * so no ring entry ever points into a page it evicted. */
    geo = backlog_store_geometry(ty->backlog_store);
-   if (!_ring_resize(ty, (size_t)geo->max_entries + 1))
+   if (!_ring_view_new(ty, (size_t)geo->max_entries + 1))
      {
         ERR("cannot allocate a backlog of %u lines", geo->max_entries);
         termpty_backlog_free(ty);

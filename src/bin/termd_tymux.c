@@ -316,8 +316,9 @@ _cb_pty_backlog(void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_
 
    if (!cells)
      return;
-   if (!backlog_store_append(td->backlog, cells, w, extends,
-                             ty->hl.size != 0) &&
+   if (!backlog_store_append(td->backlog, cells, w,
+                             extends ? BACKLOG_STORE_EXTEND : BACKLOG_STORE_NEW,
+                             ty->hl.size != 0, NULL) &&
        !td->backlog_append_failed)
      {
         ERR("cannot store the backlog in pages");

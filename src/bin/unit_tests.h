@@ -155,6 +155,17 @@ int tytest_backlog_view_map_head(void);
 int tytest_backlog_view_release(void);
 int tytest_backlog_view_anchor(void);
 int tytest_backlog_view_head_shrink(void);
+int tytest_backlog_view_retract_short(void);
+int tytest_backlog_view_local_slide(void);
+int tytest_backlog_view_local_compressed_read(void);
+int tytest_backlog_view_link_after_rebuild(void);
+int tytest_backlog_view_local_pop_compressed(void);
+int tytest_backlog_view_local_prefetch(void);
+int tytest_backlog_view_local_seal_pending(void);
+int tytest_backlog_view_cell_follow(void);
+int tytest_backlog_maintain_wake(void);
+int tytest_backlog_view_scroll_clamp(void);
+int tytest_backlog_store_anon_no_fd(void);
 int tytest_backlog_compress(void);
 #if defined(HAVE_TYMUX)
 int tytest_termsrv_name(void);

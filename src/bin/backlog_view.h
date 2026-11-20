@@ -33,6 +33,9 @@ typedef struct
                                                 * not the header's */
    uint32_t                 *widths;     /* final widths, or NULL if unknown */
    uint32_t                  num_widths;
+   uint32_t                  dropped;    /* entries that left the ring from
+                                          * its old end, before those the
+                                          * pty holds */
    uint32_t                  pushed;     /* entries the pty holds */
    uint32_t                  last_w;     /* width the last of them was given */
    uint32_t                  generation; /* of the mapping, when they were
@@ -51,11 +54,21 @@ struct tag_BacklogView
    Termpty                *ty;
    BacklogViewSource       src;
    void                   *data;
+   /* an in-process store the view is its own source of, or NULL */
+   struct tag_BacklogStore *store;
+   uint32_t                store_first_id; /* the range last followed */
+   uint32_t                store_count;
+   Eina_Bool               stale; /* rows were saved since it synced */
+   /* mapped only for a read, outside of the window */
+   uint32_t                read_page_id;
+   Eina_Bool               read_page;
    BacklogViewPage        *pages;       /* consecutive ids, oldest first */
    unsigned int            pages_count;
    unsigned int            pages_cap;
    uint32_t                pages_next_id; /* the id after the newest page */
    uint32_t                pushed_total;  /* sum of the pages' pushed */
+   unsigned int            settled;       /* the pages before are left
+                                           * alone by syncs */
    uint32_t                page_pending_id;
    Eina_Bool               page_pending;  /* a page request waits */
    Eina_Bool               map_pending;   /* a map request waits */
@@ -73,6 +86,41 @@ struct tag_BacklogView
  * pages of src. ty must outlive the view. Returns NULL on failure. */
 BacklogView *backlog_view_new(Termpty *ty, const BacklogViewSource *src,
                               void *data);
+
+/* A view filling the backlog of ty from bs, an in-process store that ty
+ * owns, as ty->backlog_view. The entries of a full ring leave it one by one
+ * from its old end, as they do in a ring without a store, rather than page
+ * by page. ty and bs must outlive the view. Returns NULL on failure. */
+BacklogView *backlog_view_local_new(Termpty *ty, struct tag_BacklogStore *bs);
+
+/* Follow the store of a view made by backlog_view_local_new() once rows
+ * were saved in it or taken back. Returns whether the backlog of the pty
+ * changed. */
+Eina_Bool backlog_view_local_sync(BacklogView *view);
+
+/* A row was saved into the store, or the newest entry taken back: the
+ * ring follows at the next backlog_view_local_follow(). */
+void backlog_view_local_saved(BacklogView *view);
+
+/* Bring the ring of a view made by backlog_view_local_new() up to date,
+ * if a row was saved since: every reader of the ring calls it first. */
+static inline void
+backlog_view_local_follow(BacklogView *view)
+{
+   if (view && EINA_UNLIKELY(view->stale))
+     backlog_view_local_sync(view);
+}
+
+/* Make sure that the entry ts of the pty of a view made by
+ * backlog_view_local_new() points at its cells rather than at the blank,
+ * mapping its page if it is not, rebuilt if it was compressed. This only
+ * points entries at cells: it does not sync, so it may be called in the
+ * middle of a walk over the ring. Of the pages it maps beyond the window,
+ * only the last one stays held; a walk over the whole scrollback thus
+ * rebuilds every compressed page in turn, and the store keeps each rebuilt
+ * copy for 60 s once let go of. Returns EINA_FALSE if the page could not be
+ * mapped. */
+Eina_Bool backlog_view_entry_map(BacklogView *view, const Termsave *ts);
 
 /* Lets go of every page and drops the entries of ty that point at them. */
 void backlog_view_free(BacklogView *view);

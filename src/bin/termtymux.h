@@ -70,12 +70,6 @@ Eina_Bool termtymux_frame_apply(Termpty *ty, const TermSrvFrame *frame,
 int termtymux_frame_read(const TermSrvShmHeader *shm, TermSrvFrame *frame,
                          TermSrvCell **cells, size_t *capacity);
 
-/* Tells ts how far back, in rows, the terminal is scrolled, after
- * termpty_backscroll_adjust() clamped it. ts maps the backlog pages around
- * what is shown, asking for those it does not have, and releases the
- * others from an idler. */
-void termtymux_viewport_set(TermTymux *ts, int scroll);
-
 /* Mirror the input encoding modes carried by a NOTIFY onto ty, so that
  * keys and mouse events termio encodes locally match what the
  * application running in the tymux session requested. */

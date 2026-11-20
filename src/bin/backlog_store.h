@@ -42,14 +42,35 @@ BacklogStore *backlog_store_new(const char *name, BacklogStoreBacking backing,
  * backlog_store_page_get() returned are invalid from then on. */
 void backlog_store_free(BacklogStore *bs);
 
-/* Store a row of w cells that left the screen. If extends, the row
- * continues the last entry (clamped to TERMSRV_BACKLOG_ENTRY_MAX_CELLS),
- * otherwise it starts a new one. refs tells whether the cells may hold
- * hyperlink ids or blocks, which the store then counts: without, they are
- * not looked at, and must hold none. Returns EINA_FALSE if the row could
- * not be stored. */
+/* What backlog_store_append() did with a row */
+typedef struct
+{
+   Termcell *cells;        /* the newest entry, in the head */
+   uint32_t  w;            /* its width */
+   uint32_t  added;        /* the cells of the row it took */
+   Eina_Bool extended;     /* the row grew the newest entry */
+   Eina_Bool pages_changed; /* a page was added or evicted */
+} BacklogStoreSaved;
+
+/* Whether a row starts a new entry or continues the newest one */
+typedef enum
+{
+   BACKLOG_STORE_NEW = 0,
+   BACKLOG_STORE_EXTEND = 1,
+   /* if the last cell of the newest entry wraps onto the next row */
+   BACKLOG_STORE_EXTEND_WRAPPED = 2
+} BacklogStoreJoin;
+
+/* Store a row of w cells that left the screen. The row continues the last
+ * entry as join says (clamped to TERMSRV_BACKLOG_ENTRY_MAX_CELLS), or
+ * starts a new one: it does when backlog_store_pop() emptied the head.
+ * refs tells whether the cells may hold hyperlink ids or blocks, which the
+ * store then counts: without, they are not looked at, and must hold none.
+ * What was done is told in *saved, unless it is NULL. Returns EINA_FALSE if
+ * the row could not be stored. */
 Eina_Bool backlog_store_append(BacklogStore *bs, const Termcell *cells,
-                               ssize_t w, Eina_Bool extends, Eina_Bool refs);
+                               ssize_t w, BacklogStoreJoin join,
+                               Eina_Bool refs, BacklogStoreSaved *saved);
 
 /* The geometry the store keeps its pages in. */
 const BacklogStoreGeometry *backlog_store_geometry(const BacklogStore *bs);
@@ -130,6 +151,21 @@ const TermSrvBacklogPage *backlog_store_page_get(BacklogStore *bs,
 /* Whether page_id is held, whatever state it is in. */
 Eina_Bool backlog_store_page_exists(BacklogStore *bs, uint32_t page_id);
 
+/* Whether backlog_store_page_get() would return page_id without rebuilding
+ * it: it exists and is not compressed, or was rebuilt already. */
+Eina_Bool backlog_store_page_ready(BacklogStore *bs, uint32_t page_id);
+
+/* Start rebuilding the compressed page_id of an ANON store on a thread, for
+ * backlog_store_page_get() to find it rebuilt, and call the callback set
+ * with backlog_store_prefetch_cb_set() on the main loop once that is done,
+ * or failed: the page may have been evicted meanwhile. Returns EINA_FALSE,
+ * and nothing will be called, if the page needs no rebuild or the job could
+ * not be made. The callback may be called before this returns. */
+Eina_Bool backlog_store_page_prefetch(BacklogStore *bs, uint32_t page_id);
+void backlog_store_prefetch_cb_set(BacklogStore *bs,
+                                   void (*cb)(void *data, uint32_t page_id),
+                                   void *data);
+
 /* Count a client holding page_id, or one letting go of it. Holds do not
  * keep a page from being evicted: an evicted page is gone from the store,
  * but its mappings are only released with its last hold, which must still
@@ -143,8 +179,9 @@ void backlog_store_release(BacklogStore *bs, uint32_t page_id);
  * a client asks for while it is compressed stays as it is. Drops the
  * rebuilt pages that were not used for 60 seconds. A job still running
  * when the store is freed is left to finish by itself. The main loop must
- * run for the jobs to complete. */
-void backlog_store_maintain(BacklogStore *bs, double now);
+ * run for the jobs to complete. Returns whether a later call has work left
+ * to do, as long as no page is released, sealed or written to meanwhile. */
+Eina_Bool backlog_store_maintain(BacklogStore *bs, double now);
 
 /* Write a TSRV_MSG_BACKLOG_MAP payload into buf for the pages in
  * [first, first + count): the TermSrvMsgBacklogMapReq echo of the range

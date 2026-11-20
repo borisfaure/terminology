@@ -200,6 +200,17 @@ static struct {
        { "backlog_view_release", tytest_backlog_view_release},
        { "backlog_view_anchor", tytest_backlog_view_anchor},
        { "backlog_view_head_shrink", tytest_backlog_view_head_shrink},
+       { "backlog_view_retract_short", tytest_backlog_view_retract_short},
+       { "backlog_view_local_slide", tytest_backlog_view_local_slide},
+       { "backlog_view_local_compressed_read", tytest_backlog_view_local_compressed_read},
+       { "backlog_view_link_after_rebuild", tytest_backlog_view_link_after_rebuild},
+       { "backlog_view_local_pop_compressed", tytest_backlog_view_local_pop_compressed},
+       { "backlog_view_local_prefetch", tytest_backlog_view_local_prefetch},
+       { "backlog_view_local_seal_pending", tytest_backlog_view_local_seal_pending},
+       { "backlog_view_cell_follow", tytest_backlog_view_cell_follow},
+       { "backlog_maintain_wake", tytest_backlog_maintain_wake},
+       { "backlog_view_scroll_clamp", tytest_backlog_view_scroll_clamp},
+       { "backlog_store_anon_no_fd", tytest_backlog_store_anon_no_fd},
        { "backlog_compress", tytest_backlog_compress},
 #if defined(HAVE_TYMUX)
        { "termsrv_name", tytest_termsrv_name},
@@ -674,6 +685,8 @@ static void
 _termpty_to_termpty_tests(Termpty *ty, Termpty_Tests *tt)
 {
    memset(tt, '\0', sizeof(*tt));
+   /* what the ring is once a reader gets to it */
+   termpty_backlog_follow(ty);
    /* the scrollback asked for: the ring is sized from the store's pages */
    tt->backsize = ty->backlog_scrollback;
    tt->backpos = ty->backpos;

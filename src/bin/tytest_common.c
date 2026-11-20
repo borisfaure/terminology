@@ -742,15 +742,6 @@ termio_is_in_focused_view(const Evas_Object *obj EINA_UNUSED)
    return EINA_TRUE;
 }
 
-#if defined(HAVE_TYMUX) && !defined(BINARY_TYTEST)
-/* tytest links termtymux.c, the other tools only termiointernals.c, which
- * never has a tymux session there */
-void
-termtymux_viewport_set(TermTymux *ts EINA_UNUSED, int scroll EINA_UNUSED)
-{
-}
-#endif
-
 #if defined(BINARY_TYTEST)
 static Eina_Strbuf *_notifications = NULL;
 #endif

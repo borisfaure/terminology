@@ -251,7 +251,6 @@ _backlog_range_set(TermTymux *ts, uint32_t first_id, uint32_t count)
    backlog_view_range_set(ts->view, first_id, count);
 }
 #define PAGE_HEADER_SIZE_MAX (1u << 20)
-#define PAGE_HEADER_ALIGN    4096u
 
 /* Whether hdr, read from the first bytes of a memfd of file_size bytes, is
  * the header of backlog page id that the cells can be trusted to follow. */
@@ -266,10 +265,11 @@ _page_header_valid(const TermSrvBacklogPage *hdr, uint32_t id,
    if (hdr->entries_per_page < TERMSRV_BACKLOG_ENTRIES_MIN ||
        hdr->entries_per_page > TERMSRV_BACKLOG_ENTRIES_MAX)
      return EINA_FALSE;
-   if (hdr->header_size % PAGE_HEADER_ALIGN ||
+   if (hdr->header_size % TERMSRV_BACKLOG_HEADER_ALIGN ||
        hdr->header_size > PAGE_HEADER_SIZE_MAX ||
-       hdr->header_size < termsrv_backlog_header_size(hdr->entries_per_page,
-                                                       PAGE_HEADER_ALIGN))
+       hdr->header_size <
+       termsrv_backlog_header_size(hdr->entries_per_page,
+                                   TERMSRV_BACKLOG_HEADER_ALIGN))
      return EINA_FALSE;
    return file_size == termsrv_backlog_page_size(hdr->header_size);
 }
@@ -344,13 +344,6 @@ _map_received(TermTymux *ts, const void *payload, uint32_t size)
    backlog_view_map_set(ts->view, payload, size);
    if (backlog_view_sync(ts->view) && ty->cb.change.func)
      ty->cb.change.func(ty->cb.change.data);
-}
-
-void
-termtymux_viewport_set(TermTymux *ts, int scroll)
-{
-   EINA_SAFETY_ON_NULL_RETURN(ts);
-   backlog_view_viewport_set(ts->view, scroll);
 }
 
 /* ── wire protocol client ───────────────────────────────────────────── */
@@ -713,6 +706,7 @@ termtymux_new(const char *name, int cols, int rows, Config *config,
    ts->sock_fd = sock;
    ts->shm = shm;
    ts->shadow_pty = ty;
+   ty->backlog_view = ts->view;
    ts->shell_pid = (attached.shell_pid > 0) ? (pid_t)attached.shell_pid : -1;
 
    termpty_write_hook_set(ty, _write_hook, ts);
