@@ -1,17 +1,29 @@
 #ifndef TERMINOLOGY_BACKLOG_STORE_H_
 #define TERMINOLOGY_BACKLOG_STORE_H_ 1
 
-/* The scrollback of a tymuxd session, kept once in memfd pages that its
- * clients map read-only (see TermSrvBacklogPage in termsrv.h). Pages are
- * identified by an id that only grows; the last page is the head, the only
- * one still written to. Include termpty.h and termsrv.h first. */
+/* A scrollback kept in pages of logical lines (see TermSrvBacklogPage in
+ * termsrv.h), whose idle pages are compressed. Pages are identified by an
+ * id that only grows; the last page is the head, the only one still
+ * written to. Include termpty.h and termsrv.h first. */
 typedef struct tag_BacklogStore BacklogStore;
 
-/* A store whose memfds are named "ty-backlog-<name>-<id>", that evicts its
- * oldest pages once the others still hold max_entries entries. Returns NULL
- * on failure. */
-BacklogStore *backlog_store_new(const char *name, uint32_t max_entries);
+typedef enum
+{
+   /* pages in anonymous memory, for a store read in-process: it holds no
+    * file descriptor, and builds on every system */
+   BACKLOG_STORE_ANON,
+   /* pages in memfds, that tymuxd hands to its clients; Linux only */
+   BACKLOG_STORE_MEMFD
+} BacklogStoreBacking;
 
+/* A store that evicts its oldest pages once the others still hold
+ * max_entries entries. The memfds of a MEMFD store are named
+ * "ty-backlog-<name>-<id>". Returns NULL on failure. */
+BacklogStore *backlog_store_new(const char *name, BacklogStoreBacking backing,
+                                uint32_t max_entries);
+
+/* Frees the store, along with the pages still held: the mappings that
+ * backlog_store_page_get() returned are invalid from then on. */
 void backlog_store_free(BacklogStore *bs);
 
 /* Store a row of w cells that left the screen. If extends, the row
@@ -29,14 +41,25 @@ uint32_t backlog_store_count(const BacklogStore *bs);
  * do not use it past the next call into the store, which may close it. A
  * compressed page is rebuilt into a new memfd, named "ty-export-", and a
  * client that was sent a duplicate keeps it. Returns -1 for an unknown or
- * evicted page, or if the rebuild fails. */
+ * evicted page, if the rebuild fails, or for an ANON store. */
 int backlog_store_page_fd(BacklogStore *bs, uint32_t page_id);
+
+/* The mapping of page_id. A compressed page is rebuilt first, into
+ * anonymous memory or into the memfd that backlog_store_page_fd() returns.
+ * Hold the page to keep the mapping valid: it then stays valid, even once
+ * the page is evicted, until the last backlog_store_release() of the page
+ * or backlog_store_free(). Returns NULL for an unknown or evicted page, or
+ * if the rebuild fails. */
+const TermSrvBacklogPage *backlog_store_page_get(BacklogStore *bs,
+                                                 uint32_t page_id);
 
 /* Whether page_id is held, whatever state it is in. */
 Eina_Bool backlog_store_page_exists(BacklogStore *bs, uint32_t page_id);
 
-/* Count a client holding page_id, or one letting go of it. Unknown ids are
- * ignored. */
+/* Count a client holding page_id, or one letting go of it. Holds do not
+ * keep a page from being evicted: an evicted page is gone from the store,
+ * but its mappings are only released with its last hold, which must still
+ * be released. Unknown ids are ignored. */
 void backlog_store_hold(BacklogStore *bs, uint32_t page_id);
 void backlog_store_release(BacklogStore *bs, uint32_t page_id);
 

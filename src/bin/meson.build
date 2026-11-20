@@ -60,6 +60,8 @@ terminology_sources = ['private.h',
                        'termptystatus.c', 'termptystatus.h',
                        'termptyext.c', 'termptyext.h',
                        'backlog.c', 'backlog.h',
+                       'backlog_store.c', 'backlog_store.h',
+                       'backlog_compress.c', 'backlog_compress.h',
                        'md5.c', 'md5.h',
                        'utils.c', 'utils.h',
                        'utf8.c', 'utf8.h',
@@ -111,6 +113,8 @@ tyfuzz_sources = [color_names,
 tytest_sources = [color_names,
                   'termptyesc.c', 'termptyesc.h',
                   'backlog.c', 'backlog.h',
+                  'backlog_store.c', 'backlog_store.h',
+                  'backlog_compress.c', 'backlog_compress.h',
                   'termptyops.c', 'termptyops.h',
                   'termptydbl.c', 'termptydbl.h',
                   'termptynotify.c', 'termptynotify.h',
@@ -167,9 +171,7 @@ tybench_sources = [color_names,
 
 if host_os == 'linux'
   tytest_sources += ['termsrv.c', 'termsrv.h', 'termtymux.c', 'termtymux.h',
-                     'backlog_store.c', 'backlog_store.h',
                      'termd_tymux.c', 'termd_tymux.h',
-                     'backlog_compress.c', 'backlog_compress.h',
                      'tytest_tymux.c', 'tytest_tymux.h']
 endif
 

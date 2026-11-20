@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <Elementary.h>
@@ -29,6 +28,12 @@
 #define COMPRESS_GAIN_MIN        (16u * 1024)
 #define COMPRESS_FIXED_COST      (sizeof(TermSrvBacklogPage) + 32)
 
+/* FreeBSD removed MAP_NORESERVE: there the mapping may count against an
+ * overcommit limit, but its untouched pages still use no memory. */
+#ifndef MAP_NORESERVE
+# define MAP_NORESERVE 0
+#endif
+
 _Static_assert(sizeof(Termcell) == sizeof(TermSrvCell),
                "TermSrvCell must mirror Termcell");
 
@@ -39,10 +44,12 @@ typedef enum
    PAGE_COMPRESSED
 } BacklogStorePageState;
 
-/* A RAW or COMPRESSING page is a mapping of fd. A COMPRESSED page has let
- * go of both: header is a private copy of the page header, and the cells
- * are in blob, to be rebuilt into export_fd when a client asks for the
- * page. */
+/* A RAW or COMPRESSING page is a mapping, of fd for a MEMFD store or of
+ * anonymous memory. A COMPRESSED page has let go of both: header is a
+ * private copy of the page header, and the cells are in blob, to be rebuilt
+ * into export_map, and for MEMFD export_fd, when someone asks for the page.
+ * The blob is kept with the rebuilt page, which is then dropped without
+ * compressing it again. */
 typedef struct
 {
    TermSrvBacklogPage   *header;
@@ -59,30 +66,42 @@ typedef struct
    uint32_t              attempts;
    size_t                cells_size; /* the bytes of cells in use */
    Eina_Binbuf          *blob;
+   TermSrvBacklogPage   *export_map;
+   size_t                export_size;
    int                   export_fd;
 } BacklogStorePage;
 
 typedef struct
 {
-   BacklogStore *bs; /* NULL once the store is gone */
-   uint32_t      page_id;
-   int           fd; /* a duplicate of the page memfd, the worker's own */
-   size_t        cells_size;
-   Eina_Binbuf  *blob;
+   BacklogStore      *bs; /* NULL once the store is gone */
+   uint32_t           page_id;
+   /* the worker reads the cells through the page mapping: when the store
+    * goes first, it hands that mapping over, and the job unmaps it once it
+    * ends */
+   const TermSrvCell *cells;
+   void              *orphan_map;
+   size_t             cells_size;
+   Eina_Binbuf       *blob;
 } BacklogStoreJob;
 
 struct tag_BacklogStore
 {
-   const char       *name;
-   BacklogStorePage *pages; /* oldest first, the head last */
-   uint32_t          count;
-   uint32_t          alloc;
-   uint32_t          first_id;
-   uint32_t          max_entries;
-   uint32_t          head_cells;
-   uint64_t          total_entries;
-   Eina_List        *jobs;
+   const char         *name;
+   BacklogStoreBacking backing;
+   BacklogStorePage   *pages; /* oldest first, the head last */
+   uint32_t            count;
+   uint32_t            alloc;
+   uint32_t            first_id;
+   uint32_t            max_entries;
+   uint32_t            head_cells;
+   uint64_t            total_entries;
+   Eina_List          *jobs;
+   /* evicted pages still held, each a BacklogStorePage of its own */
+   Eina_List          *detached;
 };
+
+/* Compression jobs not ended yet, of every store */
+static unsigned int _jobs_alive = 0;
 
 static TermSrvCell *
 _page_cells(TermSrvBacklogPage *header)
@@ -104,11 +123,16 @@ _page_find(BacklogStore *bs, uint32_t page_id)
 static void
 _page_export_drop(BacklogStorePage *page)
 {
+   if (page->export_map)
+     munmap(page->export_map, page->export_size);
+   page->export_map = NULL;
    if (page->export_fd >= 0)
      close(page->export_fd);
    page->export_fd = -1;
 }
 
+/* A page whose job outlives the store has no header left: the job owns
+ * its mapping. */
 static void
 _page_close(BacklogStorePage *page)
 {
@@ -119,8 +143,77 @@ _page_close(BacklogStorePage *page)
         _page_export_drop(page);
         return;
      }
-   munmap(page->header, TERMSRV_BACKLOG_PAGE_SIZE);
-   close(page->fd);
+   if (page->header)
+     munmap(page->header, TERMSRV_BACKLOG_PAGE_SIZE);
+   if (page->fd >= 0)
+     close(page->fd);
+}
+
+#if defined(__linux__)
+static void *
+_page_memfd_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
+                size_t size, int *fd_out)
+{
+   char memfd_name[128];
+   void *map;
+   int fd;
+
+   snprintf(memfd_name, sizeof(memfd_name), "%s-%s-%u", kind, bs->name,
+            page_id);
+   fd = memfd_create(memfd_name, MFD_CLOEXEC);
+   if (fd < 0)
+     {
+        ERR("memfd_create: %s", strerror(errno));
+        return NULL;
+     }
+   if (ftruncate(fd, TERMSRV_BACKLOG_PAGE_SIZE) < 0)
+     {
+        ERR("ftruncate: %s", strerror(errno));
+        close(fd);
+        return NULL;
+     }
+   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (map == MAP_FAILED)
+     {
+        ERR("mmap: %s", strerror(errno));
+        close(fd);
+        return NULL;
+     }
+   *fd_out = fd;
+   return map;
+}
+#else
+/* backlog_store_new() makes no MEMFD store off Linux */
+static void *
+_page_memfd_map(const BacklogStore *bs EINA_UNUSED,
+                const char *kind EINA_UNUSED, uint32_t page_id EINA_UNUSED,
+                size_t size EINA_UNUSED, int *fd_out EINA_UNUSED)
+{
+   return NULL;
+}
+#endif
+
+/* Map the first size bytes of a new page: anonymous memory, or for a MEMFD
+ * store a memfd named "<kind>-<name>-<page_id>" of a whole page, that
+ * clients map, returned in *fd_out. *fd_out is -1 otherwise. Returns NULL
+ * on failure. */
+static void *
+_page_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
+          size_t size, int *fd_out)
+{
+   void *map;
+
+   *fd_out = -1;
+   if (bs->backing == BACKLOG_STORE_MEMFD)
+     return _page_memfd_map(bs, kind, page_id, size, fd_out);
+   map = mmap(NULL, size, PROT_READ | PROT_WRITE,
+              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   if (map == MAP_FAILED)
+     {
+        ERR("mmap: %s", strerror(errno));
+        return NULL;
+     }
+   return map;
 }
 
 /* The resident memory that compressing the cells of a page into a blob of
@@ -146,7 +239,8 @@ _page_compressed_set(BacklogStorePage *page, Eina_Binbuf *blob)
      return EINA_FALSE;
    memcpy(copy, page->header, sizeof(*copy));
    munmap(page->header, TERMSRV_BACKLOG_PAGE_SIZE);
-   close(page->fd);
+   if (page->fd >= 0)
+     close(page->fd);
    page->header = copy;
    page->fd = -1;
    page->blob = blob;
@@ -158,9 +252,7 @@ static TermSrvBacklogPage *
 _page_add(BacklogStore *bs)
 {
    BacklogStorePage *page;
-   char memfd_name[128];
    uint32_t page_id = bs->first_id + bs->count;
-   int fd;
 
    if (bs->count == bs->alloc)
      {
@@ -176,32 +268,13 @@ _page_add(BacklogStore *bs)
         bs->alloc = alloc;
      }
 
-   snprintf(memfd_name, sizeof(memfd_name), "ty-backlog-%s-%u",
-            bs->name, page_id);
-   fd = memfd_create(memfd_name, MFD_CLOEXEC);
-   if (fd < 0)
-     {
-        ERR("memfd_create: %s", strerror(errno));
-        return NULL;
-     }
-   if (ftruncate(fd, TERMSRV_BACKLOG_PAGE_SIZE) < 0)
-     {
-        ERR("ftruncate: %s", strerror(errno));
-        close(fd);
-        return NULL;
-     }
    page = &bs->pages[bs->count];
    memset(page, 0, sizeof(*page));
    page->export_fd = -1;
-   page->header = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE,
-                       PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-   if (page->header == MAP_FAILED)
-     {
-        ERR("mmap: %s", strerror(errno));
-        close(fd);
-        return NULL;
-     }
-   page->fd = fd;
+   page->header = _page_map(bs, "ty-backlog", page_id,
+                            TERMSRV_BACKLOG_PAGE_SIZE, &page->fd);
+   if (!page->header)
+     return NULL;
    if (bs->count > 0)
      {
         bs->pages[bs->count - 1].idle_since = ecore_time_get();
@@ -216,6 +289,26 @@ _page_add(BacklogStore *bs)
    return page->header;
 }
 
+/* Keep the mappings of an evicted page that is still held, until its last
+ * release. Nobody can ask for its fds any more. */
+static Eina_Bool
+_page_detach(BacklogStore *bs, const BacklogStorePage *page)
+{
+   BacklogStorePage *detached = malloc(sizeof(*detached));
+
+   if (!detached)
+     return EINA_FALSE;
+   *detached = *page;
+   if (detached->fd >= 0)
+     close(detached->fd);
+   detached->fd = -1;
+   if (detached->export_fd >= 0)
+     close(detached->export_fd);
+   detached->export_fd = -1;
+   bs->detached = eina_list_append(bs->detached, detached);
+   return EINA_TRUE;
+}
+
 static void
 _evict(BacklogStore *bs)
 {
@@ -228,7 +321,11 @@ _evict(BacklogStore *bs)
           return;
         if (bs->total_entries - oldest < bs->max_entries)
           return;
-        _page_close(&bs->pages[0]);
+        if (bs->pages[0].refs == 0)
+          _page_close(&bs->pages[0]);
+        /* without memory to keep it, the page stays until a later append */
+        else if (!_page_detach(bs, &bs->pages[0]))
+          return;
         bs->count--;
         memmove(&bs->pages[0], &bs->pages[1],
                 bs->count * sizeof(bs->pages[0]));
@@ -238,15 +335,24 @@ _evict(BacklogStore *bs)
 }
 
 BacklogStore *
-backlog_store_new(const char *name, uint32_t max_entries)
+backlog_store_new(const char *name, BacklogStoreBacking backing,
+                  uint32_t max_entries)
 {
    BacklogStore *bs;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(name, NULL);
+#if !defined(__linux__)
+   if (backing == BACKLOG_STORE_MEMFD)
+     {
+        ERR("a store in memfd pages needs Linux");
+        return NULL;
+     }
+#endif
    bs = calloc(1, sizeof(*bs));
    if (!bs)
      return NULL;
    bs->name = eina_stringshare_add(name);
+   bs->backing = backing;
    bs->max_entries = max_entries;
    return bs;
 }
@@ -254,17 +360,34 @@ backlog_store_new(const char *name, uint32_t max_entries)
 void
 backlog_store_free(BacklogStore *bs)
 {
+   BacklogStorePage *detached;
    BacklogStoreJob *job;
    uint32_t i;
 
    if (!bs)
      return;
-   /* the workers have duplicates of what they read, and their end
-    * callbacks must find that nothing is left to update */
+   /* a page is not evicted while being compressed, so each job finds its
+    * own */
    EINA_LIST_FREE(bs->jobs, job)
-     job->bs = NULL;
+     {
+        BacklogStorePage *page = _page_find(bs, job->page_id);
+
+        job->bs = NULL;
+        if (!page)
+          {
+             ERR("no page %u for its compression job", job->page_id);
+             continue;
+          }
+        job->orphan_map = page->header;
+        page->header = NULL;
+     }
    for (i = 0; i < bs->count; i++)
      _page_close(&bs->pages[i]);
+   EINA_LIST_FREE(bs->detached, detached)
+     {
+        _page_close(detached);
+        free(detached);
+     }
    free(bs->pages);
    eina_stringshare_del(bs->name);
    free(bs);
@@ -344,52 +467,34 @@ backlog_store_count(const BacklogStore *bs)
    return bs->count;
 }
 
-/* Rebuild a COMPRESSED page into a memfd of the layout it had. It
+/* Rebuild a COMPRESSED page into export_map, in the layout it had. It
  * expands on the calling thread: up to TERMSRV_BACKLOG_PAGE_SEAL_CELLS
  * cells, which takes some milliseconds. */
-static int
+static Eina_Bool
 _page_export(const BacklogStore *bs, BacklogStorePage *page)
 {
-   char memfd_name[128];
+   size_t size = TERMSRV_BACKLOG_HEADER_SIZE + page->cells_size;
    unsigned char *map;
-   size_t map_size = TERMSRV_BACKLOG_HEADER_SIZE + page->cells_size;
-   Eina_Bool ok;
    int fd;
 
-   snprintf(memfd_name, sizeof(memfd_name), "ty-export-%s-%u",
-            bs->name, page->header->page_id);
-   fd = memfd_create(memfd_name, MFD_CLOEXEC);
-   if (fd < 0)
-     {
-        ERR("memfd_create: %s", strerror(errno));
-        return -1;
-     }
-   if (ftruncate(fd, TERMSRV_BACKLOG_PAGE_SIZE) < 0)
-     {
-        ERR("ftruncate: %s", strerror(errno));
-        close(fd);
-        return -1;
-     }
-   map = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-   if (map == MAP_FAILED)
-     {
-        ERR("mmap: %s", strerror(errno));
-        close(fd);
-        return -1;
-     }
+   map = _page_map(bs, "ty-export", page->header->page_id, size, &fd);
+   if (!map)
+     return EINA_FALSE;
    memcpy(map, page->header, sizeof(*page->header));
-   ok = backlog_uncompress(page->blob, map + TERMSRV_BACKLOG_HEADER_SIZE,
-                           page->cells_size);
-   munmap(map, map_size);
-   if (!ok)
+   if (!backlog_uncompress(page->blob, map + TERMSRV_BACKLOG_HEADER_SIZE,
+                           page->cells_size))
      {
         ERR("cannot rebuild page %u of '%s'", page->header->page_id,
             bs->name);
-        close(fd);
-        return -1;
+        munmap(map, size);
+        if (fd >= 0)
+          close(fd);
+        return EINA_FALSE;
      }
+   page->export_map = (TermSrvBacklogPage *)map;
+   page->export_size = size;
    page->export_fd = fd;
-   return fd;
+   return EINA_TRUE;
 }
 
 int
@@ -398,15 +503,34 @@ backlog_store_page_fd(BacklogStore *bs, uint32_t page_id)
    BacklogStorePage *page;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(bs, -1);
+   if (bs->backing != BACKLOG_STORE_MEMFD)
+     return -1;
    page = _page_find(bs, page_id);
    if (!page)
      return -1;
    page->idle_since = ecore_time_get();
    if (page->state != PAGE_COMPRESSED)
      return page->fd;
-   if (page->export_fd >= 0)
-     return page->export_fd;
-   return _page_export(bs, page);
+   if (!page->export_map && !_page_export(bs, page))
+     return -1;
+   return page->export_fd;
+}
+
+const TermSrvBacklogPage *
+backlog_store_page_get(BacklogStore *bs, uint32_t page_id)
+{
+   BacklogStorePage *page;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, NULL);
+   page = _page_find(bs, page_id);
+   if (!page)
+     return NULL;
+   page->idle_since = ecore_time_get();
+   if (page->state != PAGE_COMPRESSED)
+     return page->header;
+   if (!page->export_map && !_page_export(bs, page))
+     return NULL;
+   return page->export_map;
 }
 
 Eina_Bool
@@ -431,6 +555,7 @@ void
 backlog_store_release(BacklogStore *bs, uint32_t page_id)
 {
    BacklogStorePage *page;
+   Eina_List *l;
 
    EINA_SAFETY_ON_NULL_RETURN(bs);
    page = _page_find(bs, page_id);
@@ -438,6 +563,21 @@ backlog_store_release(BacklogStore *bs, uint32_t page_id)
      {
         page->refs--;
         page->idle_since = ecore_time_get();
+        return;
+     }
+   if (page)
+     return;
+   EINA_LIST_FOREACH(bs->detached, l, page)
+     {
+        if (page->header->page_id != page_id)
+          continue;
+        if (--page->refs == 0)
+          {
+             bs->detached = eina_list_remove_list(bs->detached, l);
+             _page_close(page);
+             free(page);
+          }
+        return;
      }
 }
 
@@ -445,17 +585,19 @@ static void
 _job_worker(void *data, Ecore_Thread *thread EINA_UNUSED)
 {
    BacklogStoreJob *job = data;
-   void *cells;
 
-   cells = mmap(NULL, job->cells_size, PROT_READ, MAP_SHARED, job->fd,
-                TERMSRV_BACKLOG_HEADER_SIZE);
-   if (cells != MAP_FAILED)
-     {
-        job->blob = backlog_compress(cells, job->cells_size);
-        munmap(cells, job->cells_size);
-     }
-   close(job->fd);
-   job->fd = -1;
+   job->blob = backlog_compress(job->cells, job->cells_size);
+}
+
+static void
+_job_free(BacklogStoreJob *job)
+{
+   _jobs_alive--;
+   if (job->orphan_map)
+     munmap(job->orphan_map, TERMSRV_BACKLOG_PAGE_SIZE);
+   if (job->blob)
+     eina_binbuf_free(job->blob);
+   free(job);
 }
 
 static void
@@ -483,7 +625,7 @@ _job_end(void *data, Ecore_Thread *thread EINA_UNUSED)
                page->attempts++;
              else if (!worthwhile)
                page->attempts = COMPRESS_ATTEMPTS_MAX;
-             /* a client got the page meanwhile: it needs the memfd */
+             /* a client got the page meanwhile: it needs the mapping */
              else if (page->refs == 0)
                {
                   if (_page_compressed_set(page, job->blob))
@@ -494,9 +636,7 @@ _job_end(void *data, Ecore_Thread *thread EINA_UNUSED)
           }
         _evict(bs);
      }
-   if (job->blob)
-     eina_binbuf_free(job->blob);
-   free(job);
+   _job_free(job);
 }
 
 /* Also called by ecore_thread_run() itself when it cannot start the job,
@@ -518,11 +658,7 @@ _job_cancel(void *data, Ecore_Thread *thread EINA_UNUSED)
              page->attempts++;
           }
      }
-   if (job->fd >= 0)
-     close(job->fd);
-   if (job->blob)
-     eina_binbuf_free(job->blob);
-   free(job);
+   _job_free(job);
 }
 
 static void
@@ -542,18 +678,13 @@ _job_start(BacklogStore *bs, BacklogStorePage *page)
         page->attempts++;
         return;
      }
-   job->fd = fcntl(page->fd, F_DUPFD_CLOEXEC, 0);
-   if (job->fd < 0)
-     {
-        page->attempts++;
-        free(job);
-        return;
-     }
    job->bs = bs;
+   job->cells = _page_cells(page->header);
    job->page_id = page->header->page_id;
    job->cells_size = page->cells_size;
    page->state = PAGE_COMPRESSING;
    bs->jobs = eina_list_append(bs->jobs, job);
+   _jobs_alive++;
    ecore_thread_run(_job_worker, _job_end, _job_cancel, job);
 }
 
@@ -567,7 +698,7 @@ backlog_store_maintain(BacklogStore *bs, double now)
      {
         BacklogStorePage *page = &bs->pages[i];
 
-        if (page->export_fd >= 0 && page->refs == 0 &&
+        if (page->export_map && page->refs == 0 &&
             now - page->idle_since >= EXPORT_STALE_SECONDS)
           _page_export_drop(page);
      }
@@ -628,15 +759,38 @@ _test_row_fill(Termcell *cells, int w, Eina_Unicode first)
      cells[i].codepoint = first + i;
 }
 
+typedef void (*Test_Backing_Cb)(BacklogStoreBacking backing);
+
+static void
+_test_backings_run(Test_Backing_Cb cb)
+{
+   cb(BACKLOG_STORE_ANON);
+#if defined(__linux__)
+   cb(BACKLOG_STORE_MEMFD);
+#endif
+}
+
+/* The page as a reader of the store sees it: the mapping the store hands
+ * out, or for MEMFD a client's own mapping of the memfd. */
 static const TermSrvBacklogPage *
 _test_page_map(BacklogStore *bs, uint32_t page_id)
 {
    const TermSrvBacklogPage *page;
    int fd = backlog_store_page_fd(bs, page_id);
 
-   assert(fd >= 0);
-   page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED, fd, 0);
-   assert(page != MAP_FAILED);
+   if (bs->backing == BACKLOG_STORE_ANON)
+     {
+        assert(fd == -1);
+        page = backlog_store_page_get(bs, page_id);
+        assert(page);
+     }
+   else
+     {
+        assert(fd >= 0);
+        page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
+                    fd, 0);
+        assert(page != MAP_FAILED);
+     }
    assert(page->magic == TERMSRV_BACKLOG_MAGIC);
    assert(page->version == TERMSRV_BACKLOG_VERSION);
    assert(page->page_id == page_id);
@@ -651,9 +805,10 @@ _test_page_cells(const TermSrvBacklogPage *page)
 }
 
 static void
-_test_page_unmap(const TermSrvBacklogPage *page)
+_test_page_unmap(const BacklogStore *bs, const TermSrvBacklogPage *page)
 {
-   munmap((void *)page, TERMSRV_BACKLOG_PAGE_SIZE);
+   if (bs->backing == BACKLOG_STORE_MEMFD)
+     munmap((void *)page, TERMSRV_BACKLOG_PAGE_SIZE);
 }
 
 /* Test: entries fill pages of TERMSRV_BACKLOG_PAGE_ENTRIES, a row that
@@ -661,8 +816,8 @@ _test_page_unmap(const TermSrvBacklogPage *page)
  * follows it live. A page also seals on TERMSRV_BACKLOG_PAGE_SEAL_CELLS,
  * an entry stops growing at TERMSRV_BACKLOG_ENTRY_MAX_CELLS, and extends
  * with nothing to extend starts an entry. */
-int
-tytest_backlog_store_pages(void)
+static void
+_test_pages(BacklogStoreBacking backing)
 {
    const TermSrvBacklogPage *page;
    const TermSrvCell *page_cells;
@@ -670,7 +825,7 @@ tytest_backlog_store_pages(void)
    Termcell row[10], *big;
    uint32_t i, last;
 
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    assert(backlog_store_count(bs) == 0);
    for (i = 0; i < 600; i++)
@@ -698,10 +853,11 @@ tytest_backlog_store_pages(void)
    assert(page_cells[page->entry_off[last - 1]].codepoint == 599);
    for (i = 0; i < 30; i++)
      assert(page_cells[page->entry_off[last] + i].codepoint == 'a' + i);
-   _test_page_unmap(page);
+   _test_page_unmap(bs, page);
 
    /* the memfd is writable by the clients: what they put in the head must
     * not steer the daemon */
+   if (backing == BACKLOG_STORE_MEMFD)
      {
         TermSrvBacklogPage *rw = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE,
                                       PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -719,6 +875,7 @@ tytest_backlog_store_pages(void)
      }
 
    assert(backlog_store_page_fd(bs, 3) < 0);
+   assert(!backlog_store_page_get(bs, 3));
    assert(backlog_store_page_exists(bs, 2));
    assert(!backlog_store_page_exists(bs, 3));
    backlog_store_hold(bs, 3);
@@ -728,7 +885,7 @@ tytest_backlog_store_pages(void)
    big = calloc(TERMSRV_BACKLOG_ENTRY_MAX_CELLS, sizeof(Termcell));
    assert(big);
    big[0].codepoint = 'x';
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    assert(backlog_store_append(bs, big, TERMSRV_BACKLOG_ENTRY_MAX_CELLS - 5,
                                EINA_TRUE));
@@ -740,7 +897,7 @@ tytest_backlog_store_pages(void)
    page_cells = _test_page_cells(page);
    assert(page_cells[0].codepoint == 'x');
    assert(page_cells[TERMSRV_BACKLOG_ENTRY_MAX_CELLS - 1].codepoint == 'e');
-   _test_page_unmap(page);
+   _test_page_unmap(bs, page);
 
    assert(backlog_store_append(bs, row, 1, EINA_FALSE));
    assert(backlog_store_count(bs) == 2);
@@ -748,30 +905,39 @@ tytest_backlog_store_pages(void)
    assert(atomic_load(&page->num_entries) == 1);
    assert(page->entry_off[0] == 0);
    assert(_test_page_cells(page)[0].codepoint == 'a');
-   _test_page_unmap(page);
+   _test_page_unmap(bs, page);
    backlog_store_free(bs);
    free(big);
+}
+
+int
+tytest_backlog_store_pages(void)
+{
+   _test_backings_run(_test_pages);
    return 0;
 }
 
 /* Test: the oldest pages go once the newer ones hold max_entries, held or
  * not, and a client that got a page's memfd before can still read it. */
-int
-tytest_backlog_store_evict(void)
+static void
+_test_evict(BacklogStoreBacking backing)
 {
    const TermSrvBacklogPage *page;
    BacklogStore *bs;
    Termcell row[1];
    uint32_t i, kept = 0, buf[64];
    TermSrvMsgBacklogMapReq *echo = (TermSrvMsgBacklogMapReq *)buf;
-   int page0_fd;
+   int page0_fd = -1;
 
-   bs = backlog_store_new("test", 300);
+   bs = backlog_store_new("test", backing, 300);
    assert(bs);
    _test_row_fill(row, 1, 0);
    assert(backlog_store_append(bs, row, 1, EINA_FALSE));
-   page0_fd = dup(backlog_store_page_fd(bs, 0));
-   assert(page0_fd >= 0);
+   if (backing == BACKLOG_STORE_MEMFD)
+     {
+        page0_fd = dup(backlog_store_page_fd(bs, 0));
+        assert(page0_fd >= 0);
+     }
    backlog_store_hold(bs, 0);
    for (i = 1; i < 1000; i++)
      {
@@ -781,11 +947,12 @@ tytest_backlog_store_evict(void)
 
    assert(backlog_store_first_id(bs) > 0);
    assert(backlog_store_page_fd(bs, 0) < 0);
+   assert(!backlog_store_page_get(bs, 0));
    for (i = 0; i < backlog_store_count(bs); i++)
      {
         page = _test_page_map(bs, backlog_store_first_id(bs) + i);
         kept += atomic_load(&page->num_entries);
-        _test_page_unmap(page);
+        _test_page_unmap(bs, page);
      }
    assert(kept >= 300 && kept < 300 + TERMSRV_BACKLOG_PAGE_ENTRIES);
    backlog_store_release(bs, 0);
@@ -794,16 +961,26 @@ tytest_backlog_store_evict(void)
           sizeof(*echo));
    assert(echo->first_page_id == backlog_store_first_id(bs));
 
-   page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
-               page0_fd, 0);
-   assert(page != MAP_FAILED);
-   assert(page->magic == TERMSRV_BACKLOG_MAGIC && page->page_id == 0);
-   assert(atomic_load(&page->num_entries) == TERMSRV_BACKLOG_PAGE_ENTRIES);
-   assert(_test_page_cells(page)[TERMSRV_BACKLOG_PAGE_ENTRIES - 1].codepoint ==
-          TERMSRV_BACKLOG_PAGE_ENTRIES - 1);
-   _test_page_unmap(page);
-   close(page0_fd);
+   if (backing == BACKLOG_STORE_MEMFD)
+     {
+        page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ, MAP_SHARED,
+                    page0_fd, 0);
+        assert(page != MAP_FAILED);
+        assert(page->magic == TERMSRV_BACKLOG_MAGIC && page->page_id == 0);
+        assert(atomic_load(&page->num_entries) ==
+               TERMSRV_BACKLOG_PAGE_ENTRIES);
+        assert(_test_page_cells(page)[TERMSRV_BACKLOG_PAGE_ENTRIES - 1]
+               .codepoint == TERMSRV_BACKLOG_PAGE_ENTRIES - 1);
+        _test_page_unmap(bs, page);
+        close(page0_fd);
+     }
    backlog_store_free(bs);
+}
+
+int
+tytest_backlog_store_evict(void)
+{
+   _test_backings_run(_test_evict);
    return 0;
 }
 
@@ -815,8 +992,8 @@ _test_map_width(uint32_t page_id, uint32_t entry)
 
 /* Test: backlog_store_map_write() lists the widths of the pages asked for
  * that exist, as many as fit, and echoes the range it covers. */
-int
-tytest_backlog_store_map(void)
+static void
+_test_map(BacklogStoreBacking backing)
 {
    static uint32_t buf[TERMSRV_MAX_MSG_PAYLOAD / sizeof(uint32_t)];
    TermSrvMsgBacklogMapReq *echo = (TermSrvMsgBacklogMapReq *)buf;
@@ -825,7 +1002,7 @@ tytest_backlog_store_map(void)
    Termcell row[7];
    uint32_t i, j, len, off, page_id, num_entries, two_pages;
 
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    _test_row_fill(row, 7, 'a');
    for (i = 0; i < 600; i++)
@@ -867,6 +1044,12 @@ tytest_backlog_store_map(void)
    assert(len == sizeof(*echo) && echo->count == 0);
    assert(backlog_store_map_write(bs, 0, 3, buf, sizeof(*echo) - 1) == 0);
    backlog_store_free(bs);
+}
+
+int
+tytest_backlog_store_map(void)
+{
+   _test_backings_run(_test_map);
    return 0;
 }
 typedef struct
@@ -880,7 +1063,7 @@ _test_jobs_poll_cb(void *data)
 {
    Test_Wait *wait = data;
 
-   if (eina_list_count(wait->bs->jobs) == 0)
+   if (wait->bs ? eina_list_count(wait->bs->jobs) == 0 : _jobs_alive == 0)
      ecore_main_loop_quit();
    return ECORE_CALLBACK_RENEW;
 }
@@ -895,7 +1078,8 @@ _test_timeout_cb(void *data)
    return ECORE_CALLBACK_CANCEL;
 }
 
-/* Run the main loop until no compression job is left. */
+/* Run the main loop until no compression job of bs is left, or of any
+ * store, freed ones included, if bs is NULL. */
 static void
 _test_jobs_wait(BacklogStore *bs)
 {
@@ -907,17 +1091,6 @@ _test_jobs_wait(BacklogStore *bs)
    assert(!wait.timed_out);
    ecore_timer_del(poll);
    ecore_timer_del(timeout);
-}
-
-/* Run the main loop for a while, with nobody to wait for. */
-static void
-_test_loop_run(double seconds)
-{
-   Test_Wait wait = { NULL, EINA_FALSE };
-
-   ecore_timer_add(seconds, _test_timeout_cb, &wait);
-   ecore_main_loop_begin();
-   assert(wait.timed_out);
 }
 
 #define TEST_ROW_W 8
@@ -957,7 +1130,7 @@ _test_page_check(BacklogStore *bs, uint32_t page_id)
           assert(!memcmp(&cells[page->entry_off[i] + j], &row[j],
                          sizeof(row[j])));
      }
-   _test_page_unmap(page);
+   _test_page_unmap(bs, page);
 }
 
 /* Test: the sealed pages that nobody holds are compressed on threads once
@@ -966,17 +1139,20 @@ _test_page_check(BacklogStore *bs, uint32_t page_id)
  * memfd outlives the cache and a client holding it, a page being
  * compressed is not evicted before its job ends, and the store can be
  * freed with jobs in flight. */
-int
-tytest_backlog_store_compress(void)
+static void
+_test_compress(BacklogStoreBacking backing)
 {
    BacklogStore *bs;
    BacklogStorePage *page;
-   const TermSrvBacklogPage *client_page;
+   const TermSrvBacklogPage *client_page, *rebuilt, *raw;
+   Termcell *big;
+   uint32_t i;
+   unsigned int jobs_alive;
    double now;
-   int fd, client_fd, raw_fd;
+   int fd, client_fd = -1, raw_fd;
 
    ecore_init();
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    _test_pages_fill(bs, 0, 600);
    assert(backlog_store_count(bs) == 3);
@@ -994,33 +1170,46 @@ tytest_backlog_store_compress(void)
    assert(eina_list_count(bs->jobs) == 0);
    assert(_page_find(bs, 2)->state == PAGE_RAW);
 
-   assert(_page_find(bs, 0)->export_fd < 0);
+   assert(!_page_find(bs, 0)->export_map);
    _test_page_check(bs, 0);
    _test_page_check(bs, 1);
+   rebuilt = backlog_store_page_get(bs, 0);
+   assert(rebuilt && rebuilt == _page_find(bs, 0)->export_map);
+   assert(backlog_store_page_get(bs, 0) == rebuilt);
    fd = backlog_store_page_fd(bs, 0);
    assert(fd == _page_find(bs, 0)->export_fd);
    assert(backlog_store_page_fd(bs, 0) == fd);
-   client_fd = dup(fd);
-   assert(client_fd >= 0);
+   if (backing == BACKLOG_STORE_MEMFD)
+     {
+        client_fd = dup(fd);
+        assert(client_fd >= 0);
+     }
+   else
+     assert(fd == -1);
    backlog_store_hold(bs, 0);
    backlog_store_maintain(bs, ecore_time_get() + 600.0);
-   assert(_page_find(bs, 0)->export_fd == fd);
+   assert(_page_find(bs, 0)->export_map == rebuilt);
    backlog_store_release(bs, 0);
    backlog_store_maintain(bs, ecore_time_get() + 30.0);
-   assert(_page_find(bs, 0)->export_fd == fd);
+   assert(_page_find(bs, 0)->export_map == rebuilt);
    backlog_store_maintain(bs, ecore_time_get() + 600.0);
+   assert(!_page_find(bs, 0)->export_map);
    assert(_page_find(bs, 0)->export_fd < 0);
-   client_page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ,
-                      MAP_SHARED, client_fd, 0);
-   assert(client_page != MAP_FAILED);
-   assert(client_page->page_id == 0);
-   _test_page_unmap(client_page);
-   close(client_fd);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+   if (backing == BACKLOG_STORE_MEMFD)
+     {
+        client_page = mmap(NULL, TERMSRV_BACKLOG_PAGE_SIZE, PROT_READ,
+                           MAP_SHARED, client_fd, 0);
+        assert(client_page != MAP_FAILED);
+        assert(client_page->page_id == 0);
+        munmap((void *)client_page, TERMSRV_BACKLOG_PAGE_SIZE);
+        close(client_fd);
+     }
    _test_page_check(bs, 0);
    backlog_store_free(bs);
 
    /* a held page stays raw */
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    _test_pages_fill(bs, 0, 600);
    backlog_store_hold(bs, 0);
@@ -1035,18 +1224,21 @@ tytest_backlog_store_compress(void)
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
    page = _page_find(bs, 0);
    assert(page->state == PAGE_COMPRESSING);
+   raw = backlog_store_page_get(bs, 0);
+   assert(raw == page->header);
    raw_fd = backlog_store_page_fd(bs, 0);
    assert(raw_fd == page->fd);
    backlog_store_hold(bs, 0);
    _test_jobs_wait(bs);
    page = _page_find(bs, 0);
    assert(page->state == PAGE_RAW && page->fd == raw_fd);
+   assert(page->header == raw);
    assert(page->attempts == 0);
    _test_page_check(bs, 0);
    backlog_store_free(bs);
 
    /* the oldest page is not evicted while it is compressed */
-   bs = backlog_store_new("test", 300);
+   bs = backlog_store_new("test", backing, 300);
    assert(bs);
    _test_pages_fill(bs, 0, 300);
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
@@ -1056,17 +1248,36 @@ tytest_backlog_store_compress(void)
    _test_jobs_wait(bs);
    assert(backlog_store_first_id(bs) == 1);
    assert(backlog_store_page_fd(bs, 0) < 0);
+   assert(!backlog_store_page_get(bs, 0));
    backlog_store_free(bs);
 
-   /* the end of a job finds its store gone */
-   bs = backlog_store_new("test", 100000);
+   /* the end of a job finds its store gone, while the worker may still be
+    * reading the page: sealed pages that take a while to compress */
+   big = calloc(TERMSRV_BACKLOG_PAGE_SEAL_CELLS, sizeof(Termcell));
+   assert(big);
+   for (i = 0; i < TERMSRV_BACKLOG_PAGE_SEAL_CELLS; i++)
+     big[i].codepoint = 'a' + i % 26;
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
-   _test_pages_fill(bs, 0, 600);
+   for (i = 0; i < 3; i++)
+     assert(backlog_store_append(bs, big, TERMSRV_BACKLOG_PAGE_SEAL_CELLS,
+                                 EINA_FALSE));
+   assert(backlog_store_count(bs) == 3);
+   jobs_alive = _jobs_alive;
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
    assert(eina_list_count(bs->jobs) == 2);
+   /* the jobs end in the main loop, which has not run yet */
+   assert(_jobs_alive == jobs_alive + 2);
    backlog_store_free(bs);
-   _test_loop_run(0.3);
+   free(big);
+   _test_jobs_wait(NULL);
    ecore_shutdown();
+}
+
+int
+tytest_backlog_store_compress(void)
+{
+   _test_backings_run(_test_compress);
    return 0;
 }
 static uint32_t
@@ -1098,19 +1309,19 @@ _test_varying_check(BacklogStore *bs, uint32_t page_id)
         assert(!memcmp(&cells[off], row, w * sizeof(Termcell)));
         off += w;
      }
-   _test_page_unmap(page);
+   _test_page_unmap(bs, page);
 }
 
 /* Test: pages that compression cannot help are left alone for good. */
-int
-tytest_backlog_store_compress_skip(void)
+static void
+_test_compress_skip(BacklogStoreBacking backing)
 {
    BacklogStore *bs;
    Termcell row[TEST_ROW_W];
    uint32_t i, seed = 12345;
 
    ecore_init();
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    /* page 0: noise, a blob that is not smaller than 85% of the cells */
    for (i = 0; i < 300; i++)
@@ -1135,7 +1346,7 @@ tytest_backlog_store_compress_skip(void)
    backlog_store_free(bs);
 
    /* pages too small to free memory, and pages without any cell */
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    for (i = 0; i < 256; i++)
      assert(backlog_store_append(bs, NULL, 0, EINA_FALSE));
@@ -1152,19 +1363,25 @@ tytest_backlog_store_compress_skip(void)
    assert(_page_find(bs, 1)->attempts == 3);
    backlog_store_free(bs);
    ecore_shutdown();
+}
+
+int
+tytest_backlog_store_compress_skip(void)
+{
+   _test_backings_run(_test_compress_skip);
    return 0;
 }
 
 /* Test: a rebuilt page has the entries it had, of any width. */
-int
-tytest_backlog_store_compress_widths(void)
+static void
+_test_compress_widths(BacklogStoreBacking backing)
 {
    BacklogStore *bs;
    Termcell row[70];
    uint32_t i;
 
    ecore_init();
-   bs = backlog_store_new("test", 100000);
+   bs = backlog_store_new("test", backing, 100000);
    assert(bs);
    for (i = 0; i < 600; i++)
      {
@@ -1181,6 +1398,249 @@ tytest_backlog_store_compress_widths(void)
    _test_varying_check(bs, 1);
    backlog_store_free(bs);
    ecore_shutdown();
+}
+
+int
+tytest_backlog_store_compress_widths(void)
+{
+   _test_backings_run(_test_compress_widths);
+   return 0;
+}
+#if defined(__linux__)
+static unsigned int
+_test_fd_count(void)
+{
+   Eina_Iterator *it = eina_file_ls("/proc/self/fd");
+   Eina_Stringshare *path;
+   unsigned int count = 0;
+
+   assert(it);
+   EINA_ITERATOR_FOREACH(it, path)
+     {
+        count++;
+        eina_stringshare_del(path);
+     }
+   eina_iterator_free(it);
+   return count;
+}
+
+/* Whether one mapping of the process covers [addr, addr + size). Once that
+ * range is unmapped, a new mapping could only cover it all by chance if it
+ * were at least as large. */
+static Eina_Bool
+_test_range_mapped(const void *addr, size_t size)
+{
+   FILE *maps = fopen("/proc/self/maps", "r");
+   unsigned long start, end;
+   char line[512];
+   Eina_Bool found = EINA_FALSE;
+
+   assert(maps);
+   while (!found && fgets(line, sizeof(line), maps))
+     {
+        if (sscanf(line, "%lx-%lx", &start, &end) == 2 &&
+            (uintptr_t)addr >= start && (uintptr_t)addr + size <= end)
+          found = EINA_TRUE;
+     }
+   fclose(maps);
+   return found;
+}
+#endif
+
+#define TEST_ANON_ROW_W 80
+
+static void
+_test_anon_page_check(const TermSrvBacklogPage *page, uint32_t first_entry)
+{
+   const TermSrvCell *cells = _test_page_cells(page);
+   Termcell row[TEST_ANON_ROW_W];
+   uint32_t i, n = atomic_load(&page->num_entries);
+
+   assert(n == TERMSRV_BACKLOG_PAGE_ENTRIES);
+   for (i = 0; i < n; i++)
+     {
+        _test_row_fill(row, TEST_ANON_ROW_W,
+                       (first_entry + i) * TEST_ANON_ROW_W);
+        assert(page->entry_off[i] == i * TEST_ANON_ROW_W);
+        assert(atomic_load(&page->entry_w[i]) == TEST_ANON_ROW_W);
+        assert(!memcmp(&cells[page->entry_off[i]], row, sizeof(row)));
+     }
+}
+
+/* Test: an in-process store keeps its pages in anonymous memory and never
+ * holds a file descriptor. A compressed page is unmapped, and comes back
+ * byte for byte when asked for. */
+int
+tytest_backlog_store_anon(void)
+{
+   const TermSrvBacklogPage *page;
+   BacklogStore *bs;
+   Termcell row[TEST_ANON_ROW_W];
+   uint32_t i;
+   const void *raw;
+#if defined(__linux__)
+   unsigned int fds;
+#endif
+
+   ecore_init();
+#if defined(__linux__)
+   fds = _test_fd_count();
+#endif
+   bs = backlog_store_new("test", BACKLOG_STORE_ANON, 2048);
+   assert(bs);
+   for (i = 0; i < 1000; i++)
+     {
+        _test_row_fill(row, TEST_ANON_ROW_W, i * TEST_ANON_ROW_W);
+        assert(backlog_store_append(bs, row, TEST_ANON_ROW_W, EINA_FALSE));
+     }
+   assert(backlog_store_count(bs) == 4);
+   for (i = 0; i < backlog_store_count(bs); i++)
+     assert(backlog_store_page_fd(bs, i) == -1);
+#if defined(__linux__)
+   assert(_test_fd_count() == fds);
+#endif
+   page = backlog_store_page_get(bs, 0);
+   assert(page);
+   assert(page->magic == TERMSRV_BACKLOG_MAGIC && page->page_id == 0);
+   _test_anon_page_check(page, 0);
+   raw = page;
+   assert(!backlog_store_page_get(bs, 4));
+#if defined(__linux__)
+   assert(_test_range_mapped(raw, TERMSRV_BACKLOG_PAGE_SIZE));
+#endif
+
+   /* the oldest pages go first: page 0 is in the first round */
+   backlog_store_maintain(bs, ecore_time_get() + 6.0);
+   assert(eina_list_count(bs->jobs) > 0);
+   _test_jobs_wait(bs);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+#if defined(__linux__)
+   assert(!_test_range_mapped(raw, TERMSRV_BACKLOG_PAGE_SIZE));
+#else
+   (void)raw;
+#endif
+   for (;;)
+     {
+        backlog_store_maintain(bs, ecore_time_get() + 6.0);
+        if (eina_list_count(bs->jobs) == 0)
+          break;
+        _test_jobs_wait(bs);
+     }
+#if defined(__linux__)
+   assert(_test_fd_count() == fds);
+#endif
+   page = backlog_store_page_get(bs, 0);
+   assert(page);
+   assert(page->magic == TERMSRV_BACKLOG_MAGIC && page->page_id == 0);
+   _test_anon_page_check(page, 0);
+   assert(backlog_store_page_get(bs, 0) == page);
+   backlog_store_free(bs);
+   ecore_shutdown();
+   return 0;
+}
+/* Read a page of _test_pages_fill() rows through a mapping that the store
+ * handed out. */
+static void
+_test_page_mapping_check(const TermSrvBacklogPage *page, uint32_t page_id)
+{
+   const TermSrvCell *cells = _test_page_cells(page);
+   Termcell row[TEST_ROW_W];
+   uint32_t i, n = atomic_load(&page->num_entries);
+
+   assert(page->magic == TERMSRV_BACKLOG_MAGIC && page->page_id == page_id);
+   assert(n == TERMSRV_BACKLOG_PAGE_ENTRIES);
+   for (i = 0; i < n; i++)
+     {
+        _test_row_fill(row, TEST_ROW_W,
+                       'a' + (page_id * TERMSRV_BACKLOG_PAGE_ENTRIES + i) % 26);
+        assert(atomic_load(&page->entry_w[i]) == TEST_ROW_W);
+        assert(!memcmp(&cells[page->entry_off[i]], row, sizeof(row)));
+     }
+}
+
+static void
+_test_held_evict(BacklogStoreBacking backing)
+{
+   const TermSrvBacklogPage *raw, *rebuilt;
+   size_t rebuilt_size;
+   BacklogStore *bs;
+
+   ecore_init();
+   /* a raw page, held, outlives its eviction until released */
+   bs = backlog_store_new("test", backing, 300);
+   assert(bs);
+   _test_pages_fill(bs, 0, 300);
+   backlog_store_hold(bs, 0);
+   raw = backlog_store_page_get(bs, 0);
+   assert(raw);
+   _test_pages_fill(bs, 300, 300);
+   assert(backlog_store_first_id(bs) > 0);
+   assert(!backlog_store_page_exists(bs, 0));
+   assert(!backlog_store_page_get(bs, 0));
+   assert(backlog_store_page_fd(bs, 0) == -1);
+   backlog_store_hold(bs, 0);
+   _test_page_mapping_check(raw, 0);
+#if defined(__linux__)
+   assert(_test_range_mapped(raw, TERMSRV_BACKLOG_PAGE_SIZE));
+#endif
+   backlog_store_release(bs, 0);
+#if defined(__linux__)
+   assert(!_test_range_mapped(raw, TERMSRV_BACKLOG_PAGE_SIZE));
+#endif
+   assert(!bs->detached);
+   backlog_store_release(bs, 0);
+   backlog_store_free(bs);
+
+   /* so does a compressed page, through its rebuilt mapping, held twice */
+   bs = backlog_store_new("test", backing, 300);
+   assert(bs);
+   _test_pages_fill(bs, 0, 300);
+   backlog_store_maintain(bs, ecore_time_get() + 6.0);
+   _test_jobs_wait(bs);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+   backlog_store_hold(bs, 0);
+   backlog_store_hold(bs, 0);
+   rebuilt = backlog_store_page_get(bs, 0);
+   assert(rebuilt);
+   rebuilt_size = _page_find(bs, 0)->export_size;
+   _test_pages_fill(bs, 300, 300);
+   assert(!backlog_store_page_exists(bs, 0));
+   _test_page_mapping_check(rebuilt, 0);
+   backlog_store_release(bs, 0);
+   _test_page_mapping_check(rebuilt, 0);
+#if defined(__linux__)
+   assert(_test_range_mapped(rebuilt, rebuilt_size));
+#endif
+   backlog_store_release(bs, 0);
+#if defined(__linux__)
+   assert(!_test_range_mapped(rebuilt, rebuilt_size));
+#else
+   (void)rebuilt_size;
+#endif
+   assert(!bs->detached);
+   backlog_store_free(bs);
+
+   /* freeing the store ends the holds */
+   bs = backlog_store_new("test", backing, 300);
+   assert(bs);
+   _test_pages_fill(bs, 0, 300);
+   backlog_store_hold(bs, 0);
+   raw = backlog_store_page_get(bs, 0);
+   _test_pages_fill(bs, 300, 300);
+   assert(eina_list_count(bs->detached) == 1);
+   backlog_store_free(bs);
+#if defined(__linux__)
+   assert(!_test_range_mapped(raw, TERMSRV_BACKLOG_PAGE_SIZE));
+#endif
+   ecore_shutdown();
+}
+
+/* Test: an evicted page that is held keeps its mapping, raw or rebuilt,
+ * until its last release or until the store is freed. */
+int
+tytest_backlog_store_held_evict(void)
+{
+   _test_backings_run(_test_held_evict);
    return 0;
 }
 #endif

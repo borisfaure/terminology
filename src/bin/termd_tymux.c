@@ -437,17 +437,24 @@ _client_page_held(const Client *client, uint32_t page_id)
                                    (void *)(uintptr_t)page_id) != NULL;
 }
 
-/* Drop the holds on pages the store evicted since: the client has no reason
- * to release them, and the list must not grow with the session. */
+/* Release the holds on pages the store evicted since: the client has no
+ * reason to, the list must not grow with the session, and the store keeps
+ * an evicted page mapped until its last hold goes. */
 static void
 _client_pages_prune(Client *client)
 {
-   uint32_t first = backlog_store_first_id(client->td->backlog);
+   BacklogStore *backlog = client->td->backlog;
+   uint32_t first = backlog_store_first_id(backlog);
 
    while (client->held_pages &&
           (uintptr_t)eina_list_data_get(client->held_pages) < first)
-     client->held_pages = eina_list_remove_list(client->held_pages,
-                                                client->held_pages);
+     {
+        uint32_t page_id = (uintptr_t)eina_list_data_get(client->held_pages);
+
+        backlog_store_release(backlog, page_id);
+        client->held_pages = eina_list_remove_list(client->held_pages,
+                                                   client->held_pages);
+     }
 }
 
 static int
@@ -785,7 +792,8 @@ termd_tymux_new(const char *name, const char *cmd)
    td->config->scrollback = TERMD_TYMUX_PTY_BACKLOG;
    td->config->term_type = TERM_TYPE_XTERM_256COLOR;
 
-   td->backlog = backlog_store_new(name, TERMD_TYMUX_SCROLLBACK);
+   td->backlog = backlog_store_new(name, BACKLOG_STORE_MEMFD,
+                                   TERMD_TYMUX_SCROLLBACK);
    if (!td->backlog)
      goto err;
    td->backlog_timer = ecore_timer_add(BACKLOG_MAINTAIN_SECONDS,

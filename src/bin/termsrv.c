@@ -524,56 +524,6 @@ termsrv_msg_send(int fd, TermSrvMsgType type,
    return termsrv_msg_send_fd(fd, type, payload, size, -1);
 }
 
-int
-termsrv_backlog_map_page_append(void *buf, uint32_t bufsz, uint32_t *off,
-                                uint32_t page_id, uint32_t num_entries,
-                                const _Atomic uint32_t *widths)
-{
-   uint64_t need = 2 * sizeof(uint32_t) +
-      (uint64_t)num_entries * sizeof(uint32_t);
-   unsigned char *out = buf;
-   uint32_t i;
-
-   if (num_entries > TERMSRV_BACKLOG_PAGE_ENTRIES ||
-       *off > bufsz || need > (uint64_t)(bufsz - *off))
-     return -1;
-   memcpy(out + *off, &page_id, sizeof(page_id));
-   memcpy(out + *off + sizeof(page_id), &num_entries, sizeof(num_entries));
-   *off += 2 * sizeof(uint32_t);
-   for (i = 0; i < num_entries; i++)
-     {
-        uint32_t w = atomic_load_explicit(&widths[i], memory_order_relaxed);
-
-        memcpy(out + *off, &w, sizeof(w));
-        *off += sizeof(w);
-     }
-   return 0;
-}
-
-int
-termsrv_backlog_map_page_next(const void *payload, uint32_t size,
-                              uint32_t *off, uint32_t *page_id,
-                              uint32_t *num_entries, const uint32_t **widths)
-{
-   const unsigned char *in = payload;
-   uint32_t count;
-
-   if (*off == size)
-     return 0;
-   if (*off > size || size - *off < 2 * sizeof(uint32_t))
-     return -1;
-   memcpy(&count, in + *off + sizeof(uint32_t), sizeof(count));
-   if (count > TERMSRV_BACKLOG_PAGE_ENTRIES ||
-       (uint64_t)count * sizeof(uint32_t) >
-       (uint64_t)(size - *off - 2 * sizeof(uint32_t)))
-     return -1;
-   memcpy(page_id, in + *off, sizeof(*page_id));
-   *num_entries = count;
-   *widths = (const uint32_t *)(in + *off + 2 * sizeof(uint32_t));
-   *off += 2 * sizeof(uint32_t) + count * (uint32_t)sizeof(uint32_t);
-   return 1;
-}
-
 /* What one call reads at most, so that a fast peer cannot keep the other
  * end busy */
 #define READER_FILL_MAX (4 * (TERMSRV_MAX_MSG_PAYLOAD + sizeof(TermSrvMsgHdr)))
