@@ -128,20 +128,36 @@ typedef struct
    Eina_Semaphore     done;
 } BacklogStoreJob;
 
-/* The rebuild of a COMPRESSED page of an ANON store, ahead of its use: the
- * worker reads its own copies, as the page may let go of its blob */
+/* Who backlog_store_page_fd_async() calls once a rebuild ends */
+typedef struct
+{
+   void (*done)(void *data, uint32_t page_id, int fd);
+   void  *data;
+} BacklogStoreWaiter;
+
+/* The rebuild of a COMPRESSED page on a thread: for an ANON store into
+ * anonymous memory, ahead of its use, for a MEMFD store into a memfd, for
+ * the waiters. The worker reads the blob and header of the page: a page
+ * that lets go of them first hands them over, and the rebuild is stale. */
 typedef struct
 {
    BacklogStore       *bs; /* NULL once the store is gone */
    uint32_t            page_id;
    Eina_Binbuf        *blob;
    TermSrvBacklogPage *header;
+   Eina_Bool           stored_raw;
+   Eina_Bool           stale; /* blob and header are its own */
+   Eina_Bool           ending; /* the worker is done with them */
+   Eina_Bool           ran; /* else the job was cancelled before it ran */
    uint32_t            header_size;
    size_t              cells_size;
    size_t              map_size;
+   size_t              file_size;
+   char                memfd_name[128]; /* empty for an ANON store */
    void               *map; /* the rebuilt page, NULL if it failed */
-   Eina_Bool           ran; /* else the job was cancelled before it ran */
-} BacklogStorePrefetch;
+   int                 fd; /* not counted in _memfds until installed */
+   Eina_List          *waiters;
+} BacklogStoreRebuild;
 
 struct tag_BacklogStore
 {
@@ -155,7 +171,7 @@ struct tag_BacklogStore
    uint32_t            head_cells;
    uint64_t            total_entries;
    Eina_List          *jobs;
-   Eina_List          *prefetches;
+   Eina_List          *rebuilds;
    void              (*prefetch_cb)(void *data, uint32_t page_id);
    void               *prefetch_data;
    /* evicted pages still held, each a BacklogStorePage of its own */
@@ -177,6 +193,8 @@ struct tag_BacklogStore
 
 /* Compression jobs not ended yet, of every store */
 static unsigned int _jobs_alive = 0;
+/* Rebuilds not ended yet, of every store */
+static unsigned int _rebuilds_alive = 0;
 /* The MEMFD stores of the process share a budget of memfds */
 static Eina_List *_memfd_stores = NULL;
 static uint32_t _memfds = 0;
@@ -273,16 +291,47 @@ _page_export_drop(BacklogStorePage *page)
    _page_fd_close(&page->export_fd);
 }
 
+/* The rebuild of page_id whose worker may still read the page */
+static BacklogStoreRebuild *
+_rebuild_find(BacklogStore *bs, uint32_t page_id)
+{
+   BacklogStoreRebuild *rebuild;
+   Eina_List *l;
+
+   EINA_LIST_FOREACH(bs->rebuilds, l, rebuild)
+     {
+        if ((rebuild->page_id == page_id) && !rebuild->stale &&
+            !rebuild->ending)
+          return rebuild;
+     }
+   return NULL;
+}
+
+/* For a COMPRESSED page about to free its blob and header: a rebuild still
+ * reading them takes them over. */
+static void
+_page_rebuild_hand_over(BacklogStore *bs, BacklogStorePage *page)
+{
+   BacklogStoreRebuild *rebuild = _rebuild_find(bs, page->id);
+
+   if (!rebuild)
+     return;
+   rebuild->stale = EINA_TRUE;
+   page->header = NULL;
+   page->blob = NULL;
+}
+
 /* A page whose job outlives the store has no header left: the job owns
  * its mapping. */
 static void
-_page_close(BacklogStorePage *page)
+_page_close(BacklogStore *bs, BacklogStorePage *page)
 {
    free(page->widths);
    free(page->links.refs);
    free(page->blocks.refs);
    if (page->state == PAGE_COMPRESSED)
      {
+        _page_rebuild_hand_over(bs, page);
         free(page->header);
         eina_binbuf_free(page->blob);
         _page_export_drop(page);
@@ -293,24 +342,29 @@ _page_close(BacklogStorePage *page)
    _page_fd_close(&page->fd);
 }
 
-#if defined(__linux__)
-static void *
-_page_memfd_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
-                size_t size, int *fd_out)
+static void
+_page_memfd_name(const BacklogStore *bs, const char *kind, uint32_t page_id,
+                 char *memfd_name, size_t len)
 {
-   char memfd_name[128];
+   snprintf(memfd_name, len, "%s-%s-%u", kind, bs->name, page_id);
+}
+
+#if defined(__linux__)
+/* Safe to call from any thread: the memfd is not counted in _memfds. */
+static void *
+_memfd_map(const char *memfd_name, size_t file_size, size_t size,
+           int *fd_out)
+{
    void *map;
    int fd;
 
-   snprintf(memfd_name, sizeof(memfd_name), "%s-%s-%u", kind, bs->name,
-            page_id);
    fd = memfd_create(memfd_name, MFD_CLOEXEC);
    if (fd < 0)
      {
         ERR("memfd_create: %s", strerror(errno));
         return NULL;
      }
-   if (ftruncate(fd, bs->geo.page_size) < 0)
+   if (ftruncate(fd, file_size) < 0)
      {
         ERR("ftruncate: %s", strerror(errno));
         close(fd);
@@ -324,19 +378,31 @@ _page_memfd_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
         return NULL;
      }
    *fd_out = fd;
-   _memfds++;
    return map;
 }
 #else
 /* backlog_store_new() makes no MEMFD store off Linux */
 static void *
-_page_memfd_map(const BacklogStore *bs EINA_UNUSED,
-                const char *kind EINA_UNUSED, uint32_t page_id EINA_UNUSED,
-                size_t size EINA_UNUSED, int *fd_out EINA_UNUSED)
+_memfd_map(const char *memfd_name EINA_UNUSED, size_t file_size EINA_UNUSED,
+           size_t size EINA_UNUSED, int *fd_out EINA_UNUSED)
 {
    return NULL;
 }
 #endif
+
+static void *
+_page_memfd_map(const BacklogStore *bs, const char *kind, uint32_t page_id,
+                size_t size, int *fd_out)
+{
+   char memfd_name[128];
+   void *map;
+
+   _page_memfd_name(bs, kind, page_id, memfd_name, sizeof(memfd_name));
+   map = _memfd_map(memfd_name, bs->geo.page_size, size, fd_out);
+   if (map)
+     _memfds++;
+   return map;
+}
 
 /* Safe to call from any thread. */
 static void *
@@ -695,7 +761,7 @@ _page_recycle(BacklogStore *bs, BacklogStorePage *page)
    bs->spare = page->header;
    bs->spare_used = page->header_size + page->cells_size;
    page->header = NULL;
-   _page_close(page);
+   _page_close(bs, page);
    return EINA_TRUE;
 }
 
@@ -715,7 +781,7 @@ _evict(BacklogStore *bs)
           {
              _page_refs_release(bs, &bs->pages[0]);
              if (!_page_recycle(bs, &bs->pages[0]))
-               _page_close(&bs->pages[0]);
+               _page_close(bs, &bs->pages[0]);
           }
         /* without memory to keep it, the page stays until a later append */
         else if (!_page_detach(bs, &bs->pages[0]))
@@ -762,7 +828,7 @@ void
 backlog_store_free(BacklogStore *bs)
 {
    BacklogStorePage *detached;
-   BacklogStorePrefetch *prefetch;
+   BacklogStoreRebuild *rebuild;
    BacklogStoreJob *job;
    uint32_t i;
 
@@ -786,18 +852,18 @@ backlog_store_free(BacklogStore *bs)
         job->orphan_size = page->map_size;
         page->header = NULL;
      }
-   EINA_LIST_FREE(bs->prefetches, prefetch)
-     prefetch->bs = NULL;
    for (i = 0; i < bs->count + bs->parked; i++)
      {
         _page_refs_release(bs, &bs->pages[i]);
-        _page_close(&bs->pages[i]);
+        _page_close(bs, &bs->pages[i]);
      }
    EINA_LIST_FREE(bs->detached, detached)
      {
-        _page_close(detached);
+        _page_close(bs, detached);
         free(detached);
      }
+   EINA_LIST_FREE(bs->rebuilds, rebuild)
+     rebuild->bs = NULL;
    if (bs->spare)
      munmap(bs->spare, bs->geo.page_size);
    free(bs->pages);
@@ -1053,6 +1119,22 @@ backlog_store_memory_get(const BacklogStore *bs)
    return bytes;
 }
 
+/* Write a page back from its header and the blob of its cells into map.
+ * Safe to call from any thread. */
+static Eina_Bool
+_page_rebuild(unsigned char *map, const TermSrvBacklogPage *header,
+              uint32_t header_size, const Eina_Binbuf *blob,
+              Eina_Bool stored_raw, size_t cells_size)
+{
+   memcpy(map, header, header_size);
+   if (stored_raw)
+     {
+        memcpy(map + header_size, eina_binbuf_string_get(blob), cells_size);
+        return EINA_TRUE;
+     }
+   return backlog_uncompress(blob, map + header_size, cells_size);
+}
+
 /* Rebuild a COMPRESSED page into export_map, in the layout it had, mapped
  * as a whole page so that it can be the head again. It expands on the
  * calling thread: up to TERMSRV_BACKLOG_PAGE_SEAL_CELLS cells, which takes
@@ -1067,12 +1149,8 @@ _page_export(const BacklogStore *bs, BacklogStorePage *page)
    map = _page_map(bs, "ty-export", page->id, size, &fd);
    if (!map)
      return EINA_FALSE;
-   memcpy(map, page->header, page->header_size);
-   if (page->stored_raw)
-     memcpy(map + page->header_size, eina_binbuf_string_get(page->blob),
-            page->cells_size);
-   else if (!backlog_uncompress(page->blob, map + page->header_size,
-                                page->cells_size))
+   if (!_page_rebuild(map, page->header, page->header_size, page->blob,
+                      page->stored_raw, page->cells_size))
      {
         ERR("cannot rebuild page %u of '%s'", page->id,
             bs->name);
@@ -1150,76 +1228,202 @@ backlog_store_prefetch_cb_set(BacklogStore *bs,
 }
 
 static void
-_prefetch_worker(void *data, Ecore_Thread *thread EINA_UNUSED)
+_rebuild_worker(void *data, Ecore_Thread *thread EINA_UNUSED)
 {
-   BacklogStorePrefetch *prefetch = data;
-   unsigned char *map = _page_anon_map(prefetch->map_size);
+   BacklogStoreRebuild *rebuild = data;
+   unsigned char *map;
 
-   prefetch->ran = EINA_TRUE;
+   rebuild->ran = EINA_TRUE;
+   if (rebuild->memfd_name[0])
+     map = _memfd_map(rebuild->memfd_name, rebuild->file_size,
+                      rebuild->map_size, &rebuild->fd);
+   else
+     map = _page_anon_map(rebuild->map_size);
    if (!map)
      return;
-   memcpy(map, prefetch->header, prefetch->header_size);
-   if (!backlog_uncompress(prefetch->blob, map + prefetch->header_size,
-                           prefetch->cells_size))
+   if (!_page_rebuild(map, rebuild->header, rebuild->header_size,
+                      rebuild->blob, rebuild->stored_raw,
+                      rebuild->cells_size))
      {
-        munmap(map, prefetch->map_size);
+        munmap(map, rebuild->map_size);
+        if (rebuild->fd >= 0)
+          close(rebuild->fd);
+        rebuild->fd = -1;
         return;
      }
-   prefetch->map = map;
+   rebuild->map = map;
 }
 
-/* Install the rebuilt page, unless the page got one meanwhile, or is gone */
 static void
-_prefetch_done(void *data, Ecore_Thread *thread EINA_UNUSED)
+_rebuild_free(BacklogStoreRebuild *rebuild)
 {
-   BacklogStorePrefetch *prefetch = data;
-   BacklogStore *bs = prefetch->bs;
+   void *waiter;
 
-   if (bs)
+   if (rebuild->map)
+     munmap(rebuild->map, rebuild->map_size);
+   if (rebuild->fd >= 0)
+     close(rebuild->fd);
+   if (rebuild->stale)
      {
-        BacklogStorePage *page = _page_find(bs, prefetch->page_id);
-
-        bs->prefetches = eina_list_remove(bs->prefetches, prefetch);
-        if (page && (page->state == PAGE_COMPRESSED) && !page->export_map &&
-            prefetch->map)
-          {
-             page->export_map = prefetch->map;
-             page->export_size = prefetch->map_size;
-             page->export_fd = -1;
-             page->idle_since = ecore_time_get();
-             prefetch->map = NULL;
-          }
-        else if (!prefetch->map && prefetch->ran)
-          ERR("cannot rebuild page %u of '%s' ahead", prefetch->page_id,
-              bs->name);
-        if (bs->prefetch_cb)
-          bs->prefetch_cb(bs->prefetch_data, prefetch->page_id);
+        free(rebuild->header);
+        eina_binbuf_free(rebuild->blob);
      }
-   if (prefetch->map)
-     munmap(prefetch->map, prefetch->map_size);
-   eina_binbuf_free(prefetch->blob);
-   free(prefetch->header);
-   free(prefetch);
+   EINA_LIST_FREE(rebuild->waiters, waiter)
+     free(waiter);
+   _rebuilds_alive--;
+   free(rebuild);
 }
 
-static BacklogStorePrefetch *
-_prefetch_find(BacklogStore *bs, uint32_t page_id)
+/* What backlog_store_page_fd() would give without a rebuild */
+static int
+_page_fd_ready(BacklogStore *bs, uint32_t page_id)
 {
-   BacklogStorePrefetch *prefetch;
-   Eina_List *l;
+   BacklogStorePage *page = _page_find(bs, page_id);
 
-   EINA_LIST_FOREACH(bs->prefetches, l, prefetch)
+   if (!page)
+     return -1;
+   page->idle_since = ecore_time_get();
+   if (page->state == PAGE_COMPRESSED)
+     return page->export_fd;
+   return page->fd;
+}
+
+/* Install the rebuilt page, unless the page got one meanwhile, was reopened
+ * or is gone, then give the waiters what the page now has. Also called
+ * when the worker never ran. */
+static void
+_rebuild_end(void *data, Ecore_Thread *thread EINA_UNUSED)
+{
+   BacklogStoreRebuild *rebuild = data;
+   BacklogStore *bs = rebuild->bs;
+   BacklogStorePage *page;
+   BacklogStoreWaiter *waiter;
+
+   if (!bs)
      {
-        if (prefetch->page_id == page_id)
-          return prefetch;
+        _rebuild_free(rebuild);
+        return;
      }
-   return NULL;
+   page = _page_find(bs, rebuild->page_id);
+   if (!rebuild->stale && page && (page->state == PAGE_COMPRESSED) &&
+       !page->export_map && rebuild->map)
+     {
+        page->export_map = rebuild->map;
+        page->export_size = rebuild->map_size;
+        page->export_fd = rebuild->fd;
+        if (rebuild->fd >= 0)
+          _memfds++;
+        page->idle_since = ecore_time_get();
+        rebuild->map = NULL;
+        rebuild->fd = -1;
+     }
+   else if (!rebuild->map && rebuild->ran)
+     ERR("cannot rebuild page %u of '%s'", rebuild->page_id, bs->name);
+   rebuild->ending = EINA_TRUE;
+   /* a waiter may free the store */
+   while (rebuild->bs && rebuild->waiters)
+     {
+        waiter = eina_list_data_get(rebuild->waiters);
+        rebuild->waiters = eina_list_remove_list(rebuild->waiters,
+                                                 rebuild->waiters);
+        waiter->done(waiter->data, rebuild->page_id,
+                     _page_fd_ready(bs, rebuild->page_id));
+        free(waiter);
+     }
+   if (rebuild->bs)
+     {
+        bs->rebuilds = eina_list_remove(bs->rebuilds, rebuild);
+        if ((bs->backing == BACKLOG_STORE_ANON) && bs->prefetch_cb)
+          bs->prefetch_cb(bs->prefetch_data, rebuild->page_id);
+     }
+   _rebuild_free(rebuild);
+}
+
+/* A rebuild of the COMPRESSED page, not started yet: add its waiters
+ * before ecore_thread_run(), which may end it at once. */
+static BacklogStoreRebuild *
+_rebuild_new(BacklogStore *bs, BacklogStorePage *page)
+{
+   BacklogStoreRebuild *rebuild = calloc(1, sizeof(*rebuild));
+
+   if (!rebuild)
+     return NULL;
+   rebuild->bs = bs;
+   rebuild->page_id = page->id;
+   rebuild->blob = page->blob;
+   rebuild->header = page->header;
+   rebuild->stored_raw = page->stored_raw;
+   rebuild->header_size = page->header_size;
+   rebuild->cells_size = page->cells_size;
+   rebuild->map_size = page->map_size;
+   rebuild->file_size = bs->geo.page_size;
+   rebuild->fd = -1;
+   if (bs->backing == BACKLOG_STORE_MEMFD)
+     _page_memfd_name(bs, "ty-export", page->id, rebuild->memfd_name,
+                      sizeof(rebuild->memfd_name));
+   bs->rebuilds = eina_list_append(bs->rebuilds, rebuild);
+   _rebuilds_alive++;
+   return rebuild;
+}
+
+static void
+_rebuild_run(BacklogStoreRebuild *rebuild)
+{
+   /* when the job cannot run, the cancel callback is called at once */
+   ecore_thread_run(_rebuild_worker, _rebuild_end, _rebuild_end, rebuild);
+}
+
+Eina_Bool
+backlog_store_page_fd_async(BacklogStore *bs, uint32_t page_id,
+                            void (*done)(void *data, uint32_t page_id, int fd),
+                            void *data)
+{
+   BacklogStoreRebuild *rebuild;
+   BacklogStoreWaiter *waiter;
+   BacklogStorePage *page;
+   Eina_Bool started = EINA_FALSE;
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
+   EINA_SAFETY_ON_NULL_RETURN_VAL(done, EINA_FALSE);
+   page = _page_find(bs, page_id);
+   if (!page)
+     return EINA_FALSE;
+   if ((bs->backing != BACKLOG_STORE_MEMFD) ||
+       (page->state != PAGE_COMPRESSED) || page->export_map)
+     {
+        done(data, page_id, backlog_store_page_fd(bs, page_id));
+        return EINA_TRUE;
+     }
+   page->idle_since = ecore_time_get();
+   rebuild = _rebuild_find(bs, page_id);
+   if (!rebuild)
+     {
+        rebuild = _rebuild_new(bs, page);
+        started = (rebuild != NULL);
+     }
+   waiter = rebuild ? malloc(sizeof(*waiter)) : NULL;
+   if (waiter)
+     {
+        waiter->done = done;
+        waiter->data = data;
+        rebuild->waiters = eina_list_append(rebuild->waiters, waiter);
+        if (eina_list_last_data_get(rebuild->waiters) != waiter)
+          {
+             free(waiter);
+             waiter = NULL;
+          }
+     }
+   if (started)
+     _rebuild_run(rebuild);
+   if (!waiter)
+     done(data, page_id, -1);
+   return EINA_TRUE;
 }
 
 Eina_Bool
 backlog_store_page_prefetch(BacklogStore *bs, uint32_t page_id)
 {
-   BacklogStorePrefetch *prefetch;
+   BacklogStoreRebuild *rebuild;
    BacklogStorePage *page;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
@@ -1227,31 +1431,12 @@ backlog_store_page_prefetch(BacklogStore *bs, uint32_t page_id)
    if (!page || (bs->backing != BACKLOG_STORE_ANON) ||
        (page->state != PAGE_COMPRESSED) || page->export_map)
      return EINA_FALSE;
-   if (_prefetch_find(bs, page_id))
+   if (_rebuild_find(bs, page_id))
      return EINA_TRUE;
-   prefetch = calloc(1, sizeof(*prefetch));
-   if (!prefetch)
+   rebuild = _rebuild_new(bs, page);
+   if (!rebuild)
      return EINA_FALSE;
-   prefetch->header = malloc(page->header_size);
-   prefetch->blob = eina_binbuf_new();
-   if (!prefetch->header || !prefetch->blob ||
-       !eina_binbuf_append_buffer(prefetch->blob, page->blob))
-     {
-        eina_binbuf_free(prefetch->blob);
-        free(prefetch->header);
-        free(prefetch);
-        return EINA_FALSE;
-     }
-   memcpy(prefetch->header, page->header, page->header_size);
-   prefetch->bs = bs;
-   prefetch->page_id = page_id;
-   prefetch->header_size = page->header_size;
-   prefetch->cells_size = page->cells_size;
-   prefetch->map_size = page->map_size;
-   bs->prefetches = eina_list_append(bs->prefetches, prefetch);
-   /* when the job cannot run, the cancel callback is called at once */
-   ecore_thread_run(_prefetch_worker, _prefetch_done, _prefetch_done,
-                    prefetch);
+   _rebuild_run(rebuild);
    return EINA_TRUE;
 }
 
@@ -1291,7 +1476,7 @@ backlog_store_release(BacklogStore *bs, uint32_t page_id)
           {
              bs->detached = eina_list_remove_list(bs->detached, l);
              if (!_page_recycle(bs, page))
-               _page_close(page);
+               _page_close(bs, page);
              free(page);
           }
         return;
@@ -1521,6 +1706,7 @@ _page_reopen(BacklogStore *bs, BacklogStorePage *page)
      {
         if (!page->export_map && !_page_export(bs, page))
           return EINA_FALSE;
+        _page_rebuild_hand_over(bs, page);
         free(page->header);
         eina_binbuf_free(page->blob);
         page->blob = NULL;
@@ -1713,7 +1899,7 @@ backlog_store_maintain(BacklogStore *bs, double now)
         else
           pending = EINA_TRUE;
      }
-   return pending || bs->jobs || bs->prefetches;
+   return pending || bs->jobs || bs->rebuilds;
 }
 
 uint32_t
@@ -2182,12 +2368,10 @@ _test_pages_fill(BacklogStore *bs, uint32_t first, uint32_t count)
      }
 }
 
-/* Compare page_id as a client would read it with the rows
- * _test_pages_fill() stored. */
+/* Compare page, of page_id, with the rows _test_pages_fill() stored. */
 static void
-_test_page_check(BacklogStore *bs, uint32_t page_id)
+_test_page_rows_check(const TermSrvBacklogPage *page, uint32_t page_id)
 {
-   const TermSrvBacklogPage *page = _test_page_map(bs, page_id);
    const TermSrvCell *cells = _test_page_cells(page);
    uint32_t i, j, n = atomic_load(&page->num_entries);
    Termcell row[TEST_ROW_W];
@@ -2204,6 +2388,16 @@ _test_page_check(BacklogStore *bs, uint32_t page_id)
           assert(!memcmp(&cells[_test_off(page)[i] + j], &row[j],
                          sizeof(row[j])));
      }
+}
+
+/* Compare page_id as a client would read it with the rows
+ * _test_pages_fill() stored. */
+static void
+_test_page_check(BacklogStore *bs, uint32_t page_id)
+{
+   const TermSrvBacklogPage *page = _test_page_map(bs, page_id);
+
+   _test_page_rows_check(page, page_id);
    _test_page_unmap(bs, page);
 }
 
@@ -3888,6 +4082,181 @@ tytest_backlog_store_fd_budget(void)
    backlog_store_free(anon);
 
    backlog_store_fd_budget_set(UINT32_MAX);
+   assert(_test_fd_count() == fds);
+   ecore_shutdown();
+#endif
+   return 0;
+}
+
+#if defined(__linux__)
+typedef struct
+{
+   uint32_t calls;
+   uint32_t page_id;
+   int      fd; /* a duplicate of the one given, or -1 */
+} Test_Fd_Async;
+
+static void
+_test_fd_async_done(void *data, uint32_t page_id, int fd)
+{
+   Test_Fd_Async *got = data;
+
+   got->calls++;
+   got->page_id = page_id;
+   got->fd = (fd >= 0) ? dup(fd) : -1;
+}
+
+static Eina_Bool
+_test_rebuilds_poll_cb(void *data EINA_UNUSED)
+{
+   if (_rebuilds_alive == 0)
+     ecore_main_loop_quit();
+   return ECORE_CALLBACK_RENEW;
+}
+
+/* Run the main loop until the rebuilds of every store, freed ones
+ * included, have ended. */
+static void
+_test_rebuilds_wait(void)
+{
+   Test_Wait wait = { NULL, EINA_FALSE };
+   Ecore_Timer *poll = ecore_timer_add(0.005, _test_rebuilds_poll_cb, NULL);
+   Ecore_Timer *timeout = ecore_timer_add(20.0, _test_timeout_cb, &wait);
+
+   ecore_main_loop_begin();
+   assert(!wait.timed_out);
+   ecore_timer_del(poll);
+   ecore_timer_del(timeout);
+}
+
+static void
+_test_fd_async_check(BacklogStore *bs, Test_Fd_Async *got, uint32_t page_id)
+{
+   const TermSrvBacklogPage *page;
+
+   assert(got->calls == 1);
+   assert(got->page_id == page_id);
+   assert(got->fd >= 0);
+   page = mmap(NULL, bs->geo.page_size, PROT_READ, MAP_SHARED, got->fd, 0);
+   assert(page != MAP_FAILED);
+   assert(page->page_id == page_id);
+   _test_page_rows_check(page, page_id);
+   munmap((void *)page, bs->geo.page_size);
+   close(got->fd);
+   got->fd = -1;
+   got->calls = 0;
+}
+
+/* Pages 0 and 1 compressed, the head 2 raw with 88 entries */
+static BacklogStore *
+_test_fd_async_store_new(BacklogStoreBacking backing, uint32_t max_entries)
+{
+   BacklogStore *bs = _test_store_new(backing, max_entries);
+
+   _test_pages_fill(bs, 0, 2 * _TEST_ENTRIES + 88);
+   backlog_store_maintain(bs, ecore_time_get() + 6.0);
+   _test_jobs_wait(bs);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+   assert(_page_find(bs, 1)->state == PAGE_COMPRESSED);
+   assert(!_page_find(bs, 0)->export_map && !_page_find(bs, 1)->export_map);
+   return bs;
+}
+#endif
+
+/* Test: backlog_store_page_fd_async() rebuilds a compressed page of a MEMFD
+ * store on a thread, once for all who ask meanwhile, and gives a raw or
+ * rebuilt page at once. A page reopened by pop meanwhile is given as it
+ * now is, an evicted one as -1, and nothing is given once the store is
+ * freed. */
+int
+tytest_backlog_store_page_fd_async(void)
+{
+#if defined(__linux__)
+   Test_Fd_Async got = { 0, 0, -1 }, got2 = { 0, 0, -1 };
+   BacklogStore *bs;
+   unsigned int fds;
+   uint32_t raw_fds, i;
+
+   ecore_init();
+   fds = _test_fd_count();
+   bs = _test_fd_async_store_new(BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   raw_fds = backlog_store_raw_fds_get();
+   assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done, &got));
+   assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done, &got2));
+   assert(got.calls == 0 && got2.calls == 0);
+   assert(!_page_find(bs, 0)->export_map);
+   assert(backlog_store_raw_fds_get() == raw_fds);
+   _test_rebuilds_wait();
+   assert(_page_find(bs, 0)->export_map);
+   assert(backlog_store_raw_fds_get() == raw_fds + 1);
+   _test_fd_async_check(bs, &got, 0);
+   _test_fd_async_check(bs, &got2, 0);
+
+   /* the rebuilt page and the raw head come at once */
+   assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done, &got));
+   _test_fd_async_check(bs, &got, 0);
+   assert(backlog_store_page_fd_async(bs, 2, _test_fd_async_done, &got));
+   _test_fd_async_check(bs, &got, 2);
+   assert(!backlog_store_page_fd_async(bs, 3, _test_fd_async_done, &got));
+   assert(got.calls == 0);
+
+   /* pop makes page 1 the head again while it is rebuilt: the rebuild is
+    * dropped, and the reopened page given */
+   assert(backlog_store_page_fd_async(bs, 1, _test_fd_async_done, &got));
+   for (i = 0; i <= 88; i++)
+     assert(backlog_store_pop(bs));
+   assert(backlog_store_count(bs) == 2);
+   assert(_page_find(bs, 1)->state == PAGE_RAW);
+   assert(got.calls == 0);
+   _test_rebuilds_wait();
+   _test_fd_async_check(bs, &got, 1);
+   assert(backlog_store_raw_fds_get() == raw_fds + 2);
+   backlog_store_free(bs);
+   assert(backlog_store_raw_fds_get() == 0);
+
+   /* the pages are evicted while they are rebuilt, one closed, one held */
+   bs = _test_fd_async_store_new(BACKLOG_STORE_MEMFD, 2 * _TEST_ENTRIES);
+   backlog_store_hold(bs, 1);
+   assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done, &got));
+   assert(backlog_store_page_fd_async(bs, 1, _test_fd_async_done, &got2));
+   _test_pages_fill(bs, 2 * _TEST_ENTRIES + 88, 2 * _TEST_ENTRIES);
+   assert(backlog_store_first_id(bs) >= 2);
+   _test_rebuilds_wait();
+   assert(got.calls == 1 && got.fd == -1);
+   assert(got2.calls == 1 && got2.fd == -1);
+   got.calls = got2.calls = 0;
+   backlog_store_release(bs, 1);
+   assert(!bs->detached);
+   backlog_store_free(bs);
+
+   /* a held page rebuilt under fd pressure keeps its memfd */
+   bs = _test_fd_async_store_new(BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   backlog_store_hold(bs, 0);
+   backlog_store_fd_budget_set(0);
+   assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done, &got));
+   _test_rebuilds_wait();
+   backlog_store_maintain(bs, ecore_time_get());
+   assert(_page_find(bs, 0)->export_map);
+   _test_fd_async_check(bs, &got, 0);
+   backlog_store_fd_budget_set(UINT32_MAX);
+   _test_jobs_wait(bs);
+   backlog_store_free(bs);
+
+   /* the store goes first: done is never called */
+   bs = _test_fd_async_store_new(BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done, &got));
+   assert(backlog_store_page_fd_async(bs, 1, _test_fd_async_done, &got2));
+   backlog_store_free(bs);
+   _test_rebuilds_wait();
+   assert(got.calls == 0 && got2.calls == 0);
+
+   /* an ANON store has no memfd to give */
+   bs = _test_fd_async_store_new(BACKLOG_STORE_ANON, _TEST_SCROLLBACK);
+   assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done, &got));
+   assert(got.calls == 1 && got.fd == -1);
+   backlog_store_free(bs);
+
+   assert(backlog_store_raw_fds_get() == 0);
    assert(_test_fd_count() == fds);
    ecore_shutdown();
 #endif

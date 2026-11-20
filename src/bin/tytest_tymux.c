@@ -1597,3 +1597,219 @@ tytest_tymux_live_fd_budget(void)
 {
    return tytest_tymux_live_run(_live_fd_budget_body);
 }
+
+#define ASYNC_WIDE_CELLS (1u << 20)
+#define ASYNC_WIDE_LINE \
+   "head -c 1048576 /dev/zero | tr '\\0' a; echo; "
+
+static int
+_async_attach(TermSrvMsgAttached *attached)
+{
+   uint8_t mode = TSRV_ATTACH_READONLY;
+   int fd, shm_fd;
+
+   fd = termsrv_connect(SESSION);
+   assert(fd >= 0);
+   assert(termsrv_msg_send(fd, TSRV_MSG_ATTACH, &mode, sizeof(mode)) == 0);
+   assert(termsrv_recv_attached(fd, &shm_fd, attached) == 0);
+   close(shm_fd);
+   return fd;
+}
+
+/* The pages from first on that hold an entry of ASYNC_WIDE_CELLS cells, in
+ * wide[], up to max of them. Returns how many there are. */
+static unsigned int
+_async_wide_pages_find(int fd, TermSrvReader *reader, uint32_t first,
+                       uint32_t count, uint32_t *wide, unsigned int max)
+{
+   TermSrvMsgBacklogMapReq req = { first, count };
+   unsigned int found = 0;
+   void *payload;
+   uint32_t size, off = sizeof(req), page_id, num, i;
+   const uint32_t *widths;
+   int type;
+
+   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_MAP_REQ, &req,
+                           sizeof(req)) == 0);
+   for (;;)
+     {
+        type = _pages_recv(reader, fd, 5000, &payload, &size, NULL);
+        assert(type > 0);
+        if (type == TSRV_MSG_BACKLOG_MAP)
+          break;
+        free(payload);
+     }
+   while (termsrv_backlog_map_page_next(payload, size, &off, &page_id,
+                                        &num, &widths) > 0)
+     {
+        for (i = 0; i < num && found < max; i++)
+          {
+             if (widths[i] != ASYNC_WIDE_CELLS)
+               continue;
+             wide[found++] = page_id;
+             break;
+          }
+     }
+   free(payload);
+   return found;
+}
+
+/* The next PAGE from fd within 5 s, its id in *page_id and its memfd, -1
+ * if it came without one. Returns EINA_FALSE if none came. If notify is
+ * set, the NOTIFY messages read meanwhile are copied there. */
+static Eina_Bool
+_async_page_recv(int fd, TermSrvReader *reader, uint32_t *page_id,
+                 int *page_fd, TermSrvMsgNotify *notify)
+{
+   void *payload;
+   uint32_t size;
+   int type;
+
+   for (;;)
+     {
+        *page_fd = -1;
+        type = _pages_recv(reader, fd, 5000, &payload, &size, page_fd);
+        if (type <= 0)
+          return EINA_FALSE;
+        if (type == TSRV_MSG_BACKLOG_PAGE)
+          break;
+        if (notify && type == TSRV_MSG_NOTIFY && size == sizeof(*notify))
+          memcpy(notify, payload, sizeof(*notify));
+        free(payload);
+        if (*page_fd >= 0)
+          close(*page_fd);
+     }
+   assert(size == sizeof(TermSrvMsgBacklogPageId));
+   *page_id = ((TermSrvMsgBacklogPageId *)payload)->page_id;
+   free(payload);
+   return EINA_TRUE;
+}
+
+static void
+_async_page_req(int fd, uint32_t page_id)
+{
+   TermSrvMsgBacklogPageId req = { page_id };
+
+   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req,
+                           sizeof(req)) == 0);
+}
+
+/* page_fd maps a page that holds the line ASYNC_WIDE_LINE prints. */
+static void
+_async_wide_check(int page_fd, uint32_t page_id)
+{
+   const TermSrvBacklogPage *page;
+   const _Atomic uint32_t *w;
+   const TermSrvCell *cells;
+   struct stat st;
+   uint32_t i;
+
+   assert(fstat(page_fd, &st) == 0);
+   page = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, page_fd, 0);
+   assert(page != MAP_FAILED);
+   close(page_fd);
+   assert(page->magic == TERMSRV_BACKLOG_MAGIC);
+   assert(page->page_id == page_id);
+   w = termsrv_backlog_entry_w((TermSrvBacklogPage *)page,
+                               page->entries_per_page);
+   for (i = 0; i < page->num_entries && w[i] != ASYNC_WIDE_CELLS; i++)
+     ;
+   assert(i < page->num_entries);
+   cells = (const TermSrvCell *)((const unsigned char *)page +
+                                 page->header_size);
+   cells += termsrv_backlog_entry_off((TermSrvBacklogPage *)page)[i];
+   assert(cells[0].codepoint == 'a');
+   assert(cells[ASYNC_WIDE_CELLS - 1].codepoint == 'a');
+   munmap((void *)page, st.st_size);
+}
+
+/* The daemon rebuilds a compressed page on a thread before it answers: a
+ * client gone meanwhile gets nothing, the replies keep the order of the
+ * requests, and a reset that replaces the store meanwhile does not leave
+ * the client's later requests unanswered. */
+static int
+_live_page_async_body(void)
+{
+   TermSrvMsgAttached attached;
+   TermSrvMsgNotify notify = { 0 };
+   TermSrvReader reader = { 0 }, gone_reader = { 0 };
+   TermTymux *ts;
+   Termpty *ty;
+   Compress_Wait wait;
+   uint32_t wide[2], head, page_id;
+   int fd, gone_fd, page_fd;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   /* two pages of one 16 MB entry each, then enough pages that the window
+    * lets go of them */
+   assert(tytest_tymux_type(ts, ty, ASYNC_WIDE_LINE ASYNC_WIDE_LINE
+                            "seq 1 6000; echo " WINDOW_MARKER
+                            "; seq 1 30\n"));
+   assert(tytest_tymux_wait(_window_marker_done, ty, 60.0));
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
+   wait.ts = ts;
+   assert(tytest_tymux_wait(_compress_memfds_done, &wait, 30.0));
+
+   gone_fd = _async_attach(&attached);
+   assert(_async_wide_pages_find(gone_fd, &gone_reader,
+                                 attached.first_page_id, attached.page_count,
+                                 wide, 2) == 2);
+   head = attached.first_page_id + attached.page_count - 1;
+   assert(wide[1] + BACKLOG_KEEP_BEHIND + BACKLOG_RELEASE_HYSTERESIS < head);
+   _async_page_req(gone_fd, wide[0]);
+   termsrv_reader_clear(&gone_reader);
+   close(gone_fd);
+
+   fd = _async_attach(&attached);
+   _async_page_req(fd, wide[0]);
+   _async_page_req(fd, head);
+   assert(_async_page_recv(fd, &reader, &page_id, &page_fd, NULL));
+   assert(page_id == wide[0] && page_fd >= 0);
+   _async_wide_check(page_fd, wide[0]);
+   assert(_async_page_recv(fd, &reader, &page_id, &page_fd, NULL));
+   assert(page_id == head && page_fd >= 0);
+   close(page_fd);
+
+   _async_page_req(fd, wide[1]);
+   assert(tytest_tymux_type(ts, ty, "printf '\\033c'; seq 7001 7030\n"));
+   assert(tytest_tymux_wait(_reset_done, ty, 10.0));
+   /* whether the page came before the reset or not, a NOTIFY tells the
+    * store that followed: one that tells of no page yet, as the store that
+    * the reset made is empty until rows are saved into it, has none to ask
+    * for */
+   while (notify.first_page_id <= head || notify.page_count == 0)
+     {
+        void *payload;
+        uint32_t size;
+        int type = _pages_recv(&reader, fd, 5000, &payload, &size, &page_fd);
+
+        assert(type > 0);
+        if (type == TSRV_MSG_NOTIFY && size == sizeof(notify))
+          memcpy(&notify, payload, sizeof(notify));
+        free(payload);
+        if (page_fd >= 0)
+          close(page_fd);
+        page_fd = -1;
+     }
+   head = notify.first_page_id + notify.page_count - 1;
+   _async_page_req(fd, head);
+   assert(_async_page_recv(fd, &reader, &page_id, &page_fd, NULL));
+   assert(page_id == head && page_fd >= 0);
+   close(page_fd);
+
+   termsrv_reader_clear(&reader);
+   close(fd);
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_page_async(void)
+{
+   return tytest_tymux_live_run(_live_page_async_body);
+}

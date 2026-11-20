@@ -53,6 +53,12 @@ typedef struct
 
 typedef struct
 {
+   uint32_t  page_id;
+   Eina_Bool hold_taken; /* the client did not hold the page before */
+} ClientPageReq;
+
+typedef struct
+{
    int               fd;
    Ecore_Fd_Handler *handler;
    TermDTymux       *td;
@@ -63,8 +69,13 @@ typedef struct
    double            last_progress; /* last time the socket took bytes */
    Eina_Bool         dispatching : 1;
    Eina_Bool         dead : 1;
+   Eina_Bool         page_waiting : 1; /* the store has page_reqs' oldest */
+   Eina_Bool         page_reqs_running : 1;
    /* ids of the backlog pages this client holds, as uintptr_t, ascending */
    Eina_List        *held_pages;
+   /* PAGE_REQs not answered yet, oldest first: only the oldest waits on the
+    * store, so that the replies keep their order */
+   Eina_List        *page_reqs;
    /* memfds waiting to go out with their message, in order: each rides on
     * the first byte of the message that starts at offset in out */
    Eina_List        *queued_fds;
@@ -450,69 +461,191 @@ _client_page_refuse(Client *client, const TermSrvMsgBacklogPageId *reply)
      _client_hang_up(client);
 }
 
+static void
+_client_page_hold(Client *client, uint32_t page_id)
+{
+   client->held_pages = eina_list_sorted_insert(client->held_pages,
+                                                _page_id_cmp,
+                                                (void *)(uintptr_t)page_id);
+   backlog_store_hold(client->td->pty->backlog_store, page_id);
+}
+
+static void _client_page_release(Client *client, uint32_t page_id);
+
 /* Queue the reply in the output, ahead of what comes later, with a duplicate
  * of the page memfd that _client_flush() passes along with it, so that a
- * full socket only delays the page. A page that exists but cannot be
- * exported is answered without a memfd, so the client stops waiting for
- * it. An unknown or evicted page gets no reply. The output limits are not
- * checked here: past CLIENT_OUT_MAX the queue timer drops a client that
- * made no progress for CLIENT_OUT_GRACE, and _client_send() drops it at
- * once past CLIENT_OUT_HARD_MAX. */
-static void
-_client_page_send(Client *client, uint32_t page_id)
+/* Queue the reply in the output, ahead of what comes later, with a duplicate
+ * of the page memfd that _client_flush() passes along with it, so that a
+ * full socket only delays the page. Returns EINA_FALSE if it was not
+ * sent. The output limits are not checked here: past CLIENT_OUT_MAX the
+ * queue timer drops a client that made no progress for CLIENT_OUT_GRACE,
+ * and _client_send() drops it at once past CLIENT_OUT_HARD_MAX. */
+static Eina_Bool
+_client_page_fd_send(Client *client, const TermSrvMsgBacklogPageId *reply,
+                     int page_fd)
 {
-   TermSrvMsgBacklogPageId reply = { page_id };
-   BacklogStore *backlog = client->td->pty->backlog_store;
    size_t length;
-   int page_fd;
    QueuedFd *queued;
 
-   _client_pages_prune(client);
-   if (!backlog_store_page_exists(backlog, page_id))
-     return;
-   page_fd = backlog_store_page_fd(backlog, page_id);
-   if (page_fd < 0)
-     {
-        _client_page_refuse(client, &reply);
-        return;
-     }
    if (eina_list_count(client->queued_fds) >= TERMSRV_READER_FDS_MAX)
      {
         WRN("client %d asks for too many pages", client->fd);
         _client_hang_up(client);
-        return;
+        return EINA_FALSE;
      }
-   length = sizeof(TermSrvMsgHdr) + sizeof(reply);
+   length = sizeof(TermSrvMsgHdr) + sizeof(*reply);
    queued = malloc(sizeof(*queued));
    if (!queued)
      {
-        _client_page_refuse(client, &reply);
-        return;
+        _client_page_refuse(client, reply);
+        return EINA_FALSE;
      }
    queued->fd = fcntl(page_fd, F_DUPFD_CLOEXEC, 0);
    if (queued->fd < 0)
      {
         free(queued);
-        _client_page_refuse(client, &reply);
-        return;
+        _client_page_refuse(client, reply);
+        return EINA_FALSE;
      }
    /* in the FIFO before the message: sending it already tries to flush, and
     * queued may be gone when that returns */
    queued->offset = eina_binbuf_length_get(client->out);
    queued->length = length;
    client->queued_fds = eina_list_append(client->queued_fds, queued);
-   if (!_client_send(client, TSRV_MSG_BACKLOG_PAGE, &reply, sizeof(reply)))
+   if (!_client_send(client, TSRV_MSG_BACKLOG_PAGE, reply, sizeof(*reply)))
      {
+        _client_hang_up(client);
+        return EINA_FALSE;
+     }
+   return EINA_TRUE;
+}
+
+/* Answer the oldest PAGE_REQ with fd, the memfd of its page or -1. A page
+ * that exists but cannot be exported is answered without a memfd, so the
+ * client stops waiting for it. An evicted page gets no reply. A client holds
+ * every page it was sent: the hold of a refused request goes, and a later
+ * request for the same page that is sent takes it again. */
+static void
+_client_page_answer(Client *client, int fd)
+{
+   ClientPageReq *req = eina_list_data_get(client->page_reqs);
+   TermSrvMsgBacklogPageId reply = { req->page_id };
+   Eina_Bool sent = EINA_FALSE;
+
+   client->page_reqs = eina_list_remove_list(client->page_reqs,
+                                             client->page_reqs);
+   client->page_waiting = EINA_FALSE;
+   if (fd >= 0)
+     sent = _client_page_fd_send(client, &reply, fd);
+   else if (backlog_store_page_exists(client->td->pty->backlog_store,
+                                      req->page_id))
+     _client_page_refuse(client, &reply);
+   if (!sent && req->hold_taken)
+     _client_page_release(client, req->page_id);
+   else if (sent && !_client_page_held(client, req->page_id))
+     _client_page_hold(client, req->page_id);
+   free(req);
+}
+
+static void _client_page_reqs_run(Client *client);
+
+/* The store has the memfd of page_id ready. Every client whose oldest
+ * request waits on that page gets the same, so the first one found takes
+ * it: each request that waited is called back once, those of the clients
+ * gone since included. */
+static void
+_client_page_ready(void *data, uint32_t page_id, int fd)
+{
+   TermDTymux *td = data;
+   Eina_List *l;
+   Client *client;
+
+   EINA_LIST_FOREACH(td->clients, l, client)
+     {
+        ClientPageReq *req = eina_list_data_get(client->page_reqs);
+
+        if (!client->page_waiting || (req->page_id != page_id))
+          continue;
+        _client_page_answer(client, fd);
+        _client_page_reqs_run(client);
+        return;
+     }
+}
+
+/* Ask the store for the page of the oldest request, then for the next
+ * ones, as long as it has them at once. */
+static void
+_client_page_reqs_run(Client *client)
+{
+   if (client->page_reqs_running)
+     return;
+   client->page_reqs_running = EINA_TRUE;
+   while (!client->dead && !client->page_waiting && client->page_reqs)
+     {
+        ClientPageReq *req = eina_list_data_get(client->page_reqs);
+
+        client->page_waiting = EINA_TRUE;
+        if (!backlog_store_page_fd_async(client->td->pty->backlog_store,
+                                         req->page_id, _client_page_ready,
+                                         client->td))
+          _client_page_answer(client, -1);
+     }
+   client->page_reqs_running = EINA_FALSE;
+}
+
+/* Drop the requests for pages evicted since: a reset replaces the store,
+ * whose pages are never answered for. Their holds go with the client's. */
+static void
+_client_page_reqs_prune(Client *client)
+{
+   uint32_t first = backlog_store_first_id(client->td->pty->backlog_store);
+   Eina_List *l, *l_next;
+   ClientPageReq *req;
+
+   EINA_LIST_FOREACH_SAFE(client->page_reqs, l, l_next, req)
+     {
+        if (req->page_id >= first)
+          continue;
+        if (l == client->page_reqs)
+          client->page_waiting = EINA_FALSE;
+        client->page_reqs = eina_list_remove_list(client->page_reqs, l);
+        free(req);
+     }
+}
+
+/* The client holds the page from its request on, so that the store keeps
+ * the memfd it rebuilds for it. An unknown or evicted page gets no
+ * reply. */
+static void
+_client_page_request(Client *client, uint32_t page_id)
+{
+   BacklogStore *backlog = client->td->pty->backlog_store;
+   ClientPageReq *req;
+
+   _client_pages_prune(client);
+   _client_page_reqs_prune(client);
+   if (!backlog_store_page_exists(backlog, page_id))
+     return;
+   if (eina_list_count(client->page_reqs) >= TERMSRV_READER_FDS_MAX)
+     {
+        WRN("client %d asks for too many pages", client->fd);
         _client_hang_up(client);
         return;
      }
-   /* the flush may have deleted the client, which let go of its holds */
-   if (client->dead || _client_page_held(client, page_id))
-     return;
-   client->held_pages = eina_list_sorted_insert(client->held_pages,
-                                                _page_id_cmp,
-                                                (void *)(uintptr_t)page_id);
-   backlog_store_hold(backlog, page_id);
+   req = malloc(sizeof(*req));
+   if (!req)
+     {
+        TermSrvMsgBacklogPageId reply = { page_id };
+
+        _client_page_refuse(client, &reply);
+        return;
+     }
+   req->page_id = page_id;
+   req->hold_taken = !_client_page_held(client, page_id);
+   if (req->hold_taken)
+     _client_page_hold(client, page_id);
+   client->page_reqs = eina_list_append(client->page_reqs, req);
+   _client_page_reqs_run(client);
 }
 
 static void
@@ -582,8 +715,8 @@ _client_msg_handle(Client *client, int type, void *payload, uint32_t size)
          break;
       case TSRV_MSG_BACKLOG_PAGE_REQ:
          if (size == sizeof(TermSrvMsgBacklogPageId))
-           _client_page_send(client,
-                             ((TermSrvMsgBacklogPageId *)payload)->page_id);
+           _client_page_request(client,
+                                ((TermSrvMsgBacklogPageId *)payload)->page_id);
          break;
       case TSRV_MSG_BACKLOG_PAGE_RELEASE:
          if (size == sizeof(TermSrvMsgBacklogPageId))
@@ -647,6 +780,7 @@ _cb_client_data(void *data, Ecore_Fd_Handler *fd_handler)
 static void
 _client_free(Client *client)
 {
+   ClientPageReq *req;
    QueuedFd *queued;
 
    if (client->handler)
@@ -655,6 +789,8 @@ _client_free(Client *client)
    eina_binbuf_free(client->out);
    termsrv_reader_clear(&client->reader);
    eina_list_free(client->held_pages);
+   EINA_LIST_FREE(client->page_reqs, req)
+     free(req);
    EINA_LIST_FREE(client->queued_fds, queued)
      {
         close(queued->fd);
@@ -933,6 +1069,7 @@ tytest_termd_tymux_page_reply_soft_limit(void)
    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
    client.fd = sv[0];
    client.td = &td;
+   td.clients = eina_list_append(td.clients, &client);
    client.out = eina_binbuf_new();
    assert(client.out);
    client.handler = ecore_main_fd_handler_add(sv[0], ECORE_FD_READ,
@@ -955,7 +1092,7 @@ tytest_termd_tymux_page_reply_soft_limit(void)
                              CLIENT_OUT_MAX + 4096);
    free(fill);
 
-   _client_page_send(&client, backlog_store_first_id(bs));
+   _client_page_request(&client, backlog_store_first_id(bs));
 
    n = send(sv[0], &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
    assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
@@ -970,7 +1107,7 @@ tytest_termd_tymux_page_reply_soft_limit(void)
                              CLIENT_OUT_HARD_MAX + 4096);
    free(fill);
 
-   _client_page_send(&client, backlog_store_first_id(bs));
+   _client_page_request(&client, backlog_store_first_id(bs));
 
    n = send(sv[0], &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
    assert(n < 0 && errno == EPIPE);
@@ -981,6 +1118,7 @@ tytest_termd_tymux_page_reply_soft_limit(void)
         free(queued);
      }
    eina_list_free(client.queued_fds);
+   eina_list_free(td.clients);
    ecore_main_fd_handler_del(client.handler);
    eina_binbuf_free(client.out);
    close(sv[0]);

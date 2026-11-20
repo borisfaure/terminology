@@ -145,6 +145,20 @@ void backlog_store_first_id_set(BacklogStore *bs, uint32_t first_id);
  * evicted page, if the rebuild fails, or for an ANON store. */
 int backlog_store_page_fd(BacklogStore *bs, uint32_t page_id);
 
+/* What backlog_store_page_fd() returns, given to done(data, page_id, fd),
+ * on the main loop, with the same rules for fd, which is -1 if the page
+ * could not be rebuilt or went away meanwhile. A compressed page of a
+ * MEMFD store is rebuilt on a thread first: done is then called once that
+ * is over, and not at all if the store is freed before. Otherwise done is
+ * called before this returns, as it may be if the thread cannot start.
+ * The memfd of a rebuild only counts against backlog_store_fd_budget_set()
+ * once it is the page's. Returns EINA_FALSE, without calling done, for an
+ * unknown or evicted page. */
+Eina_Bool backlog_store_page_fd_async(BacklogStore *bs, uint32_t page_id,
+                                      void (*done)(void *data,
+                                                   uint32_t page_id, int fd),
+                                      void *data);
+
 /* The mapping of page_id. A compressed page is rebuilt first, into
  * anonymous memory or into the memfd that backlog_store_page_fd() returns.
  * Hold the page to keep the mapping valid: it then stays valid, even once

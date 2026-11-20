@@ -191,6 +191,7 @@ static struct {
        { "backlog_store_links", tytest_backlog_store_links},
        { "backlog_store_blocks", tytest_backlog_store_blocks},
        { "backlog_store_fd_budget", tytest_backlog_store_fd_budget},
+       { "backlog_store_page_fd_async", tytest_backlog_store_page_fd_async},
        { "backlog_view_sync", tytest_backlog_view_sync},
        { "backlog_view_ring_full", tytest_backlog_view_ring_full},
        { "backlog_view_map_again", tytest_backlog_view_map_again},
@@ -275,6 +276,7 @@ static const struct {
          tytest_tymux_live_scrollback_config},
        { "tymux_live_scrollback_zero", tytest_tymux_live_scrollback_zero},
        { "tymux_live_fd_budget", tytest_tymux_live_fd_budget},
+       { "tymux_live_page_async", tytest_tymux_live_page_async},
 #endif
        { NULL, NULL},
 };
