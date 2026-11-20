@@ -304,6 +304,10 @@ def main():
     check(a.expect("$ "), "new after kill")
     a.send("exit 3\r")
     check(a.wait() == 3, "the exit status of the shell is returned")
+    # under a sanitizer the leak report at exit delays the daemon's end
+    end = time.time() + 5
+    while daemons() and time.time() < end:
+        time.sleep(0.05)
     check(not daemons(), "tymuxd exits with its shell")
 
     # a client that stops reading is dropped instead of blocking tymuxd
