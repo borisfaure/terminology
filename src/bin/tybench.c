@@ -117,14 +117,14 @@ _feed_pass(const Corpus *c, int chunk)
      }
 }
 
-/* Put the terminal back to a known state between corpora, so one corpus cannot
- * leave modes set that change how the next one parses. */
+/* A new terminal for each corpus: one corpus must not leave anything that
+ * changes how the next one runs. RIS is not enough: a terminal that created
+ * a hyperlink keeps its link table, and with it the slower paths that keep
+ * the links counted. */
 static void
 _reset_terminal(void)
 {
-   static const char ris[] = "\033c";
-
-   tytest_common_feed(ris, sizeof(ris) - 1);
+   tytest_common_reset();
 }
 
 static void
