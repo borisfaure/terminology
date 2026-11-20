@@ -197,6 +197,8 @@ static struct {
        { "backlog_view_ring_full", tytest_backlog_view_ring_full},
        { "backlog_view_map_again", tytest_backlog_view_map_again},
        { "backlog_view_map_empty", tytest_backlog_view_map_empty},
+       { "backlog_view_map_short", tytest_backlog_view_map_short},
+       { "backlog_view_map_echo", tytest_backlog_view_map_echo},
        { "backlog_view_pending_evicted", tytest_backlog_view_pending_evicted},
        { "backlog_view_page_refused", tytest_backlog_view_page_refused},
        { "backlog_view_map_head", tytest_backlog_view_map_head},

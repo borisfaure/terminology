@@ -72,6 +72,8 @@ struct tag_BacklogView
    uint32_t                page_pending_id;
    Eina_Bool               page_pending;  /* a page request waits */
    Eina_Bool               map_pending;   /* a map request waits */
+   uint32_t                map_first;     /* its first page id */
+   uint32_t                map_count;     /* and its page count */
    Eina_Bool               source_lost;   /* nothing is asked or released */
    Eina_Bool               changed;       /* entries changed since the last
                                            * backlog_view_sync() */
