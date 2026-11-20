@@ -137,6 +137,7 @@ int tytest_backlog_store_compress_skip(void);
 int tytest_backlog_store_compress_widths(void);
 int tytest_backlog_store_anon(void);
 int tytest_backlog_store_held_evict(void);
+int tytest_backlog_store_pop(void);
 int tytest_backlog_compress(void);
 #if defined(HAVE_TYMUX)
 int tytest_termsrv_name(void);
@@ -181,6 +182,7 @@ int tytest_termtymux_backlog_ring_size(void);
 int tytest_termtymux_backlog_map_head(void);
 int tytest_termtymux_backlog_release(void);
 int tytest_termtymux_backlog_anchor(void);
+int tytest_termtymux_backlog_head_shrink(void);
 int tytest_termtymux_input_action_get(void);
 int tytest_termtymux_input_filter_long(void);
 int tytest_termtymux_end_reason(void);

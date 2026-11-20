@@ -334,6 +334,19 @@ _page_id_send(TermTymux *ts, TermSrvMsgType type, uint32_t id)
    return EINA_TRUE;
 }
 
+static void
+_page_unmap(TermTymux *ts, TermTymuxPage *page, Eina_Bool release)
+{
+   ts->pushed_total -= page->pushed;
+   if (page->mapped)
+     {
+        munmap(page->mapped, termsrv_backlog_page_size(page->header_size));
+        if (release)
+          _page_id_send(ts, TSRV_MSG_BACKLOG_PAGE_RELEASE, page->id);
+     }
+   free(page->widths);
+}
+
 /* Drops the oldest page and its entries. The daemon is told when it still
  * holds the page for us, not when it evicted it. */
 static void
@@ -343,16 +356,90 @@ _page_forget_oldest(TermTymux *ts, Eina_Bool release)
 
    if (page->pushed)
      termpty_backlog_external_drop_oldest(ts->shadow_pty, page->pushed);
-   ts->pushed_total -= page->pushed;
-   if (page->mapped)
-     {
-        munmap(page->mapped, termsrv_backlog_page_size(page->header_size));
-        if (release)
-          _page_id_send(ts, TSRV_MSG_BACKLOG_PAGE_RELEASE, page->id);
-     }
-   free(page->widths);
+   _page_unmap(ts, page, release);
    ts->pages_count--;
    memmove(ts->pages, ts->pages + 1, ts->pages_count * sizeof(*ts->pages));
+}
+
+/* Drops the head, that the daemon took back, and its entries. The daemon
+ * still counts our hold on it. */
+static void
+_page_forget_newest(TermTymux *ts)
+{
+   TermTymuxPage *page = &ts->pages[ts->pages_count - 1];
+
+   if (page->pushed)
+     termpty_backlog_external_drop_newest(ts->shadow_pty, page->pushed);
+   _page_unmap(ts, page, EINA_TRUE);
+   ts->pages_count--;
+}
+
+/* The head gives back its newest entries when the daemon's screen is
+ * resized. Drops what the shadow pty holds past the entries a page has
+ * now, along with the entries of the pages after it, to be pushed again in
+ * order. Returns whether entries were dropped. */
+static Eina_Bool
+_pages_retract(TermTymux *ts)
+{
+   unsigned int i, j;
+
+   for (i = 0; i < ts->pages_count; i++)
+     {
+        TermTymuxPage *page = &ts->pages[i];
+        Eina_Bool known;
+        uint32_t entries = _page_entries_get(page, &known), w;
+        size_t drop;
+        Termcell *cells;
+
+        if (!known || entries >= page->pushed)
+          continue;
+        drop = page->pushed - entries + _pages_pushed_after(ts, page);
+        ts->pushed_total -=
+           termpty_backlog_external_drop_newest(ts->shadow_pty, drop);
+        page->pushed = entries;
+        for (j = i + 1; j < ts->pages_count; j++)
+          ts->pages[j].pushed = 0;
+        /* it may have grown again since it was pushed */
+        if (entries > 0)
+          {
+             cells = _page_entry_get(page, entries - 1, &w);
+             if (cells)
+               {
+                  termpty_backlog_external_set(ts->shadow_pty, 1, cells, w);
+                  page->last_w = w;
+               }
+          }
+        return EINA_TRUE;
+     }
+   return EINA_FALSE;
+}
+
+/* A page that gave entries back may have taken others since, at the same
+ * offsets or with other widths, however many entries it now has: the
+ * entries pushed of the mapped pages whose generation changed are pointed
+ * at their cells again. Returns whether any was. */
+static Eina_Bool
+_pages_generation_check(TermTymux *ts)
+{
+   Eina_Bool changed = EINA_FALSE;
+   unsigned int i;
+
+   for (i = 0; i < ts->pages_count; i++)
+     {
+        TermTymuxPage *page = &ts->pages[i];
+        uint32_t generation;
+
+        if (!page->mapped)
+          continue;
+        generation = atomic_load_explicit(&page->mapped->generation,
+                                          memory_order_acquire);
+        if (generation == page->generation)
+          continue;
+        page->generation = generation;
+        _page_entries_repoint(ts, page);
+        changed = EINA_TRUE;
+     }
+   return changed;
 }
 
 /* Unmaps a sealed page, keeping its widths: its entries read as blank
@@ -389,10 +476,12 @@ termtymux_backlog_sync(TermTymux *ts)
    Termpty *ty;
    uint32_t newer;
    unsigned int i;
-   Eina_Bool changed = EINA_FALSE;
+   Eina_Bool changed;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(ts, EINA_FALSE);
    ty = ts->shadow_pty;
+   changed = _pages_generation_check(ts);
+   changed |= _pages_retract(ts);
    newer = ts->pushed_total;
    for (i = 0; i < ts->pages_count; i++)
      {
@@ -597,6 +686,36 @@ _pages_map_request(TermTymux *ts)
      ts->pages[i].map_asked = EINA_TRUE;
 }
 
+/* Drops the heads the daemon took back, the pages from id end on. The page
+ * before is the head again: it is followed through its mapping, as its
+ * entries may go down. Returns whether entries left the shadow pty's
+ * backlog. */
+static Eina_Bool
+_pages_newest_drop(TermTymux *ts, uint64_t end)
+{
+   TermTymuxPage *head;
+   Eina_Bool changed = EINA_FALSE;
+
+   if (!ts->pages_count || ts->pages[ts->pages_count - 1].id < end)
+     return EINA_FALSE;
+   while (ts->pages_count && ts->pages[ts->pages_count - 1].id >= end)
+     {
+        changed |= ts->pages[ts->pages_count - 1].pushed > 0;
+        _page_forget_newest(ts);
+     }
+   ts->pages_next_id = end;
+   if (!ts->pages_count)
+     return changed;
+   head = &ts->pages[ts->pages_count - 1];
+   if (!head->mapped)
+     {
+        free(head->widths);
+        head->widths = NULL;
+        head->num_widths = 0;
+     }
+   return changed;
+}
+
 /* The daemon holds the pages [first_id, first_id + count), the last one
  * being the head. Returns whether entries left the shadow pty's backlog. */
 static Eina_Bool
@@ -620,8 +739,10 @@ _pages_range_set(TermTymux *ts, uint32_t first_id, uint32_t count)
         changed |= ts->pages[0].pushed > 0;
         _page_forget_oldest(ts, ts->pages[0].id >= evicted);
      }
-   /* an evicted page gets no reply */
-   if (ts->page_pending && ts->page_pending_id < first_id)
+   changed |= _pages_newest_drop(ts, (uint64_t)first_id + count);
+   /* an evicted or dropped page gets no reply */
+   if (ts->page_pending && (ts->page_pending_id < first_id ||
+                            ts->page_pending_id - first_id >= count))
      ts->page_pending = EINA_FALSE;
    if (ts->pages_next_id < first_id)
      ts->pages_next_id = first_id;
@@ -771,6 +892,8 @@ _page_received(TermTymux *ts, const void *payload, uint32_t size, int fd)
    page->mapped = mapped;
    page->header_size = header_size;
    page->entries_per_page = entries_per_page;
+   page->generation = atomic_load_explicit(&mapped->generation,
+                                           memory_order_acquire);
    free(page->widths);
    page->widths = NULL;
    page->num_widths = 0;
@@ -2667,6 +2790,115 @@ tytest_termtymux_backlog_anchor(void)
    termtymux_viewport_set(&ts, 6);
    assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_REQ, &req, sizeof(req)) == 1);
    assert(req.page_id == 2);
+
+   _pages_clear(&ts);
+   _tt_tymux_disconnect(&ts, peer);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a head that gives entries back, or narrows its newest one, is
+ * followed by dropping or trimming the newest entries of the shadow pty,
+ * and entries stored again in their place are read anew.
+ * A head that goes away takes its entries along and is released, and the
+ * page before, the head again, is followed through its mapping rather than
+ * the widths known for it. */
+int
+tytest_termtymux_backlog_head_shrink(void)
+{
+   const uint32_t sealed_w[] = { 4, 4, 4 }, head_w[] = { 1, 2, 25, 4, 5 };
+   TermSrvMsgBacklogPageId release;
+   TermSrvBacklogPage *head;
+   _Atomic uint32_t *head_ew;
+   Termcell *head_cells;
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   TermTymux ts;
+   int peer;
+
+   assert(ty);
+   _tt_tymux_init(&ts, ty, 32);
+   _tt_tymux_connect(&ts, &peer);
+   _pages_range_set(&ts, 0, 2);
+   ts.page_pending = EINA_FALSE;
+   ts.map_pending = EINA_FALSE;
+   ts.pages[0].widths = malloc(sizeof(sealed_w));
+   assert(ts.pages[0].widths);
+   memcpy(ts.pages[0].widths, sealed_w, sizeof(sealed_w));
+   ts.pages[0].num_widths = 3;
+   head = _tt_page_new(1, 5, head_w, 'k');
+   head_ew = termsrv_backlog_entry_w(head, _TT_ENTRIES_PER_PAGE);
+   _tt_page_attach(&ts.pages[1], head);
+   assert(termtymux_backlog_sync(&ts));
+   assert(ts.pushed_total == 8);
+   assert(termpty_backlog_length(ty) == 3 + 1 + 1 + 3 + 1 + 1);
+
+   /* the daemon takes 2 entries back */
+   atomic_store(&head->num_entries, 3);
+   atomic_store(&head_ew[3], 0);
+   atomic_store(&head_ew[4], 0);
+   assert(termtymux_backlog_sync(&ts));
+   assert(ts.pages[1].pushed == 3);
+   assert(ts.pushed_total == 6);
+   assert(termpty_backlog_length(ty) == 3 + 1 + 1 + 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'k' + 2);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 25);
+   assert(BACKLOG_ROW_GET(ty, 3)->cells[0].codepoint == 'k');
+   assert(BACKLOG_ROW_GET(ty, 4)->w == 4);
+   assert(!termtymux_backlog_sync(&ts));
+
+   /* then its newest entry narrows */
+   atomic_store(&head_ew[2], 7);
+   assert(termtymux_backlog_sync(&ts));
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 7);
+   assert(termpty_backlog_length(ty) == 3 + 1 + 1 + 1);
+
+   /* 2 entries taken back and 2 others stored between two syncs: as many
+    * entries, the newest as wide, but other offsets and widths */
+   head_cells = (Termcell *)((char *)head + head->header_size);
+   termsrv_backlog_entry_off(head)[1] = 1;
+   atomic_store(&head_ew[1], 3);
+   head_cells[1].codepoint = 'X';
+   termsrv_backlog_entry_off(head)[2] = 4;
+   atomic_store(&head_ew[2], 7);
+   head_cells[4].codepoint = 'Y';
+   atomic_fetch_add(&head->generation, 2);
+   assert(termtymux_backlog_sync(&ts));
+   assert(ts.pages[1].pushed == 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'Y');
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 7);
+   assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'X');
+   assert(BACKLOG_ROW_GET(ty, 2)->w == 3);
+   assert(BACKLOG_ROW_GET(ty, 3)->cells[0].codepoint == 'k');
+   assert(!termtymux_backlog_sync(&ts));
+
+   /* the head goes, page 0 is the head again */
+   (void)_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_RELEASE, NULL, 0);
+   ts.page_pending = EINA_TRUE;
+   ts.page_pending_id = 1;
+   assert(_pages_range_set(&ts, 0, 1));
+   assert(ts.pages_count == 1);
+   assert(ts.pages_next_id == 1);
+   assert(ts.pushed_total == 3);
+   assert(termpty_backlog_length(ty) == 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 4);
+   assert(BACKLOG_ROW_GET(ty, 4)->cells == NULL);
+   assert(_tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_RELEASE, &release,
+                   sizeof(release)) == 1);
+   assert(release.page_id == 1);
+   assert(!ts.pages[0].widths);
+   assert(ts.page_pending && ts.page_pending_id == 0);
+   assert(!termtymux_backlog_sync(&ts));
+
+   /* its mapping comes, with an entry taken back meanwhile */
+   _tt_page_attach(&ts.pages[0], _tt_page_new(0, 2, sealed_w, 'a'));
+   _page_entries_repoint(&ts, &ts.pages[0]);
+   assert(termtymux_backlog_sync(&ts));
+   assert(ts.pages[0].pushed == 2);
+   assert(ts.pushed_total == 2);
+   assert(termpty_backlog_length(ty) == 2);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'b');
+   assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'a');
+   assert(BACKLOG_ROW_GET(ty, 3)->cells == NULL);
 
    _pages_clear(&ts);
    _tt_tymux_disconnect(&ts, peer);

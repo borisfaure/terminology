@@ -333,3 +333,22 @@ termpty_backlog_external_drop_oldest(Termpty *ty, size_t count)
           }
      }
 }
+
+size_t
+termpty_backlog_external_drop_newest(Termpty *ty, size_t count)
+{
+   size_t dropped;
+
+   for (dropped = 0; dropped < count && ty->backsize; dropped++)
+     {
+        Termsave *ts = BACKLOG_ROW_GET(ty, 1);
+
+        if (!ts->cells)
+          break;
+        termpty_save_free(ty, ts);
+        ty->backpos = (ty->backpos + ty->backsize - 1) % ty->backsize;
+     }
+   ty->backlog_beacon.screen_y = 0;
+   ty->backlog_beacon.backlog_y = 0;
+   return dropped;
+}

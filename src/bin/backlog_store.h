@@ -2,9 +2,9 @@
 #define TERMINOLOGY_BACKLOG_STORE_H_ 1
 
 /* A scrollback kept in pages of logical lines (see TermSrvBacklogPage in
- * termsrv.h), whose idle pages are compressed. Pages are identified by an
- * id that only grows; the last page is the head, the only one still
- * written to. Include termpty.h and termsrv.h first. */
+ * termsrv.h), whose idle pages are compressed. Pages are identified by
+ * consecutive ids; the last page is the head, the only one still written
+ * to. Include termpty.h and termsrv.h first. */
 typedef struct tag_BacklogStore BacklogStore;
 
 typedef enum
@@ -48,6 +48,15 @@ void backlog_store_free(BacklogStore *bs);
  * stored. */
 Eina_Bool backlog_store_append(BacklogStore *bs, const Termcell *cells,
                                ssize_t w, Eina_Bool extends);
+
+/* Take the newest entry back, to wrap it again. Its cells stay mapped:
+ * a reader still pointing at them reads stale cells. If the head is empty,
+ * it is dropped and the page before becomes the head again, rebuilt if it
+ * was compressed, and the entry comes from that page. A dropped head keeps
+ * its holds and comes back, with the same id and memory, as the next head.
+ * Returns EINA_FALSE if there is no entry, or if the previous page could not
+ * be rebuilt. */
+Eina_Bool backlog_store_pop(BacklogStore *bs);
 
 /* The id of the oldest page, and how many pages there are up to the head. */
 uint32_t backlog_store_first_id(const BacklogStore *bs);

@@ -104,8 +104,10 @@ typedef struct
  * size so the cells start page aligned. A page takes no new entry once it
  * holds entries_per_page entries or TERMSRV_BACKLOG_PAGE_SEAL_CELLS cells.
  * The entry in progress may still grow to TERMSRV_BACKLOG_ENTRY_MAX_CELLS,
- * so it always fits. The memfd is sparse: only the cells actually written
- * take memory. */
+ * so it always fits. The head may also give its newest entries back, when
+ * the screen is resized: num_entries and the last entry_w then go down,
+ * and the page before may become the head again. The cells stay mapped.
+ * The memfd is sparse: only the cells actually written take memory. */
 #define TERMSRV_BACKLOG_MAGIC              0x544D4250u /* "TMBP" */
 #define TERMSRV_BACKLOG_VERSION            1u
 #define TERMSRV_BACKLOG_ENTRIES_MIN        64u
@@ -121,8 +123,11 @@ typedef struct
    _Atomic uint32_t num_entries;     /* release-stored after the entry */
    uint32_t         header_size;     /* bytes, a multiple of the system page */
    uint32_t         entries_per_page;
+   /* bumped, release-stored, each time an entry is taken back: the entries
+    * after it may then reuse its offset and get new widths */
+   _Atomic uint32_t generation;
    /* then uint32_t entry_off[entries_per_page] (in cells), then
-    * _Atomic uint32_t entry_w[entries_per_page] (only grows) */
+    * _Atomic uint32_t entry_w[entries_per_page] */
 } TermSrvBacklogPage;
 
 static inline uint32_t *

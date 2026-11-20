@@ -40,6 +40,10 @@ termpty_backlog_external_set(Termpty *ty, int backlog_y,
                              Termcell *cells, ssize_t w);
 void
 termpty_backlog_external_drop_oldest(Termpty *ty, size_t count);
+/* Returns how many entries were dropped, fewer than count if the backlog
+ * holds fewer. */
+size_t
+termpty_backlog_external_drop_newest(Termpty *ty, size_t count);
 
 #define BACKLOG_ROW_GET(Ty, Y) \
    (&(Ty)->back[((Ty)->backsize - 1 + (Ty)->backpos - (Y)) % (Ty)->backsize])

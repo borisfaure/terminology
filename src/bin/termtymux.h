@@ -29,6 +29,8 @@ typedef struct
    uint32_t            num_widths;
    uint32_t            pushed;     /* entries the shadow pty holds */
    uint32_t            last_w;     /* width the last of them was given */
+   uint32_t            generation; /* of the mapping, when they were
+                                    * pointed at its cells */
    Eina_Bool           failed;     /* could not be mapped, not asked again
                                     * before the next NOTIFY or a move of
                                     * the viewport */

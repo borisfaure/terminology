@@ -182,6 +182,7 @@ static struct {
        { "backlog_store_compress_widths", tytest_backlog_store_compress_widths},
        { "backlog_store_anon", tytest_backlog_store_anon},
        { "backlog_store_held_evict", tytest_backlog_store_held_evict},
+       { "backlog_store_pop", tytest_backlog_store_pop},
        { "backlog_compress", tytest_backlog_compress},
 #if defined(HAVE_TYMUX)
        { "termsrv_name", tytest_termsrv_name},
@@ -227,6 +228,8 @@ static struct {
        { "termtymux_backlog_map_head", tytest_termtymux_backlog_map_head},
        { "termtymux_backlog_release", tytest_termtymux_backlog_release},
        { "termtymux_backlog_anchor", tytest_termtymux_backlog_anchor},
+       { "termtymux_backlog_head_shrink",
+         tytest_termtymux_backlog_head_shrink},
        { "termtymux_input_action_get", tytest_termtymux_input_action_get},
        { "termtymux_input_filter_long", tytest_termtymux_input_filter_long},
        { "termtymux_end_reason", tytest_termtymux_end_reason},
