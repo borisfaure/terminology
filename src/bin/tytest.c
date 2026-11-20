@@ -183,6 +183,8 @@ static struct {
        { "backlog_store_anon", tytest_backlog_store_anon},
        { "backlog_store_held_evict", tytest_backlog_store_held_evict},
        { "backlog_store_pop", tytest_backlog_store_pop},
+       { "backlog_store_links", tytest_backlog_store_links},
+       { "backlog_store_blocks", tytest_backlog_store_blocks},
        { "backlog_compress", tytest_backlog_compress},
 #if defined(HAVE_TYMUX)
        { "termsrv_name", tytest_termsrv_name},

@@ -138,6 +138,8 @@ int tytest_backlog_store_compress_widths(void);
 int tytest_backlog_store_anon(void);
 int tytest_backlog_store_held_evict(void);
 int tytest_backlog_store_pop(void);
+int tytest_backlog_store_links(void);
+int tytest_backlog_store_blocks(void);
 int tytest_backlog_compress(void);
 #if defined(HAVE_TYMUX)
 int tytest_termsrv_name(void);

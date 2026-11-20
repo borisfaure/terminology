@@ -58,6 +58,27 @@ Eina_Bool backlog_store_append(BacklogStore *bs, const Termcell *cells,
  * be rebuilt. */
 Eina_Bool backlog_store_pop(BacklogStore *bs);
 
+/* Where the store gives back the references that the cells it drops hold on
+ * hyperlink ids (Termatt.link_id, 0 meaning none): cb(data, link_id, count)
+ * is called, on the main loop, when a page is evicted, even if still held,
+ * for the cells backlog_store_pop() takes back, and when the store is
+ * freed. A count never exceeds UINT16_MAX: a bigger one comes in several
+ * calls. */
+void backlog_store_link_release_cb_set(BacklogStore *bs,
+                                       void (*cb)(void *data,
+                                                  uint16_t link_id,
+                                                  uint16_t count),
+                                       void *data);
+
+/* As backlog_store_link_release_cb_set() for the references that the cells
+ * hold on a block (the id in the bits 18 to 30 of a codepoint with bit 31
+ * set): cb(data, block_id, count). */
+void backlog_store_block_release_cb_set(BacklogStore *bs,
+                                        void (*cb)(void *data,
+                                                   uint16_t block_id,
+                                                   uint16_t count),
+                                        void *data);
+
 /* The id of the oldest page, and how many pages there are up to the head. */
 uint32_t backlog_store_first_id(const BacklogStore *bs);
 uint32_t backlog_store_count(const BacklogStore *bs);

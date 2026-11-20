@@ -44,6 +44,21 @@ typedef enum
    PAGE_COMPRESSED
 } BacklogStorePageState;
 
+/* The references that the cells of a page hold on an id */
+typedef struct
+{
+   uint16_t id;
+   uint32_t count;
+} BacklogStoreRef;
+
+/* sorted by id, outside of the blob: released without a rebuild */
+typedef struct
+{
+   BacklogStoreRef *refs;
+   uint32_t         count;
+   uint32_t         alloc;
+} BacklogStoreRefs;
+
 /* A RAW or COMPRESSING page is a mapping, of fd for a MEMFD store or of
  * anonymous memory. A COMPRESSED page has let go of both: header is a
  * private copy of the page header, and the cells are in blob, to be rebuilt
@@ -58,6 +73,8 @@ typedef struct
    uint32_t              id;
    uint32_t              entries;
    uint32_t             *widths; /* entries_per_page of them */
+   BacklogStoreRefs      links;
+   BacklogStoreRefs      blocks;
    int                   fd;
    uint32_t              refs;
    BacklogStorePageState state;
@@ -116,6 +133,12 @@ struct tag_BacklogStore
    /* heads that backlog_store_pop() dropped, after the count pages in
     * pages, the next head first: they come back as heads with their id */
    uint32_t            parked;
+   void              (*link_release_cb)(void *data, uint16_t link_id,
+                                        uint16_t count);
+   void               *link_release_data;
+   void              (*block_release_cb)(void *data, uint16_t block_id,
+                                         uint16_t count);
+   void               *block_release_data;
 };
 
 /* Compression jobs not ended yet, of every store */
@@ -201,6 +224,8 @@ static void
 _page_close(BacklogStorePage *page)
 {
    free(page->widths);
+   free(page->links.refs);
+   free(page->blocks.refs);
    if (page->state == PAGE_COMPRESSED)
      {
         free(page->header);
@@ -313,6 +338,183 @@ _page_compressed_set(BacklogStorePage *page, Eina_Binbuf *blob)
    return EINA_TRUE;
 }
 
+/* The index of id in refs, or where it would go. */
+static uint32_t
+_refs_find(const BacklogStoreRefs *refs, uint16_t id)
+{
+   uint32_t low = 0, high = refs->count;
+
+   while (low < high)
+     {
+        uint32_t mid = low + (high - low) / 2;
+
+        if (refs->refs[mid].id < id)
+          low = mid + 1;
+        else
+          high = mid;
+     }
+   return low;
+}
+
+static Eina_Bool
+_refs_add(BacklogStoreRefs *refs, uint16_t id, uint32_t count)
+{
+   uint32_t idx = _refs_find(refs, id);
+
+   if (idx < refs->count && refs->refs[idx].id == id)
+     {
+        refs->refs[idx].count += count;
+        return EINA_TRUE;
+     }
+   if (refs->count == refs->alloc)
+     {
+        uint32_t alloc = refs->alloc ? refs->alloc * 2 : 4;
+        BacklogStoreRef *grown = realloc(refs->refs, alloc * sizeof(*grown));
+
+        if (!grown)
+          return EINA_FALSE;
+        refs->refs = grown;
+        refs->alloc = alloc;
+     }
+   memmove(&refs->refs[idx + 1], &refs->refs[idx],
+           (refs->count - idx) * sizeof(*refs->refs));
+   refs->refs[idx].id = id;
+   refs->refs[idx].count = count;
+   refs->count++;
+   return EINA_TRUE;
+}
+
+/* Gives back up to count references to id, and how many refs had. */
+static uint32_t
+_refs_take(BacklogStoreRefs *refs, uint16_t id, uint32_t count)
+{
+   uint32_t idx = _refs_find(refs, id);
+
+   if (idx >= refs->count || refs->refs[idx].id != id)
+     return 0;
+   if (count < refs->refs[idx].count)
+     {
+        refs->refs[idx].count -= count;
+        return count;
+     }
+   count = refs->refs[idx].count;
+   refs->count--;
+   memmove(&refs->refs[idx], &refs->refs[idx + 1],
+           (refs->count - idx) * sizeof(*refs->refs));
+   return count;
+}
+
+static void
+_ref_release(void (*cb)(void *data, uint16_t id, uint16_t count), void *data,
+             uint16_t id, uint32_t count)
+{
+   while (count > 0)
+     {
+        uint16_t part = MIN(count, (uint32_t)UINT16_MAX);
+
+        if (cb)
+          cb(data, id, part);
+        count -= part;
+     }
+}
+
+static void
+_links_release(BacklogStore *bs, uint16_t id, uint32_t count)
+{
+   _ref_release(bs->link_release_cb, bs->link_release_data, id, count);
+}
+
+static void
+_blocks_release(BacklogStore *bs, uint16_t id, uint32_t count)
+{
+   _ref_release(bs->block_release_cb, bs->block_release_data, id, count);
+}
+
+static void
+_page_refs_release(BacklogStore *bs, BacklogStorePage *page)
+{
+   uint32_t i;
+
+   for (i = 0; i < page->links.count; i++)
+     _links_release(bs, page->links.refs[i].id, page->links.refs[i].count);
+   for (i = 0; i < page->blocks.count; i++)
+     _blocks_release(bs, page->blocks.refs[i].id, page->blocks.refs[i].count);
+   free(page->links.refs);
+   free(page->blocks.refs);
+   memset(&page->links, 0, sizeof(page->links));
+   memset(&page->blocks, 0, sizeof(page->blocks));
+}
+
+/* The id of the block a codepoint shows, as termpty_block_id_get() reads
+ * it, or -1 for a codepoint that shows none. */
+static inline int
+_block_id(uint32_t codepoint)
+{
+   if (!(codepoint & 0x80000000))
+     return -1;
+   return (codepoint >> 18) & 0x1fff;
+}
+
+/* Takes back what _page_refs_add() counted for the first links_n cells'
+ * hyperlinks and the first blocks_n cells' blocks. */
+static void
+_page_refs_forget(BacklogStorePage *page, const Termcell *cells,
+                  size_t links_n, size_t blocks_n)
+{
+   size_t i, j;
+
+   for (i = 0; i < links_n; i = j)
+     {
+        uint16_t id = cells[i].att.link_id;
+
+        for (j = i + 1; j < links_n && cells[j].att.link_id == id; j++)
+          ;
+        if (id)
+          _refs_take(&page->links, id, j - i);
+     }
+   for (i = 0; i < blocks_n; i = j)
+     {
+        int id = _block_id(cells[i].codepoint);
+
+        for (j = i + 1; j < blocks_n && _block_id(cells[j].codepoint) == id; j++)
+          ;
+        if (id >= 0)
+          _refs_take(&page->blocks, id, j - i);
+     }
+}
+
+static Eina_Bool
+_page_refs_add(BacklogStorePage *page, const Termcell *cells, size_t n)
+{
+   size_t i, j;
+
+   for (i = 0; i < n; i = j)
+     {
+        uint16_t id = cells[i].att.link_id;
+
+        for (j = i + 1; j < n && cells[j].att.link_id == id; j++)
+          ;
+        if (id && !_refs_add(&page->links, id, j - i))
+          {
+             _page_refs_forget(page, cells, i, 0);
+             return EINA_FALSE;
+          }
+     }
+   for (i = 0; i < n; i = j)
+     {
+        int id = _block_id(cells[i].codepoint);
+
+        for (j = i + 1; j < n && _block_id(cells[j].codepoint) == id; j++)
+          ;
+        if ((id >= 0) && !_refs_add(&page->blocks, id, j - i))
+          {
+             _page_refs_forget(page, cells, n, i);
+             return EINA_FALSE;
+          }
+     }
+   return EINA_TRUE;
+}
+
 static BacklogStorePage *
 _page_new(BacklogStore *bs, uint32_t page_id)
 {
@@ -395,6 +597,8 @@ _page_detach(BacklogStore *bs, const BacklogStorePage *page)
    if (!detached)
      return EINA_FALSE;
    *detached = *page;
+   memset(&detached->links, 0, sizeof(detached->links));
+   memset(&detached->blocks, 0, sizeof(detached->blocks));
    if (detached->fd >= 0)
      close(detached->fd);
    detached->fd = -1;
@@ -418,10 +622,15 @@ _evict(BacklogStore *bs)
         if (bs->total_entries - oldest < bs->geo.max_entries)
           return;
         if (bs->pages[0].refs == 0)
-          _page_close(&bs->pages[0]);
+          {
+             _page_refs_release(bs, &bs->pages[0]);
+             _page_close(&bs->pages[0]);
+          }
         /* without memory to keep it, the page stays until a later append */
         else if (!_page_detach(bs, &bs->pages[0]))
           return;
+        else
+          _page_refs_release(bs, &bs->pages[0]);
         bs->count--;
         memmove(&bs->pages[0], &bs->pages[1],
                 (bs->count + bs->parked) * sizeof(bs->pages[0]));
@@ -482,7 +691,10 @@ backlog_store_free(BacklogStore *bs)
         page->header = NULL;
      }
    for (i = 0; i < bs->count + bs->parked; i++)
-     _page_close(&bs->pages[i]);
+     {
+        _page_refs_release(bs, &bs->pages[i]);
+        _page_close(&bs->pages[i]);
+     }
    EINA_LIST_FREE(bs->detached, detached)
      {
         _page_close(detached);
@@ -520,6 +732,8 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS - cur_w);
         if (add == 0)
           return EINA_TRUE;
+        if (!_page_refs_add(head_page, cells, add))
+          return EINA_FALSE;
         memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
                cells, add * sizeof(Termcell));
         atomic_store_explicit(&_page_entry_w(bs, head)[n - 1], cur_w + add,
@@ -539,6 +753,8 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         n = 0;
      }
    add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS);
+   if (!_page_refs_add(head_page, cells, add))
+     return EINA_FALSE;
    if (add > 0)
      memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
             cells, add * sizeof(Termcell));
@@ -552,6 +768,28 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
    bs->total_entries++;
    _evict(bs);
    return EINA_TRUE;
+}
+
+void
+backlog_store_link_release_cb_set(BacklogStore *bs,
+                                  void (*cb)(void *data, uint16_t link_id,
+                                             uint16_t count),
+                                  void *data)
+{
+   EINA_SAFETY_ON_NULL_RETURN(bs);
+   bs->link_release_cb = cb;
+   bs->link_release_data = data;
+}
+
+void
+backlog_store_block_release_cb_set(BacklogStore *bs,
+                                   void (*cb)(void *data, uint16_t block_id,
+                                              uint16_t count),
+                                   void *data)
+{
+   EINA_SAFETY_ON_NULL_RETURN(bs);
+   bs->block_release_cb = cb;
+   bs->block_release_data = data;
 }
 
 uint32_t
@@ -857,6 +1095,34 @@ _page_reopen(BacklogStore *bs, BacklogStorePage *page)
    return EINA_TRUE;
 }
 
+/* The cells are in memory that clients can write: only what the tables
+ * hold is given back. */
+static void
+_page_refs_pop(BacklogStore *bs, BacklogStorePage *page,
+               const TermSrvCell *cells, uint32_t n)
+{
+   uint32_t i, j;
+
+   for (i = 0; i < n; i = j)
+     {
+        uint16_t id = cells[i].att.link_id;
+
+        for (j = i + 1; j < n && cells[j].att.link_id == id; j++)
+          ;
+        if (id)
+          _links_release(bs, id, _refs_take(&page->links, id, j - i));
+     }
+   for (i = 0; i < n; i = j)
+     {
+        int id = _block_id(cells[i].codepoint);
+
+        for (j = i + 1; j < n && _block_id(cells[j].codepoint) == id; j++)
+          ;
+        if (id >= 0)
+          _blocks_release(bs, id, _refs_take(&page->blocks, id, j - i));
+     }
+}
+
 Eina_Bool
 backlog_store_pop(BacklogStore *bs)
 {
@@ -882,6 +1148,9 @@ backlog_store_pop(BacklogStore *bs)
                          memory_order_relaxed);
    atomic_fetch_add_explicit(&head->header->generation, 1,
                              memory_order_release);
+   _page_refs_pop(bs, head,
+                   _page_cells(head->header, head->header_size) +
+                   bs->head_cells - head->widths[n], head->widths[n]);
    bs->head_cells -= head->widths[n];
    head->widths[n] = 0;
    head->entries = n;
@@ -939,7 +1208,8 @@ backlog_store_map_write(BacklogStore *bs, uint32_t first, uint32_t count,
 
         if (termsrv_backlog_map_page_append(buf, bufsz, &off, page_id,
                                             page->entries,
-                                        _page_entry_w(bs, page->header)) < 0)
+                                            (const _Atomic uint32_t *)
+                                            page->widths) < 0)
           break;
         echo.count++;
      }
@@ -1277,6 +1547,7 @@ _test_map(BacklogStoreBacking backing)
    for (i = 0; i < 600; i++)
      assert(backlog_store_append(bs, row, i % 7, EINA_FALSE));
    assert(backlog_store_count(bs) == 3);
+   atomic_store(&_page_entry_w(bs, bs->pages[0].header)[1], 0x0badf00du);
 
    len = backlog_store_map_write(bs, 0, 100, buf, sizeof(buf));
    assert(echo->first_page_id == 0 && echo->count == 3);
@@ -2351,6 +2622,435 @@ int
 tytest_backlog_store_pop(void)
 {
    _test_backings_run(_test_pop);
+   return 0;
+}
+
+typedef struct
+{
+   uint32_t total[16];
+   uint32_t calls;
+   uint32_t largest;
+} Test_Links;
+
+static void
+_test_links_cb(void *data, uint16_t link_id, uint16_t count)
+{
+   Test_Links *links = data;
+
+   assert(link_id > 0 && link_id < 16 && count > 0);
+   links->total[link_id] += count;
+   links->calls++;
+   links->largest = MAX(links->largest, count);
+}
+
+static BacklogStore *
+_test_links_store_new(BacklogStoreBacking backing, uint32_t max_entries,
+                      Test_Links *links)
+{
+   BacklogStore *bs = _test_store_new(backing, max_entries);
+
+   backlog_store_link_release_cb_set(bs, _test_links_cb, links);
+   return bs;
+}
+
+/* Append a row of the given link ids. */
+static void
+_test_links_append(BacklogStore *bs, const uint16_t *ids, int n,
+                   Eina_Bool extends)
+{
+   Termcell row[8];
+   int i;
+
+   assert(n <= 8);
+   memset(row, 0, sizeof(row));
+   for (i = 0; i < n; i++)
+     {
+        row[i].codepoint = 'a' + i;
+        row[i].att.link_id = ids[i];
+     }
+   assert(backlog_store_append(bs, row, n, extends));
+}
+
+/* Wide enough for the pages to be worth compressing */
+static void
+_test_links_plain(BacklogStore *bs, uint32_t count)
+{
+   Termcell row[16];
+   uint32_t i;
+
+   memset(row, 0, sizeof(row));
+   for (i = 0; i < count; i++)
+     assert(backlog_store_append(bs, row, 16, EINA_FALSE));
+}
+
+/* Test: every page releases the link ids of its cells once, when it is
+ * evicted, popped from, or freed with the store. */
+static void
+_test_links_basic(BacklogStoreBacking backing)
+{
+   const uint16_t three_three_seven[] = { 3, 3, 7 }, three[] = { 3 },
+      three_seven[] = { 3, 7 };
+   Test_Links links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_links_store_new(backing, 2 * _TEST_ENTRIES,
+                                            &links);
+
+   _test_links_append(bs, three_three_seven, 3, EINA_FALSE);
+   _test_links_plain(bs, _TEST_ENTRIES - 1);
+   _test_links_append(bs, three, 1, EINA_FALSE);
+   _test_links_plain(bs, 2 * _TEST_ENTRIES - 2);
+   assert(backlog_store_first_id(bs) == 0);
+   assert(links.calls == 0);
+   _test_links_plain(bs, 1);
+   assert(backlog_store_first_id(bs) == 1);
+   assert(links.total[3] == 2 && links.total[7] == 1 && links.calls == 2);
+
+   _test_links_append(bs, three_seven, 2, EINA_FALSE);
+   assert(links.total[3] == 2 && links.total[7] == 1 && links.calls == 2);
+   assert(backlog_store_pop(bs));
+   assert(links.total[3] == 3 && links.total[7] == 2 && links.calls == 4);
+
+   _test_links_append(bs, three, 1, EINA_FALSE);
+   backlog_store_free(bs);
+   assert(links.total[3] == 5 && links.total[7] == 2 && links.calls == 6);
+}
+
+/* Test: an evicted page that is still held gives its links back when it is
+ * evicted, not when it is released. */
+static void
+_test_links_held(BacklogStoreBacking backing)
+{
+   const uint16_t three[] = { 3 };
+   Test_Links links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_links_store_new(backing, _TEST_ENTRIES, &links);
+
+   _test_links_append(bs, three, 1, EINA_FALSE);
+   _test_links_plain(bs, _TEST_ENTRIES - 1);
+   backlog_store_hold(bs, 0);
+   _test_links_plain(bs, _TEST_ENTRIES);
+   assert(backlog_store_first_id(bs) == 1);
+   assert(links.total[3] == 1 && links.calls == 1);
+   backlog_store_release(bs, 0);
+   assert(links.total[3] == 1 && links.calls == 1);
+   backlog_store_free(bs);
+   assert(links.total[3] == 1 && links.calls == 1);
+
+   /* held until the store is freed */
+   memset(&links, 0, sizeof(links));
+   bs = _test_links_store_new(backing, _TEST_ENTRIES, &links);
+   _test_links_append(bs, three, 1, EINA_FALSE);
+   _test_links_plain(bs, _TEST_ENTRIES - 1);
+   backlog_store_hold(bs, 0);
+   _test_links_plain(bs, _TEST_ENTRIES);
+   backlog_store_free(bs);
+   assert(links.total[3] == 1 && links.calls == 1);
+}
+
+/* Test: a head that pop dropped keeps nothing to release, and the page that
+ * reuses it counts afresh. */
+static void
+_test_links_parked(BacklogStoreBacking backing)
+{
+   const uint16_t four_four[] = { 4, 4 }, four[] = { 4 };
+   Test_Links links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_links_store_new(backing, 4 * _TEST_ENTRIES,
+                                            &links);
+
+   _test_links_plain(bs, _TEST_ENTRIES);
+   _test_links_append(bs, four_four, 2, EINA_FALSE);
+   assert(backlog_store_pop(bs));
+   assert(links.total[4] == 2 && links.calls == 1);
+   assert(backlog_store_pop(bs));
+   assert(backlog_store_count(bs) == 1);
+   _test_links_plain(bs, 1);
+   _test_links_append(bs, four, 1, EINA_FALSE);
+   assert(links.calls == 1);
+   backlog_store_free(bs);
+   assert(links.total[4] == 3 && links.calls == 2);
+}
+
+/* Test: an extended entry is released whole by pop, and a table never
+ * releases more than it holds. */
+static void
+_test_links_extend(BacklogStoreBacking backing)
+{
+   const uint16_t eight[] = { 8 }, eight_eight[] = { 8, 8 };
+   Test_Links links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_links_store_new(backing, 4 * _TEST_ENTRIES,
+                                            &links);
+   Termcell *cells;
+
+   _test_links_append(bs, eight, 1, EINA_FALSE);
+   _test_links_append(bs, eight_eight, 2, EINA_TRUE);
+   assert(backlog_store_pop(bs));
+   assert(links.total[8] == 3 && links.calls == 1);
+
+   /* cells a client rewrote in the page: the table gives what it has */
+   _test_links_append(bs, eight, 1, EINA_FALSE);
+   cells = (Termcell *)_page_cells(bs->pages[0].header,
+                                   bs->geo.header_size);
+   cells[0].att.link_id = 9;
+   cells[1].att.link_id = 8;
+   assert(backlog_store_pop(bs));
+   assert(links.total[9] == 0 && links.total[8] == 3);
+   backlog_store_free(bs);
+   assert(links.total[8] == 4 && links.total[9] == 0);
+}
+
+/* Test: the table of a compressed page needs no rebuilding to be released,
+ * and a rebuilt page pops with it. */
+static void
+_test_links_compressed(BacklogStoreBacking backing)
+{
+   const uint16_t six[] = { 6, 6 };
+   Test_Links links = { { 0 }, 0, 0 };
+   BacklogStore *bs;
+
+   ecore_init();
+   bs = _test_links_store_new(backing, _TEST_ENTRIES, &links);
+   _test_links_append(bs, six, 2, EINA_FALSE);
+   _test_links_plain(bs, _TEST_ENTRIES);
+   backlog_store_maintain(bs, ecore_time_get() + 6.0);
+   _test_jobs_wait(bs);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+   assert(links.calls == 0);
+   _test_links_plain(bs, _TEST_ENTRIES - 1);
+   assert(backlog_store_first_id(bs) == 1);
+   assert(links.total[6] == 2 && links.calls == 1);
+   backlog_store_free(bs);
+
+   memset(&links, 0, sizeof(links));
+   bs = _test_links_store_new(backing, 4 * _TEST_ENTRIES, &links);
+   _test_links_plain(bs, _TEST_ENTRIES - 1);
+   _test_links_append(bs, six, 2, EINA_FALSE);
+   _test_links_plain(bs, 1);
+   backlog_store_maintain(bs, ecore_time_get() + 6.0);
+   _test_jobs_wait(bs);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+   assert(backlog_store_pop(bs));
+   assert(links.calls == 0);
+   assert(backlog_store_pop(bs));
+   assert(_page_find(bs, 0)->state == PAGE_RAW);
+   assert(links.total[6] == 2 && links.calls == 1);
+   backlog_store_free(bs);
+   assert(links.total[6] == 2 && links.calls == 1);
+   ecore_shutdown();
+}
+
+/* Test: more references to a link than a uint16_t counts are released in
+ * several calls. */
+static void
+_test_links_many(BacklogStoreBacking backing)
+{
+   const size_t n = 3 * 65535u + 5;
+   Test_Links links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_links_store_new(backing, 4 * _TEST_ENTRIES,
+                                            &links);
+   Termcell *cells = calloc(n, sizeof(Termcell));
+   size_t i;
+
+   assert(cells);
+   for (i = 0; i < n; i++)
+     cells[i].att.link_id = 5;
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE));
+   assert(backlog_store_pop(bs));
+   assert(links.total[5] == n && links.calls == 4 && links.largest == 65535);
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE));
+   backlog_store_free(bs);
+   assert(links.total[5] == 2 * n && links.calls == 8 &&
+          links.largest == 65535);
+   free(cells);
+}
+
+static void
+_test_links(BacklogStoreBacking backing)
+{
+   _test_links_basic(backing);
+   _test_links_held(backing);
+   _test_links_parked(backing);
+   _test_links_extend(backing);
+   _test_links_compressed(backing);
+   _test_links_many(backing);
+}
+
+int
+tytest_backlog_store_links(void)
+{
+   _test_backings_run(_test_links);
+   return 0;
+}
+
+/* The codepoint of the cell (x, y) of the block id, as termpty_block_id_get()
+ * reads it. */
+static Eina_Unicode
+_test_block_codepoint(unsigned int id, unsigned int x, unsigned int y)
+{
+   return 0x80000000u | (id << 18) | (x << 9) | y;
+}
+
+static void
+_test_blocks_cb(void *data, uint16_t block_id, uint16_t count)
+{
+   Test_Links *blocks = data;
+
+   assert(block_id < 16 && count > 0);
+   blocks->total[block_id] += count;
+   blocks->calls++;
+   blocks->largest = MAX(blocks->largest, count);
+}
+
+static BacklogStore *
+_test_blocks_store_new(BacklogStoreBacking backing, uint32_t max_entries,
+                       Test_Links *blocks, Test_Links *links)
+{
+   BacklogStore *bs = _test_store_new(backing, max_entries);
+
+   backlog_store_block_release_cb_set(bs, _test_blocks_cb, blocks);
+   backlog_store_link_release_cb_set(bs, _test_links_cb, links);
+   return bs;
+}
+
+/* Append a row of cells that show the given block ids, a link on the ones
+ * of link_id when it is not 0. */
+static void
+_test_blocks_append(BacklogStore *bs, const unsigned int *ids, int n,
+                    uint16_t link_id, Eina_Bool extends)
+{
+   Termcell row[8];
+   int i;
+
+   assert(n <= 8);
+   memset(row, 0, sizeof(row));
+   for (i = 0; i < n; i++)
+     {
+        row[i].codepoint = _test_block_codepoint(ids[i], i, 0);
+        row[i].att.link_id = link_id;
+     }
+   assert(backlog_store_append(bs, row, n, extends));
+}
+
+/* Test: the blocks a page's cells show are released once, like links, when
+ * the page is evicted, popped from, or freed with the store; block 0 is a
+ * block, and a link on a block cell is counted on its own. */
+static void
+_test_blocks_basic(BacklogStoreBacking backing)
+{
+   const unsigned int zero_zero_seven[] = { 0, 0, 7 }, zero[] = { 0 },
+      three[] = { 3 };
+   Test_Links blocks = { { 0 }, 0, 0 }, links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_blocks_store_new(backing, 2 * _TEST_ENTRIES,
+                                             &blocks, &links);
+
+   _test_blocks_append(bs, zero_zero_seven, 3, 2, EINA_FALSE);
+   _test_links_plain(bs, _TEST_ENTRIES - 1);
+   _test_blocks_append(bs, zero, 1, 0, EINA_FALSE);
+   _test_links_plain(bs, 2 * _TEST_ENTRIES - 2);
+   assert(backlog_store_first_id(bs) == 0);
+   assert(blocks.calls == 0 && links.calls == 0);
+   _test_links_plain(bs, 1);
+   assert(backlog_store_first_id(bs) == 1);
+   assert(blocks.total[0] == 2 && blocks.total[7] == 1 && blocks.calls == 2);
+   assert(links.total[2] == 3 && links.calls == 1);
+
+   _test_blocks_append(bs, three, 1, 0, EINA_FALSE);
+   assert(blocks.calls == 2);
+   assert(backlog_store_pop(bs));
+   assert(blocks.total[3] == 1 && blocks.calls == 3);
+
+   _test_blocks_append(bs, zero, 1, 0, EINA_FALSE);
+   backlog_store_free(bs);
+   assert(blocks.total[0] == 4 && blocks.total[7] == 1 &&
+          blocks.total[3] == 1 && blocks.calls == 5);
+}
+
+/* Test: pop gives back what the table holds, whatever a client wrote in the
+ * cells, and an extended entry whole. */
+static void
+_test_blocks_pop(BacklogStoreBacking backing)
+{
+   const unsigned int eight[] = { 8 }, eight_eight[] = { 8, 8 };
+   Test_Links blocks = { { 0 }, 0, 0 }, links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_blocks_store_new(backing, 4 * _TEST_ENTRIES,
+                                             &blocks, &links);
+   Termcell *cells;
+
+   _test_blocks_append(bs, eight, 1, 0, EINA_FALSE);
+   _test_blocks_append(bs, eight_eight, 2, 0, EINA_TRUE);
+   assert(backlog_store_pop(bs));
+   assert(blocks.total[8] == 3 && blocks.calls == 1);
+
+   _test_blocks_append(bs, eight, 1, 0, EINA_FALSE);
+   cells = (Termcell *)_page_cells(bs->pages[0].header,
+                                   bs->geo.header_size);
+   cells[0].codepoint = _test_block_codepoint(9, 0, 0);
+   cells[1].codepoint = _test_block_codepoint(8, 0, 0);
+   assert(backlog_store_pop(bs));
+   assert(blocks.total[9] == 0 && blocks.total[8] == 3);
+   backlog_store_free(bs);
+   assert(blocks.total[8] == 4 && blocks.total[9] == 0);
+}
+
+/* Test: the table of a compressed page needs no rebuilding to be released. */
+static void
+_test_blocks_compressed(BacklogStoreBacking backing)
+{
+   const unsigned int six[] = { 6, 6 };
+   Test_Links blocks = { { 0 }, 0, 0 }, links = { { 0 }, 0, 0 };
+   BacklogStore *bs;
+
+   ecore_init();
+   bs = _test_blocks_store_new(backing, _TEST_ENTRIES, &blocks, &links);
+   _test_blocks_append(bs, six, 2, 0, EINA_FALSE);
+   _test_links_plain(bs, _TEST_ENTRIES);
+   backlog_store_maintain(bs, ecore_time_get() + 6.0);
+   _test_jobs_wait(bs);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+   assert(blocks.calls == 0);
+   _test_links_plain(bs, _TEST_ENTRIES - 1);
+   assert(backlog_store_first_id(bs) == 1);
+   assert(blocks.total[6] == 2 && blocks.calls == 1);
+   backlog_store_free(bs);
+   assert(blocks.total[6] == 2 && blocks.calls == 1);
+   ecore_shutdown();
+}
+
+/* Test: more references to a block than a uint16_t counts are released in
+ * several calls. */
+static void
+_test_blocks_many(BacklogStoreBacking backing)
+{
+   const size_t n = 3 * 65535u + 5;
+   Test_Links blocks = { { 0 }, 0, 0 }, links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_blocks_store_new(backing, 4 * _TEST_ENTRIES,
+                                             &blocks, &links);
+   Termcell *cells = calloc(n, sizeof(Termcell));
+   size_t i;
+
+   assert(cells);
+   for (i = 0; i < n; i++)
+     cells[i].codepoint = _test_block_codepoint(5, i & 0x1ff, 0);
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE));
+   assert(backlog_store_pop(bs));
+   assert(blocks.total[5] == n && blocks.calls == 4 &&
+          blocks.largest == 65535);
+   assert(backlog_store_append(bs, cells, n, EINA_FALSE));
+   backlog_store_free(bs);
+   assert(blocks.total[5] == 2 * n && blocks.calls == 8);
+   free(cells);
+}
+
+static void
+_test_blocks(BacklogStoreBacking backing)
+{
+   _test_blocks_basic(backing);
+   _test_blocks_pop(backing);
+   _test_blocks_compressed(backing);
+   _test_blocks_many(backing);
+}
+
+int
+tytest_backlog_store_blocks(void)
+{
+   _test_backings_run(_test_blocks);
    return 0;
 }
 #endif
