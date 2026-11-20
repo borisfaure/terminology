@@ -49,6 +49,7 @@ int tytest_hl_links_free_full(void);
 int tytest_hl_links_exhausted(void);
 int tytest_termpty_read_error(void);
 int tytest_osc8_no_leak(void);
+int tytest_links_reset(void);
 int tytest_percent_decode(void);
 int tytest_sgr_58_no_leak(void);
 int tytest_xmodkeys_set(void);

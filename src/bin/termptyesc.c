@@ -6585,6 +6585,8 @@ _handle_esc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
         /* RIS drops every program status record; DECSTR does not */
         termpty_program_status_clear_all(ty);
         termpty_clear_screen(ty, TERMPTY_CLR_ALL);
+        /* unless the other screen still shows some */
+        term_link_table_drop_if_empty(ty);
         if (ty->cb.cancel_sel.func)
           ty->cb.cancel_sel.func(ty->cb.cancel_sel.data);
         return 1;

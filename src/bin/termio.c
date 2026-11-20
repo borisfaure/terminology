@@ -1013,8 +1013,8 @@ termio_link_get(const Evas_Object *obj,
    link = sd->link.string;
    if (sd->link.id)
      {
-        Term_Link *hl = &sd->pty->hl.links[sd->link.id];
-        if (!hl->url)
+        Term_Link *hl = term_link_get(sd->pty, sd->link.id);
+        if (!hl || !hl->url)
           return NULL;
         link = hl->url;
         if (from_escape_code)
@@ -1478,9 +1478,9 @@ _cb_ctxp_link_content_copy(void *data,
 
    if (sd->link.id)
      {
-        Term_Link *hl = &sd->pty->hl.links[sd->link.id];
+        Term_Link *hl = term_link_get(sd->pty, sd->link.id);
 
-        if (!hl->url)
+        if (!hl || !hl->url)
           return;
         _termio_set_selection_text(sd, ELM_SEL_TYPE_CLIPBOARD, hl->url);
      }
@@ -1690,8 +1690,8 @@ _cb_link_down(void *data,
 
    if (!sd->link.string && sd->link.id)
      {
-        hl = &sd->pty->hl.links[sd->link.id];
-        if (!hl->url)
+        hl = term_link_get(sd->pty, sd->link.id);
+        if (!hl || !hl->url)
           return;
         sd->link.string = eina_stringshare_add(hl->url);
      }
@@ -2160,8 +2160,8 @@ _hyperlink_mouseover(Termio *sd,
    termio_remove_links(sd);
    sd->link.id = link_id;
 
-   hl = &sd->pty->hl.links[link_id];
-   if (!hl->url)
+   hl = term_link_get(sd->pty, link_id);
+   if (!hl || !hl->url)
      return;
 
    /* Scan the whole screen and display links as needed */

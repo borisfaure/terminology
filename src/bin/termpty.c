@@ -2103,15 +2103,15 @@ term_link_new(Termpty *ty)
    if (id >= ty->hl.size)
      {
         Term_Link *links;
-        uint16_t old_size = ty->hl.size;
+        uint32_t old_size = ty->hl.size;
+        uint32_t size = old_size ? old_size * 2 : 512;
 
-        if (!ty->hl.size)
-          ty->hl.size = 256;
-        links = realloc(ty->hl.links,
-                        ty->hl.size * 2 * sizeof(Term_Link));
+        /* a size is only set for the table that holds it: with no
+         * table, hl.size must stay 0 */
+        links = realloc(ty->hl.links, size * sizeof(Term_Link));
         if (!links)
           return NULL;
-        ty->hl.size *= 2;
+        ty->hl.size = size;
         ty->hl.links = links;
         memset(ty->hl.links + old_size,
                0,
@@ -2152,6 +2152,26 @@ term_link_free_if_unused(Termpty *ty, uint16_t link_id)
 {
    if (link_id && (ty->hl.links[link_id].refcount == 0))
      term_link_free(ty, ty->hl.links + link_id);
+}
+
+void
+term_link_table_drop_if_empty(Termpty *ty)
+{
+   uint32_t i;
+
+   if (!ty->hl.links)
+     return;
+   /* id 0 is reserved, and always marked */
+   if (ty->hl.bitmap[0] != 1)
+     return;
+   for (i = 1; i < HL_LINKS_MAX / 8; i++)
+     {
+        if (ty->hl.bitmap[i])
+          return;
+     }
+   free(ty->hl.links);
+   ty->hl.links = NULL;
+   ty->hl.size = 0;
 }
 
 #if defined(BINARY_TYFUZZ) || defined(BINARY_TYTEST)
@@ -4651,6 +4671,62 @@ tytest_osc8_no_leak(void)
    _ty_feed(&ty, "\033]8;id=b\033\\");
    _ty_feed(&ty, "\033]8;;\033\\");
 
+   _ty_test_shutdown(&ty);
+   free(ty.hl.links);
+   return 0;
+}
+#endif
+
+#if defined(BINARY_TYTEST)
+/* A reset drops the link table once no cell holds a link, so that a
+ * terminal that showed one takes the paths without link counting again; a
+ * link shown later gets a new table. */
+int
+tytest_links_reset(void)
+{
+   const Termcell *cells;
+   const Term_Link *link;
+   Termpty ty;
+   ssize_t w = 0;
+   uint32_t i;
+
+   _ty_test_init(&ty, 10, 3);
+   _ty_feed(&ty, "\033]8;;http://a\033\\link\033]8;;\033\\\r\n"
+            "1\r\n2\r\n3\r\n");
+   /* the link is in the scrollback too */
+   assert(termpty_backlog_length(&ty) >= 1);
+   assert(ty.hl.size != 0);
+
+   _ty_feed(&ty, "\033c");
+   assert(ty.hl.size == 0);
+   assert(!ty.hl.links);
+   assert(!term_link_get(&ty, 1));
+
+   _ty_feed(&ty, "\033]8;;http://b\033\\x\033]8;;\033\\");
+   cells = termpty_cellrow_get(&ty, 0, &w);
+   link = term_link_get(&ty, cells[0].att.link_id);
+   assert(link && link->url && !strcmp(link->url, "http://b"));
+
+   _ty_feed(&ty, "\033c");
+   assert(!ty.hl.links);
+
+   /* a link opened and not closed yet holds no cell, and goes with RIS */
+   _ty_feed(&ty, "\033]8;;http://d\033\\");
+   _ty_feed(&ty, "\033c");
+   assert(!ty.hl.links);
+
+   /* a link the other screen still shows keeps the table */
+   _ty_feed(&ty, "\033]8;;http://c\033\\y\033]8;;\033\\");
+   _ty_feed(&ty, "\033[?1049h");
+   _ty_feed(&ty, "\033c");
+   assert(ty.hl.links && ty.hl.size);
+   link = NULL;
+   for (i = 1; i < ty.hl.size && !link; i++)
+     {
+        if (ty.hl.links[i].url && !strcmp(ty.hl.links[i].url, "http://c"))
+          link = &ty.hl.links[i];
+     }
+   assert(link && link->refcount == 1);
    _ty_test_shutdown(&ty);
    free(ty.hl.links);
    return 0;

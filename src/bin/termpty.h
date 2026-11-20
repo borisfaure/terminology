@@ -462,6 +462,19 @@ void termpty_handle_block_codepoint_overwrite_heavy(Termpty *ty, int oldc, int n
 Term_Link * term_link_new(Termpty *ty);
 void term_link_free(Termpty *ty, Term_Link *link);
 void term_link_free_if_unused(Termpty *ty, uint16_t link_id);
+/* Drops the whole link table once no link is left in it, as after a reset,
+ * so that the paths that keep links counted are skipped again. */
+void term_link_table_drop_if_empty(Termpty *ty);
+
+/* The link link_id, NULL for none, or for an id the table, dropped since,
+ * no longer holds. */
+static inline Term_Link *
+term_link_get(Termpty *ty, uint16_t link_id)
+{
+   if (!link_id || (link_id >= ty->hl.size))
+     return NULL;
+   return &ty->hl.links[link_id];
+}
 
 int
 termpty_color_class_get(Termpty *ty, const char *key,
@@ -522,8 +535,9 @@ do {                                                                         \
 } while (0)
 
 /* No cell can carry a link id or a bit-31 block codepoint unless one was ever
- * created, so the bookkeeping loop is skippable. hl.size and block.blocks both
- * only ever go from unset to set. */
+ * created, so the bookkeeping loop is skippable. block.blocks only ever goes
+ * from unset to set; hl.size goes back to 0 only once no cell holds a link
+ * id, as term_link_table_drop_if_empty() drops the table. */
 #define TERMPTY_CELL_COPY(Tpty, Tsrc, Tdst, N)                               \
 do {                                                                         \
    if (EINA_UNLIKELY(((Tpty)->hl.size != 0) || ((Tpty)->block.blocks)))      \
