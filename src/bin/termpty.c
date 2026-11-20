@@ -1507,7 +1507,7 @@ _termpty_line_rewrap(Termpty *ty, Termcell *src_cells, int len,
 }
 
 static void
-_backlog_remove_latest_nolock(Termpty *ty)
+_backlog_remove_latest(Termpty *ty)
 {
    Termsave *ts;
    if (ty->backsize == 0)
@@ -1647,7 +1647,7 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
               * them again: a link or a block only it showed would be
               * freed */
              termpty_cells_refs_take(ty, new_cells, len);
-             _backlog_remove_latest_nolock(ty);
+             _backlog_remove_latest(ty);
 
              _termpty_line_rewrap(ty, new_cells, len, &new_si,
                                   old_y == ty->cursor_state.cy);
