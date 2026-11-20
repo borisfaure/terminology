@@ -110,7 +110,8 @@ if tests
          tytest,
          args: ['tymux_live_backlog', 'tymux_live_pages',
                 'tymux_live_pages_busy', 'tymux_live_window',
-                'tymux_live_compress'],
+                'tymux_live_compress', 'tymux_live_resize_no_dup',
+                'tymux_live_clear'],
          depends: [tymuxd],
          timeout: 120)
   endif

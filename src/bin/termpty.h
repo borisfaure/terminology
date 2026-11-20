@@ -250,6 +250,8 @@ struct tag_Termpty
    size_t backsize, backpos;
    /* the scrollback asked for, in lines, which the store rounds up */
    size_t backlog_scrollback;
+   /* the BacklogStoreBacking of the store termpty_backlog_size_set() makes */
+   int backlog_store_backing;
    /* this beacon in the backlog tells about the top line in screen
     * coordinates that maps to a line in the backlog */
    Backlog_Beacon backlog_beacon;
@@ -263,10 +265,6 @@ struct tag_Termpty
       Eina_Bool (*func) (void *data, Termpty *ty, const char *input, int len);
       void *data;
    } write_hook;
-   struct {
-      void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_Bool extends);
-      void *data;
-   } backlog_hook;
    struct {
       int curid;
       Eina_Hash *blocks;
@@ -472,22 +470,6 @@ termpty_write_buffer_len(const Termpty *ty)
 void       termpty_write_hook_set(Termpty *ty,
                                    Eina_Bool (*func) (void *data, Termpty *ty, const char *input, int len),
                                    void *data);
-
-/* Called every time termpty_text_save_top() saves a row into the backlog,
- * whether it starts a new backlog entry or extends the wrapped entry
- * already at its top. CELLS/W are the row exactly as passed to
- * termpty_text_save_top() (after autowrap marking), not the possibly wider
- * merged Termsave it ends up part of: replaying every call through
- * termpty_text_save_top() again reproduces the same backlog, and each call
- * is at most the screen width wide. EXTENDS tells which of the two it was:
- * EINA_TRUE when the row was merged into the entry already at the top,
- * EINA_FALSE when it started a new entry. Also called once with
- * CELLS == NULL from termpty_clear_backlog(), after the backlog has been
- * emptied: a listener that replayed the previous calls must drop what it
- * built. A NULL FUNC clears the hook. */
-void       termpty_backlog_hook_set(Termpty *ty,
-                                    void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_Bool extends),
-                                    void *data);
 
 void       termpty_resize(Termpty *ty, int new_w, int new_h);
 /* store the cell size in pixels; the winsize follows on the next resize */

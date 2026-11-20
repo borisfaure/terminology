@@ -3,12 +3,8 @@
 
 typedef struct tag_TermDTymux TermDTymux;
 
-/* Lines of scrollback the page store keeps for the clients. */
+/* Lines of scrollback the session keeps, in the pages clients map. */
 #define TERMD_TYMUX_SCROLLBACK 10000
-
-/* Entries the daemon's own termpty keeps: enough to merge wrapped rows and
- * to resize its terminal, the pages being the scrollback. */
-#define TERMD_TYMUX_PTY_BACKLOG 256
 
 /* Start the shell (cmd, or the user's shell if NULL) on a new pty whose
  * screen is published in shared memory. The main loop is quit when the

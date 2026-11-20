@@ -1185,3 +1185,229 @@ tytest_tymux_live_compress(void)
 {
    return tytest_tymux_live_run(_live_compress_body);
 }
+
+#define NO_DUP_WIDE 200
+#define NO_DUP_FIRST 101
+#define NO_DUP_LINES 5
+
+typedef struct
+{
+   Termpty *ty;
+   int cols;
+} Screen_Cols_Wait;
+
+static Eina_Bool
+_screen_cols_done(void *data)
+{
+   Screen_Cols_Wait *wait = data;
+
+   return wait->ty->w == wait->cols && wait->ty->h == SCREEN_ROWS;
+}
+
+static void
+_cells_text_append(Eina_Strbuf *buf, const Termcell *cells, ssize_t w)
+{
+   ssize_t i;
+
+   for (i = 0; i < w; i++)
+     {
+        char utf8[8];
+        Eina_Unicode codepoint = cells[i].codepoint;
+        int len;
+
+        if (codepoint == 0 || (codepoint & 0x80000000)) codepoint = ' ';
+        len = codepoint_to_utf8(codepoint, utf8);
+        eina_strbuf_append_length(buf, utf8, len);
+     }
+}
+
+static Eina_List *
+_lines_end(Eina_List *lines, Eina_Strbuf *line)
+{
+   char *text = eina_strbuf_string_steal(line);
+   size_t len = strlen(text);
+
+   while (len > 0 && text[len - 1] == ' ') len--;
+   text[len] = '\0';
+   return eina_list_append(lines, text);
+}
+
+/* The logical lines of the client of ty, oldest first: its backlog entries
+ * then its screen rows, a row whose last cell wraps joining the next one. */
+static Eina_List *
+_logical_lines(Termpty *ty)
+{
+   Eina_List *lines = NULL;
+   Eina_Strbuf *line = eina_strbuf_new();
+   Eina_Bool wrapped = EINA_FALSE;
+   int y, n = _backlog_entries(ty);
+
+   assert(line);
+   for (y = n; y >= 1; y--)
+     {
+        const Termsave *ts;
+
+        _backlog_entry_show(ty, y);
+        ts = _backlog_row(ty, y);
+        _cells_text_append(line, ts->cells, ts->w);
+        wrapped = ts->w > 0 && ts->cells[ts->w - 1].att.autowrapped;
+        if (!wrapped) lines = _lines_end(lines, line);
+     }
+   for (y = 0; y < ty->h; y++)
+     {
+        const Termcell *cells;
+        ssize_t w = 0;
+
+        cells = termpty_cellrow_get(ty, y, &w);
+        if (!cells) break;
+        _cells_text_append(line, cells, w);
+        wrapped = cells[ty->w - 1].att.autowrapped;
+        if (!wrapped) lines = _lines_end(lines, line);
+     }
+   if (wrapped) lines = _lines_end(lines, line);
+   eina_strbuf_free(line);
+   return lines;
+}
+
+/* The wide line, then each number, appear exactly once, in that order */
+static Eina_Bool
+_no_dup_done(void *data)
+{
+   Termpty *ty = data;
+   Eina_List *lines = _logical_lines(ty), *l;
+   char expected[NO_DUP_LINES + 1][NO_DUP_WIDE + 1];
+   int k, last = -1;
+   Eina_Bool ok = EINA_TRUE;
+   char *text;
+
+   memset(expected[0], '0', NO_DUP_WIDE - 1);
+   expected[0][NO_DUP_WIDE - 1] = '7';
+   expected[0][NO_DUP_WIDE] = '\0';
+   for (k = 1; k <= NO_DUP_LINES; k++)
+     snprintf(expected[k], sizeof(expected[k]), "%d", NO_DUP_FIRST + k - 1);
+   for (k = 0; k <= NO_DUP_LINES && ok; k++)
+     {
+        int i = 0, found = -1, count = 0;
+
+        EINA_LIST_FOREACH(lines, l, text)
+          {
+             if (!strcmp(text, expected[k]))
+               {
+                  count++;
+                  found = i;
+               }
+             i++;
+          }
+        ok = count == 1 && found > last;
+        last = found;
+     }
+   EINA_LIST_FREE(lines, text)
+     free(text);
+   return ok;
+}
+
+/* A resize takes the wrapped newest backlog entry back to wrap it again:
+ * the clients must not see it twice. */
+static int
+_live_resize_no_dup_body(void)
+{
+   static const int widths[] = { 40, 120, 80 };
+   TermTymux *ts;
+   Termpty *ty;
+   Screen_Cols_Wait wait;
+   unsigned int i;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty, "printf '%0200d\\n' 7; seq 101 105\n"));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_wait(_no_dup_done, ty, 5.0));
+
+   wait.ty = ty;
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(widths); i++)
+     {
+        wait.cols = widths[i];
+        termtymux_resize(ts, widths[i], SCREEN_ROWS);
+        assert(tytest_tymux_wait(_screen_cols_done, &wait, 5.0));
+        assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+     }
+   assert(tytest_tymux_wait(_no_dup_done, ty, 5.0));
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_resize_no_dup(void)
+{
+   return tytest_tymux_live_run(_live_resize_no_dup_body);
+}
+
+#define CLEAR_FIRST 5001
+#define CLEAR_LAST 11000
+#define RESET_FIRST 7001
+
+static Eina_Bool
+_reset_done(void *data)
+{
+   return _backlog_find(data, "7010") != 0;
+}
+
+/* CSI 3 J, then RIS, empty the session's scrollback: the client sees the
+ * old pages evicted, as the new store goes on from their ids, and only the
+ * pages it holds stay raw in the daemon, none held for a page that went. */
+static int
+_live_clear_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   Compress_Wait wait;
+   char last[256];
+   uint32_t head_id;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty, "seq 1 3000\n"));
+   assert(tytest_tymux_wait(_seq_done, ty, 20.0));
+   head_id = ts->view->pages[ts->view->pages_count - 1].id;
+
+   assert(tytest_tymux_type(ts, ty, "printf '\\033[3J'; seq -f '%g"
+                            COMPRESS_PAD "' 5001 11000; echo " WINDOW_MARKER
+                            "; seq 1 30\n"));
+   assert(tytest_tymux_wait(_window_marker_done, ty, 30.0));
+   assert(ts->view->pages[0].id > head_id);
+   assert(ts->view->pages_count >
+          BACKLOG_KEEP_BEHIND + BACKLOG_RELEASE_HYSTERESIS);
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
+   wait.ts = ts;
+   assert(tytest_tymux_wait(_compress_memfds_done, &wait, 30.0));
+
+   termpty_backlog_viewport_set(ts->shadow_pty, termpty_backlog_length(ty));
+   assert(_backlog_run_padded(ty, CLEAR_LAST, COMPRESS_PAD) ==
+          CLEAR_LAST - CLEAR_FIRST + 1);
+   assert(_backlog_find(ty, "1500") == 0);
+
+   head_id = ts->view->pages[ts->view->pages_count - 1].id;
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   assert(tytest_tymux_type(ts, ty, "printf '\\033c'; seq 7001 7030\n"));
+   assert(tytest_tymux_wait(_reset_done, ty, 10.0));
+   assert(ts->view->pages[0].id > head_id);
+   snprintf(last, sizeof(last), "%d" COMPRESS_PAD, CLEAR_LAST);
+   assert(_backlog_find(ty, last) == 0);
+   assert(_backlog_run(ty, RESET_FIRST + 9) >= 9);
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_clear(void)
+{
+   return tytest_tymux_live_run(_live_clear_body);
+}

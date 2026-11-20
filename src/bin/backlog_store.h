@@ -48,7 +48,6 @@ typedef struct
    Termcell *cells;        /* the newest entry, in the head */
    uint32_t  w;            /* its width */
    uint32_t  added;        /* the cells of the row it took */
-   Eina_Bool extended;     /* the row grew the newest entry */
    Eina_Bool pages_changed; /* a page was added or evicted */
 } BacklogStoreSaved;
 

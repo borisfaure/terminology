@@ -38,10 +38,7 @@ static struct {
        { "dummy", tytest_dummy },
        { "write_hook", tytest_write_hook},
        { "paste_write", tytest_paste_write},
-       { "backlog_hook", tytest_backlog_hook},
-       { "backlog_hook_wrap_replay", tytest_backlog_hook_wrap_replay},
-       { "backlog_hook_clear", tytest_backlog_hook_clear},
-       { "backlog_hook_long_wrap", tytest_backlog_hook_long_wrap},
+       { "backlog_long_wrap", tytest_backlog_long_wrap},
        { "backlog_clear_ids", tytest_backlog_clear_ids},
        { "backlog_view_head_only", tytest_backlog_view_head_only},
        { "backlog_wide_entry_rows", tytest_backlog_wide_entry_rows},
@@ -271,6 +268,8 @@ static const struct {
        { "tymux_live_pages_busy", tytest_tymux_live_pages_busy},
        { "tymux_live_window", tytest_tymux_live_window},
        { "tymux_live_compress", tytest_tymux_live_compress},
+       { "tymux_live_resize_no_dup", tytest_tymux_live_resize_no_dup},
+       { "tymux_live_clear", tytest_tymux_live_clear},
 #endif
        { NULL, NULL},
 };

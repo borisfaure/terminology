@@ -11,7 +11,7 @@
 #include "config.h"
 #include "termpty.h"
 #include "termsrv.h"
-#include "backlog_store.h"
+#include "backlog.h"
 #include "termd_tymux.h"
 
 _Static_assert(sizeof(Termcell) == sizeof(TermSrvCell),
@@ -73,7 +73,6 @@ typedef struct
 struct tag_TermDTymux
 {
    Termpty          *pty;
-   BacklogStore     *backlog;
    Config           *config;
    int               shm_fd;
    TermSrvShmHeader *shm;
@@ -84,7 +83,6 @@ struct tag_TermDTymux
    Ecore_Timer      *queue_timer;
    Ecore_Timer      *backlog_timer;
    Eina_Bool         dirty : 1;
-   Eina_Bool         backlog_append_failed : 1;
 };
 
 static uint64_t
@@ -269,8 +267,8 @@ _flush_and_notify(TermDTymux *td)
         td->notify_anim = NULL;
      }
 
-   notify.first_page_id = backlog_store_first_id(td->backlog);
-   notify.page_count = backlog_store_count(td->backlog);
+   notify.first_page_id = backlog_store_first_id(ty->backlog_store);
+   notify.page_count = backlog_store_count(ty->backlog_store);
    EINA_LIST_FOREACH(td->clients, l, client)
      _client_pages_prune(client);
 
@@ -302,28 +300,6 @@ _cb_pty_change(void *data)
      return;
    if (!td->notify_anim)
      td->notify_anim = ecore_animator_add(_cb_notify_anim, td);
-}
-
-/* Called synchronously whenever a line permanently enters the daemon's own
- * backlog (termpty_text_save_top()), i.e. potentially many times between
- * two animator ticks under a flood such as `seq 1 1000000`. The page store
- * is the scrollback clients map; the daemon's termpty only keeps
- * TERMD_TYMUX_PTY_BACKLOG entries, to merge wrapped rows. */
-static void
-_cb_pty_backlog(void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_Bool extends)
-{
-   TermDTymux *td = data;
-
-   if (!cells)
-     return;
-   if (!backlog_store_append(td->backlog, cells, w,
-                             extends ? BACKLOG_STORE_EXTEND : BACKLOG_STORE_NEW,
-                             ty->hl.size != 0, NULL) &&
-       !td->backlog_append_failed)
-     {
-        ERR("cannot store the backlog in pages");
-        td->backlog_append_failed = EINA_TRUE;
-     }
 }
 
 static void
@@ -385,8 +361,8 @@ _client_attach(Client *client, TermSrvAttachMode mode)
 
    if (termsrv_send_attached(client->fd, td->shm_fd, ty->w, ty->h,
                              ty->pid > 0 ? ty->pid : -1,
-                             backlog_store_first_id(td->backlog),
-                             backlog_store_count(td->backlog)) < 0)
+                             backlog_store_first_id(ty->backlog_store),
+                             backlog_store_count(ty->backlog_store)) < 0)
      {
         _client_del(client);
         return;
@@ -445,7 +421,7 @@ _client_page_held(const Client *client, uint32_t page_id)
 static void
 _client_pages_prune(Client *client)
 {
-   BacklogStore *backlog = client->td->backlog;
+   BacklogStore *backlog = client->td->pty->backlog_store;
    uint32_t first = backlog_store_first_id(backlog);
 
    while (client->held_pages &&
@@ -486,15 +462,15 @@ static void
 _client_page_send(Client *client, uint32_t page_id)
 {
    TermSrvMsgBacklogPageId reply = { page_id };
-   TermDTymux *td = client->td;
+   BacklogStore *backlog = client->td->pty->backlog_store;
    size_t length;
    int page_fd;
    QueuedFd *queued;
 
    _client_pages_prune(client);
-   if (!backlog_store_page_exists(td->backlog, page_id))
+   if (!backlog_store_page_exists(backlog, page_id))
      return;
-   page_fd = backlog_store_page_fd(td->backlog, page_id);
+   page_fd = backlog_store_page_fd(backlog, page_id);
    if (page_fd < 0)
      {
         _client_page_refuse(client, &reply);
@@ -536,7 +512,7 @@ _client_page_send(Client *client, uint32_t page_id)
    client->held_pages = eina_list_sorted_insert(client->held_pages,
                                                 _page_id_cmp,
                                                 (void *)(uintptr_t)page_id);
-   backlog_store_hold(td->backlog, page_id);
+   backlog_store_hold(backlog, page_id);
 }
 
 static void
@@ -546,7 +522,7 @@ _client_page_release(Client *client, uint32_t page_id)
      return;
    client->held_pages = eina_list_remove(client->held_pages,
                                          (void *)(uintptr_t)page_id);
-   backlog_store_release(client->td->backlog, page_id);
+   backlog_store_release(client->td->pty->backlog_store, page_id);
 }
 
 static void
@@ -558,8 +534,9 @@ _client_map_send(Client *client, const TermSrvMsgBacklogMapReq *req)
    buf = malloc(TERMSRV_MAX_MSG_PAYLOAD);
    if (!buf)
       return;
-   len = backlog_store_map_write(client->td->backlog, req->first_page_id,
-                                 req->count, buf, TERMSRV_MAX_MSG_PAYLOAD);
+   len = backlog_store_map_write(client->td->pty->backlog_store,
+                                 req->first_page_id, req->count, buf,
+                                 TERMSRV_MAX_MSG_PAYLOAD);
    if (len > 0 && !_client_send(client, TSRV_MSG_BACKLOG_MAP, buf, len))
      _client_hang_up(client);
    free(buf);
@@ -773,7 +750,10 @@ _cb_backlog_timer(void *data)
 {
    TermDTymux *td = data;
 
-   backlog_store_maintain(td->backlog, ecore_time_get());
+   /* Nothing reads the daemon's ring between resizes: follow the head here,
+    * so that its view lets go of the heads it left. */
+   termpty_backlog_follow(td->pty);
+   backlog_store_maintain(td->pty->backlog_store, ecore_time_get());
    return ECORE_CALLBACK_RENEW;
 }
 
@@ -791,17 +771,7 @@ termd_tymux_new(const char *name, const char *cmd)
    td->config = calloc(1, sizeof(Config));
    if (!td->config)
      goto err;
-   td->config->scrollback = TERMD_TYMUX_PTY_BACKLOG;
    td->config->term_type = TERM_TYPE_XTERM_256COLOR;
-
-   td->backlog = backlog_store_new(name, BACKLOG_STORE_MEMFD,
-                                   TERMD_TYMUX_SCROLLBACK);
-   if (!td->backlog)
-     goto err;
-   td->backlog_timer = ecore_timer_add(BACKLOG_MAINTAIN_SECONDS,
-                                       _cb_backlog_timer, td);
-   if (!td->backlog_timer)
-     goto err;
 
    snprintf(memfd_name, sizeof(memfd_name), "tymux-%s", name);
    td->shm_fd = memfd_create(memfd_name, MFD_CLOEXEC);
@@ -839,7 +809,18 @@ termd_tymux_new(const char *name, const char *cmd)
    td->pty->cb.bell.data = td;
    td->pty->cb.exited.func = _cb_pty_exited;
    td->pty->cb.exited.data = td;
-   termpty_backlog_hook_set(td->pty, _cb_pty_backlog, td);
+   /* termpty_new() made no store for the scrollback of 0 it was given:
+    * the session's is in memfds, for the clients to map */
+   termpty_backlog_store_backing_set(td->pty, BACKLOG_STORE_MEMFD);
+   td->pty->backlog_head_only = 1;
+   td->config->scrollback = TERMD_TYMUX_SCROLLBACK;
+   termpty_backlog_size_set(td->pty, TERMD_TYMUX_SCROLLBACK);
+   if (!td->pty->backlog_store)
+     goto err;
+   td->backlog_timer = ecore_timer_add(BACKLOG_MAINTAIN_SECONDS,
+                                       _cb_backlog_timer, td);
+   if (!td->backlog_timer)
+     goto err;
 
    td->queue_timer = ecore_timer_add(1.0, _cb_queue_check, td);
 
@@ -885,7 +866,6 @@ termd_tymux_free(TermDTymux *td)
      munmap(td->shm, TERMSRV_SHM_TOTAL_SIZE);
    if (td->shm_fd >= 0)
      close(td->shm_fd);
-   backlog_store_free(td->backlog);
    free(td->config);
    free(td);
 }
@@ -910,7 +890,9 @@ int
 tytest_termd_tymux_page_reply_soft_limit(void)
 {
    TermDTymux td;
+   Termpty ty;
    Client client;
+   BacklogStore *bs;
    Termcell row[4];
    QueuedFd *queued;
    Eina_List *l, *l_next;
@@ -922,14 +904,17 @@ tytest_termd_tymux_page_reply_soft_limit(void)
     * the unit-test path runs before main() ever initializes it. */
    ecore_init();
    memset(&td, 0, sizeof(td));
+   memset(&ty, 0, sizeof(ty));
    memset(&client, 0, sizeof(client));
-   td.backlog = backlog_store_new("test", 1000);
-   assert(td.backlog);
+   td.pty = &ty;
+   bs = backlog_store_new("test", BACKLOG_STORE_MEMFD, 1000);
+   assert(bs);
+   ty.backlog_store = bs;
    memset(row, 0, sizeof(row));
    row[0].codepoint = 'a';
-   assert(backlog_store_append(td.backlog, row, 4, EINA_FALSE));
-   assert(backlog_store_page_exists(td.backlog,
-                                    backlog_store_first_id(td.backlog)));
+   assert(backlog_store_append(bs, row, 4, BACKLOG_STORE_NEW, EINA_FALSE,
+                               NULL));
+   assert(backlog_store_page_exists(bs, backlog_store_first_id(bs)));
 
    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
    client.fd = sv[0];
@@ -956,7 +941,7 @@ tytest_termd_tymux_page_reply_soft_limit(void)
                              CLIENT_OUT_MAX + 4096);
    free(fill);
 
-   _client_page_send(&client, backlog_store_first_id(td.backlog));
+   _client_page_send(&client, backlog_store_first_id(bs));
 
    n = send(sv[0], &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
    assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
@@ -971,7 +956,7 @@ tytest_termd_tymux_page_reply_soft_limit(void)
                              CLIENT_OUT_HARD_MAX + 4096);
    free(fill);
 
-   _client_page_send(&client, backlog_store_first_id(td.backlog));
+   _client_page_send(&client, backlog_store_first_id(bs));
 
    n = send(sv[0], &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
    assert(n < 0 && errno == EPIPE);
@@ -986,7 +971,7 @@ tytest_termd_tymux_page_reply_soft_limit(void)
    eina_binbuf_free(client.out);
    close(sv[0]);
    close(sv[1]);
-   backlog_store_free(td.backlog);
+   backlog_store_free(bs);
    return 0;
 }
 #endif /* BINARY_TYTEST */

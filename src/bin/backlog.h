@@ -1,6 +1,9 @@
 #ifndef TERMINOLOGY_BACKLOG_H_
 #define TERMINOLOGY_BACKLOG_H_ 1
 
+#include "termsrv.h"
+#include "backlog_store.h"
+
 void termpty_save_register(Termpty *ty);
 void termpty_save_unregister(Termpty *ty);
 
@@ -14,6 +17,11 @@ termpty_backlog_free(Termpty *ty);
  * no store: its ring is sized to size once, and keeps that size. */
 void
 termpty_backlog_size_set(Termpty *ty, size_t size);
+/* The backing of the store that the next termpty_backlog_size_set() makes,
+ * BACKLOG_STORE_ANON unless set. Call it before the store exists: a store
+ * keeps the backing it was made with. */
+void
+termpty_backlog_store_backing_set(Termpty *ty, BacklogStoreBacking backing);
 ssize_t
 termpty_backlog_length(Termpty *ty);
 

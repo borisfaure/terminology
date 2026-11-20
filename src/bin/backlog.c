@@ -151,11 +151,6 @@ termpty_clear_backlog(Termpty *ty)
      next_id = backlog_store_next_id(ty->backlog_store);
    termpty_backlog_free(ty);
    _backlog_size_set(ty, ty->backlog_scrollback, next_id);
-
-   /* tell the hook the backlog is now empty, so a listener can drop
-    * everything it forwarded from it (see termpty_backlog_hook_set()) */
-   if (ty->backlog_hook.func)
-     ty->backlog_hook.func(ty->backlog_hook.data, ty, NULL, 0, EINA_FALSE);
 }
 
 ssize_t
@@ -298,7 +293,8 @@ _backlog_size_set(Termpty *ty, size_t size, uint32_t first_id)
      backlog_store_scrollback_set(ty->backlog_store, size);
    else
      {
-        ty->backlog_store = backlog_store_new("termpty", BACKLOG_STORE_ANON,
+        ty->backlog_store = backlog_store_new("termpty",
+                                              ty->backlog_store_backing,
                                               size);
         if (!ty->backlog_store)
           {
@@ -325,6 +321,13 @@ void
 termpty_backlog_size_set(Termpty *ty, size_t size)
 {
    _backlog_size_set(ty, size, 0);
+}
+
+void
+termpty_backlog_store_backing_set(Termpty *ty, BacklogStoreBacking backing)
+{
+   EINA_SAFETY_ON_TRUE_RETURN(ty->backlog_store != NULL);
+   ty->backlog_store_backing = backing;
 }
 
 void

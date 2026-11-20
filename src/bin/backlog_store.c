@@ -785,7 +785,7 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
    TermSrvBacklogPage *head = NULL;
    BacklogStorePage *head_page = NULL;
    uint32_t n = 0, cur_w, add, first_id;
-   Eina_Bool grew = EINA_FALSE, added = EINA_FALSE;
+   Eina_Bool added = EINA_FALSE;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
    EINA_SAFETY_ON_TRUE_RETURN_VAL(w < 0 || (w > 0 && !cells), EINA_FALSE);
@@ -808,7 +808,6 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
      }
    if (join && n > 0)
      {
-        grew = EINA_TRUE;
         cur_w = head_page->widths[n - 1];
         add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS - cur_w);
         if (add > 0)
@@ -862,7 +861,6 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         saved->cells = (Termcell *)_page_cells(head, bs->geo.header_size) +
            bs->head_cells - saved->w;
         saved->added = add;
-        saved->extended = grew;
         saved->pages_changed = added || (first_id != bs->first_id);
      }
    return EINA_TRUE;
