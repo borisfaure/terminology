@@ -112,10 +112,10 @@ def check(cond, what):
 class Client:
     """tymux running in a pseudo terminal of rows x cols"""
 
-    def __init__(self, args, rows=24, cols=80):
+    def __init__(self, args, rows=24, cols=80, env=ENV):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.execve(TYMUX, [TYMUX] + args, ENV)
+            os.execve(TYMUX, [TYMUX] + args, env)
         self.resize(rows, cols)
         self.out = b""
         self.status = None
@@ -347,6 +347,31 @@ def main():
     attached.close()
     a.send("exit\r")
     check(a.wait() == 0, "exit after the stuck client test")
+
+    # clients hanging up together are seen by tymuxd in one loop iteration.
+    # Reading a freed ecore fd handler only crashes once the memory is
+    # overwritten: have glibc fill freed memory, and have ecore free its
+    # handlers at once rather than keep them in a pool. Without the pool,
+    # LeakSanitizer reports the handlers ecore still holds at exit.
+    name = NAME + "g"
+    env = dict(ENV, MALLOC_PERTURB_="4", EINA_MEMPOOL_PASS="1",
+               LSAN_OPTIONS="detect_leaks=0")
+    a = Client(["new", name], env=env)
+    check(a.expect("$ "), "new for the hanging up clients test")
+    path = os.path.join(XDG, "terminology", "tymux", name + ".sock")
+    hangups = []
+    for _ in range(20):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(path)
+        hangups.append(sock)
+    time.sleep(0.5)
+    for sock in hangups:
+        sock.close()
+    a.idle(1)
+    a.send("echo hangup-$((9+9))\r")
+    check(a.expect("hangup-18"), "tymuxd serves its client once others hang up")
+    a.send("exit\r")
+    check(a.wait() == 0, "exit after the hanging up clients test")
 
     result = tymux("attach", NAME)
     check(result.returncode == 1 and "no tymux" in result.stderr,

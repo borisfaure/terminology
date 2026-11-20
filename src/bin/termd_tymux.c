@@ -360,9 +360,14 @@ _cb_client_data(void *data, Ecore_Fd_Handler *fd_handler)
 
    if (!client->dead)
      return ECORE_CALLBACK_RENEW;
-   client->handler = NULL;
+   /* _client_free() deletes the handler before it closes the socket.
+    * Leaving that to ECORE_CALLBACK_CANCEL would make ecore remove a closed
+    * fd from its epoll set: the EBADF makes it rebuild its whole loop, and
+    * two rebuilds in one iteration leave a freed handler in its list of
+    * prepare callbacks. What a handler that deleted itself returns is
+    * ignored. */
    _client_free(client);
-   return ECORE_CALLBACK_CANCEL;
+   return ECORE_CALLBACK_RENEW;
 }
 
 static void
