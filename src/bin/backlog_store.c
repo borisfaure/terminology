@@ -904,6 +904,21 @@ backlog_store_count(const BacklogStore *bs)
    return bs->count;
 }
 
+uint32_t
+backlog_store_next_id(const BacklogStore *bs)
+{
+   EINA_SAFETY_ON_NULL_RETURN_VAL(bs, 0);
+   return bs->first_id + bs->count + bs->parked;
+}
+
+void
+backlog_store_first_id_set(BacklogStore *bs, uint32_t first_id)
+{
+   EINA_SAFETY_ON_NULL_RETURN(bs);
+   EINA_SAFETY_ON_TRUE_RETURN(bs->count || bs->parked || bs->detached);
+   bs->first_id = first_id;
+}
+
 const BacklogStoreGeometry *
 backlog_store_geometry(const BacklogStore *bs)
 {
@@ -2959,6 +2974,57 @@ int
 tytest_backlog_store_pop(void)
 {
    _test_backings_run(_test_pop);
+   return 0;
+}
+
+/* Test: a store that replaces another one goes on from its ids, a parked
+ * head's included, and the late releases of the old pages leave the holds
+ * on its own alone. */
+static void
+_test_next_id(BacklogStoreBacking backing)
+{
+   BacklogStore *old, *bs;
+   uint32_t next_id;
+
+   ecore_init();
+   old = backlog_store_new("test", backing, _TEST_SCROLLBACK);
+   assert(old);
+   assert(backlog_store_next_id(old) == 0);
+   _test_pages_fill(old, 0, _TEST_ENTRIES + 1);
+   backlog_store_hold(old, 0);
+   backlog_store_hold(old, 1);
+   assert(backlog_store_pop(old) && backlog_store_pop(old));
+   assert(backlog_store_count(old) == 1 && old->parked == 1);
+   next_id = backlog_store_next_id(old);
+   assert(next_id == 2);
+   backlog_store_free(old);
+
+   bs = backlog_store_new("test", backing, _TEST_SCROLLBACK);
+   assert(bs);
+   backlog_store_first_id_set(bs, next_id);
+   assert(backlog_store_first_id(bs) == next_id);
+   assert(backlog_store_count(bs) == 0);
+   _test_pages_fill(bs, 0, 1);
+   assert(backlog_store_first_id(bs) == next_id);
+   assert(backlog_store_count(bs) == 1);
+   assert(backlog_store_next_id(bs) == next_id + 1);
+   backlog_store_hold(bs, next_id);
+   backlog_store_release(bs, 0);
+   backlog_store_release(bs, 1);
+   backlog_store_release(bs, 1);
+   assert(_page_find(bs, next_id)->refs == 1);
+   assert(!backlog_store_page_exists(bs, 0));
+   assert(!backlog_store_page_exists(bs, 1));
+   backlog_store_release(bs, next_id);
+   assert(_page_find(bs, next_id)->refs == 0);
+   backlog_store_free(bs);
+   ecore_shutdown();
+}
+
+int
+tytest_backlog_store_next_id(void)
+{
+   _test_backings_run(_test_next_id);
    return 0;
 }
 

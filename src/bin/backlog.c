@@ -138,11 +138,19 @@ termpty_backlog_free(Termpty *ty)
    _backlog_beacon_reset(ty);
 }
 
+static void _backlog_size_set(Termpty *ty, size_t size, uint32_t first_id);
+
+/* The new store goes on from the ids of the old one: to a tymux client the
+ * old pages were evicted, and a late release of one of them is ignored. */
 void
 termpty_clear_backlog(Termpty *ty)
 {
+   uint32_t next_id = 0;
+
+   if (ty->backlog_store)
+     next_id = backlog_store_next_id(ty->backlog_store);
    termpty_backlog_free(ty);
-   termpty_backlog_size_set(ty, ty->backlog_scrollback);
+   _backlog_size_set(ty, ty->backlog_scrollback, next_id);
 
    /* tell the hook the backlog is now empty, so a listener can drop
     * everything it forwarded from it (see termpty_backlog_hook_set()) */
@@ -262,8 +270,9 @@ _ring_view_new(Termpty *ty, size_t backsize)
    return EINA_TRUE;
 }
 
-void
-termpty_backlog_size_set(Termpty *ty, size_t size)
+/* A new store takes its page ids from first_id on. */
+static void
+_backlog_size_set(Termpty *ty, size_t size, uint32_t first_id)
 {
    const BacklogStoreGeometry *geo;
 
@@ -296,6 +305,7 @@ termpty_backlog_size_set(Termpty *ty, size_t size)
              ERR("cannot create a backlog of %zu lines", size);
              return;
           }
+        backlog_store_first_id_set(ty->backlog_store, first_id);
         backlog_store_link_release_cb_set(ty->backlog_store,
                                           _store_link_release, ty);
         backlog_store_block_release_cb_set(ty->backlog_store,
@@ -309,6 +319,12 @@ termpty_backlog_size_set(Termpty *ty, size_t size)
         ERR("cannot allocate a backlog of %u lines", geo->max_entries);
         termpty_backlog_free(ty);
      }
+}
+
+void
+termpty_backlog_size_set(Termpty *ty, size_t size)
+{
+   _backlog_size_set(ty, size, 0);
 }
 
 void

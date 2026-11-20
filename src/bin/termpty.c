@@ -6321,6 +6321,47 @@ tytest_backlog_view_local_slide(void)
    return 0;
 }
 
+/* Test: clearing the scrollback, with CSI 3 J or RIS, makes a store that
+ * goes on from the ids of the old one, so that a tymux client sees the old
+ * pages as evicted rather than taking new pages for them. */
+int
+tytest_backlog_clear_ids(void)
+{
+   Termpty ty;
+   uint32_t next_id;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 64);
+   _ty_padded_feed(&ty, 1, 200, 0);
+   assert(backlog_store_first_id(ty.backlog_store) > 0);
+   next_id = backlog_store_next_id(ty.backlog_store);
+
+   _ty_feed(&ty, "\033[3J");
+   /* the view synced with the new store as it is, not with its ids */
+   assert(ty.backlog_view->store_first_id == next_id);
+   assert(termpty_backlog_length(&ty) == 0);
+   assert(backlog_store_first_id(ty.backlog_store) == next_id);
+   assert(backlog_store_count(ty.backlog_store) == 0);
+   _ty_padded_feed(&ty, 300, 330, 0);
+   assert(backlog_store_first_id(ty.backlog_store) == next_id);
+   assert(_ty_backlog_number(&ty, 1) == 330 - 23);
+   _ty_backlog_pages_check(&ty);
+   _ty_backlog_rows_check(&ty);
+
+   next_id = backlog_store_next_id(ty.backlog_store);
+   _ty_feed(&ty, "\033c");
+   assert(ty.backlog_view->store_first_id == next_id);
+   assert(termpty_backlog_length(&ty) == 0);
+   assert(backlog_store_first_id(ty.backlog_store) == next_id);
+   _ty_padded_feed(&ty, 400, 430, 0);
+   assert(backlog_store_first_id(ty.backlog_store) == next_id);
+   assert(_ty_backlog_number(&ty, 1) == 430 - 23);
+   _ty_backlog_pages_check(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
 /* Test: a window that reaches compressed pages has them rebuilt on a
  * thread, rather than on the next read. */
 int

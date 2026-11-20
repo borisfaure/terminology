@@ -132,6 +132,13 @@ void backlog_store_block_release_cb_set(BacklogStore *bs,
 uint32_t backlog_store_first_id(const BacklogStore *bs);
 uint32_t backlog_store_count(const BacklogStore *bs);
 
+/* The id after every page the store ever made, those that pop parked
+ * included: give it to backlog_store_first_id_set() of the store that
+ * replaces this one, so that an id never means two pages to a client. */
+uint32_t backlog_store_next_id(const BacklogStore *bs);
+/* The id of the first page of a store that has made none yet. */
+void backlog_store_first_id_set(BacklogStore *bs, uint32_t first_id);
+
 /* The memfd of page_id, owned by the store: send it, do not close it, and
  * do not use it past the next call into the store, which may close it. A
  * compressed page is rebuilt into a new memfd, named "ty-export-", and a
