@@ -937,7 +937,8 @@ _window_oldest_done(void *data)
    return value > 0 && _backlog_number(ty, oldest - 1) == value + 1;
 }
 
-/* Only the head and the pages of the window around it are mapped. */
+/* Only the head and the pages of the window around it are mapped, and the
+ * pages that the release hysteresis still keeps after the last pass. */
 static Eina_Bool
 _window_bottom_done(void *data)
 {
@@ -946,7 +947,8 @@ _window_bottom_done(void *data)
 
    for (i = 0; i < head; i++)
      {
-        if (ts->pages[i].mapped && i + BACKLOG_KEEP_BEHIND < head)
+        if (ts->pages[i].mapped &&
+            i + BACKLOG_KEEP_BEHIND + BACKLOG_RELEASE_HYSTERESIS - 1 < head)
           return EINA_FALSE;
      }
    return ts->pages[head].mapped != NULL;
@@ -1137,10 +1139,13 @@ _live_compress_body(void)
    termtymux_resize(ts, 80, SCREEN_ROWS);
    assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
    assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
-   assert(tytest_tymux_type(ts, ty, "seq -f '%g" COMPRESS_PAD "' 1 4000; echo " WINDOW_MARKER
+   assert(tytest_tymux_type(ts, ty, "seq -f '%g" COMPRESS_PAD "' 1 6000; echo " WINDOW_MARKER
                             "; seq 1 30\n"));
    assert(tytest_tymux_wait(_window_marker_done, ty, 30.0));
-   assert(ts->pages_count > 3);
+   /* more pages than the window and the release hysteresis keep, so that
+    * some must have been let go of once the window settled at the bottom */
+   assert(ts->pages_count >
+          BACKLOG_KEEP_BEHIND + BACKLOG_RELEASE_HYSTERESIS);
    termtymux_viewport_set(ts, 0);
    assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
 
