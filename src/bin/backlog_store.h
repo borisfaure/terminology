@@ -44,10 +44,38 @@ void backlog_store_free(BacklogStore *bs);
 
 /* Store a row of w cells that left the screen. If extends, the row
  * continues the last entry (clamped to TERMSRV_BACKLOG_ENTRY_MAX_CELLS),
- * otherwise it starts a new one. Returns EINA_FALSE if the row could not be
- * stored. */
+ * otherwise it starts a new one. refs tells whether the cells may hold
+ * hyperlink ids or blocks, which the store then counts: without, they are
+ * not looked at, and must hold none. Returns EINA_FALSE if the row could
+ * not be stored. */
 Eina_Bool backlog_store_append(BacklogStore *bs, const Termcell *cells,
-                               ssize_t w, Eina_Bool extends);
+                               ssize_t w, Eina_Bool extends, Eina_Bool refs);
+
+/* The geometry the store keeps its pages in. */
+const BacklogStoreGeometry *backlog_store_geometry(const BacklogStore *bs);
+
+/* Keep the entries of scrollback, rounded up to whole pages of the store's
+ * entries_per_page, which does not change: the pages beyond are evicted at
+ * once. */
+void backlog_store_scrollback_set(BacklogStore *bs, uint32_t scrollback);
+
+/* The cells of the newest entry, in the head page, its width in *w and the
+ * id of the head in *page_id. The cells do not move while the entry grows.
+ * Returns NULL if the head holds no entry, as when it is new or
+ * backlog_store_pop() emptied it: backlog_store_append() always leaves one
+ * there. */
+Termcell *backlog_store_newest_get(BacklogStore *bs, uint32_t *w,
+                                   uint32_t *page_id);
+
+/* Tell the store that cells of page_id were written to, through a mapping
+ * that backlog_store_page_get() returned: a compressed copy of the page is
+ * stale, and is dropped. */
+void backlog_store_page_dirty(BacklogStore *bs, uint32_t page_id);
+
+/* The bytes that the store's pages use: the cells and headers of the raw
+ * pages, the blobs and header copies of the compressed ones, and the pages
+ * rebuilt from them. */
+size_t backlog_store_memory_get(const BacklogStore *bs);
 
 /* Take the newest entry back, to wrap it again. Its cells stay mapped:
  * a reader still pointing at them reads stale cells. If the head is empty,

@@ -9,6 +9,8 @@
 #include "termptyops.h"
 #include "termptystatus.h"
 #include "backlog.h"
+#include "termsrv.h"
+#include "backlog_store.h"
 #include "utf8.h"
 #include "simd/simd.h"
 #include "keyin.h"
@@ -586,7 +588,7 @@ termpty_new(const char *cmd, Eina_Bool login_shell, const char *cd,
    /* before the fork, so the first TIOCSWINSZ already carries it */
    ty->cell_w = cell_w;
    ty->cell_h = cell_h;
-   ty->backsize = config->scrollback;
+   ty->backlog_scrollback = config->scrollback;
 
    ty->screen = calloc(1, sizeof(Termcell) * ty->w * ty->h);
    if (!ty->screen)
@@ -1136,56 +1138,49 @@ void
 termpty_text_save_top(Termpty *ty, Termcell *cells, ssize_t w_max)
 {
    Termsave *ts;
+   Termcell *saved;
+   uint32_t saved_w, page_id;
    ssize_t w;
+   Eina_Bool extends;
 
-   if ((ty->backsize == 0) || ty->backlog_external_only)
+   if (!ty->backlog_store)
      return;
-   assert(ty->back);
 
    w = termpty_line_length(cells, w_max);
    if (w > 1)
      _mark_autowrapped(cells, w - 1);
-   if (ty->backsize > 0)
+   ts = BACKLOG_ROW_GET(ty, 1);
+   extends = ts->cells && ts->w && ts->cells[ts->w - 1].att.autowrapped;
+   /* without a link table or a block, no cell holds a reference */
+   if (!backlog_store_append(ty->backlog_store, cells, w, extends,
+                             (ty->hl.size != 0) ||
+                             (ty->block.blocks != NULL)))
+     return;
+   saved = backlog_store_newest_get(ty->backlog_store, &saved_w, &page_id);
+   if (EINA_UNLIKELY(!saved))
+     return;
+
+   /* the store starts a new entry instead when backlog_store_pop() emptied
+    * the page of the one to extend */
+   if (extends && (saved == ts->cells))
      {
-        ts = BACKLOG_ROW_GET(ty, 1);
-        if (!ts->cells)
-          goto add_new_ts;
-        /* TODO: RESIZE uncompress ? */
-        if (ts->w && ts->cells[ts->w - 1].att.autowrapped)
-          {
-             int old_len = ts->w;
+        int old_rows = termpty_backlog_entry_rows(ty, ts->w);
 
-             if (!termpty_save_expand(ty, ts, cells, w))
-               return;
-             ty->backlog_beacon.screen_y += DIV_ROUND_UP(ts->w, ty->w)
-                                          - DIV_ROUND_UP(old_len, ty->w);
-
-             if (ty->backlog_hook.func)
-               ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w, EINA_TRUE);
-             return;
-          }
+        termpty_cells_refs_take(ty, cells, saved_w - ts->w);
+        ts->w = saved_w;
+        /* a beacon reset to the bottom does not count the entry yet */
+        if (ty->backlog_beacon.backlog_y >= 1)
+          ty->backlog_beacon.screen_y += termpty_backlog_entry_rows(ty, ts->w)
+                                       - old_rows;
+        if (ty->backlog_hook.func)
+          ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w, EINA_TRUE);
+        return;
      }
 
-add_new_ts:
-   ts = BACKLOG_ROW_GET(ty, 0);
-   ts = termpty_save_new(ty, ts, w);
-   if (!ts)
-     return;
-   TERMPTY_CELL_COPY(ty, cells, ts->cells, w);
-   ty->backpos++;
-   if (ty->backpos >= ty->backsize)
-     ty->backpos = 0;
-
+   termpty_cells_refs_take(ty, cells, saved_w);
+   termpty_backlog_push(ty, saved, saved_w, page_id);
    if (ty->backlog_hook.func)
      ty->backlog_hook.func(ty->backlog_hook.data, ty, cells, w, EINA_FALSE);
-
-   ty->backlog_beacon.screen_y += termpty_backlog_entry_rows(ty, w);
-   ty->backlog_beacon.backlog_y++;
-   if (ty->backlog_beacon.backlog_y >= (int)ty->backsize)
-     {
-        ty->backlog_beacon.screen_y = 0;
-        ty->backlog_beacon.backlog_y = 0;
-     }
 }
 
 
@@ -1245,7 +1240,7 @@ termpty_backscroll_adjust(Termpty *ty, int *scroll)
 /* @requested_y unit is in visual lines on the screen */
 static Termcell*
 _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
-                                 Eina_Bool *ext)
+                                 const Termsave **tsp)
 {
    int backlog_y = ty->backlog_beacon.backlog_y;
    int screen_y = ty->backlog_beacon.screen_y;
@@ -1288,7 +1283,7 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
              *wret = ts->w - delta * ty->w;
              if (*wret > ty->w)
                *wret = ty->w;
-             if (ext) *ext = ts->ext;
+             if (tsp) *tsp = ts;
              return &ts->cells[delta * ty->w];
           }
         backlog_y++;
@@ -1314,7 +1309,7 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
              *wret = ts->w - delta * ty->w;
              if (*wret > ty->w)
                *wret = ty->w;
-             if (ext) *ext = ts->ext;
+             if (tsp) *tsp = ts;
              return &ts->cells[delta * ty->w];
           }
         screen_y -= nb_lines;
@@ -1327,7 +1322,7 @@ _termpty_cellrow_from_beacon_get(Termpty *ty, int requested_y, ssize_t *wret,
 /* @requested_y unit is in visual lines on the screen */
 static Termcell *
 _termpty_cellrow_live_get(Termpty *ty, int y_requested, ssize_t *wret,
-                          Eina_Bool *ext)
+                          const Termsave **tsp)
 {
    if (y_requested >= 0)
      {
@@ -1341,7 +1336,7 @@ _termpty_cellrow_live_get(Termpty *ty, int y_requested, ssize_t *wret,
    if (!ty->back)
      return NULL;
 
-   return _termpty_cellrow_from_beacon_get(ty, y_requested, wret, ext);
+   return _termpty_cellrow_from_beacon_get(ty, y_requested, wret, tsp);
 }
 
 /* Read accessor: returns the snapshot row during a sync window (pre-BSU state),
@@ -1362,16 +1357,22 @@ termpty_cellrow_get(Termpty *ty, int y_requested, ssize_t *wret)
    return _termpty_cellrow_live_get(ty, y_requested, wret, NULL);
 }
 
-/* Write accessor: always returns the live (mutable) row, or NULL for a row
- * of a backlog entry termpty does not own.
+/* Write accessor: always returns the live (mutable) row, or NULL for a
+ * backlog row of a pty without a store, whose cells termpty does not own.
+ * A backlog row is in a page of the store, which is told of the write.
  * Snapshot was taken eagerly at BSU, so no per-write COW is needed here. */
 Termcell *
 termpty_cellrow_get_writeable(Termpty *ty, int y_requested, ssize_t *wret)
 {
-   Eina_Bool ext = EINA_FALSE;
-   Termcell *cells = _termpty_cellrow_live_get(ty, y_requested, wret, &ext);
+   const Termsave *ts = NULL;
+   Termcell *cells = _termpty_cellrow_live_get(ty, y_requested, wret, &ts);
 
-   return ext ? NULL : cells;
+   if (!ts)
+     return cells;
+   if (!ty->backlog_store)
+     return NULL;
+   backlog_store_page_dirty(ty->backlog_store, ts->page_id);
+   return cells;
 }
 
 /* @requested_y unit is in visual lines on the screen */
@@ -1607,26 +1608,6 @@ _termpty_line_rewrap(Termpty *ty, Termcell *src_cells, int len,
      }
 }
 
-static void
-_backlog_remove_latest(Termpty *ty)
-{
-   Termsave *ts;
-   if (ty->backsize == 0)
-     return;
-   ts = BACKLOG_ROW_GET(ty, 1);
-
-   if (ty->backpos == 0)
-     ty->backpos = ty->backsize - 1;
-   else
-     ty->backpos--;
-
-   /* reset beacon */
-   ty->backlog_beacon.screen_y = 0;
-   ty->backlog_beacon.backlog_y = 0;
-
-   termpty_save_free(ty, ts);
-}
-
 void
 termpty_cell_size_set(Termpty *ty, int cell_w, int cell_h)
 {
@@ -1723,11 +1704,10 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
 
    old_y = 0;
    /* Rewrap the first line from the history if needed */
-   if ((ty->backsize > 0) && !ty->backlog_external_only)
+   if (ty->backlog_store)
      {
         Termsave *ts;
         ts = BACKLOG_ROW_GET(ty, 1);
-        ts = termpty_save_extract(ts);
         if (ts->cells && ts->w && ts->cells[ts->w - 1].att.autowrapped)
           {
              Termcell *cells = &(TERMPTY_SCREEN(ty, 0, old_y)),
@@ -1748,14 +1728,14 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
               * them again: a link or a block only it showed would be
               * freed */
              termpty_cells_refs_take(ty, new_cells, len);
-             _backlog_remove_latest(ty);
-
-             _termpty_line_rewrap(ty, new_cells, len, &new_si,
-                                  old_y == ty->cursor_state.cy);
-
+             if (termpty_backlog_pop(ty))
+               {
+                  _termpty_line_rewrap(ty, new_cells, len, &new_si,
+                                       old_y == ty->cursor_state.cy);
+                  old_y = 1;
+               }
              termpty_cells_refs_release(ty, new_cells, len);
              free(new_cells);
-             old_y = 1;
           }
      }
    /* For all the other lines, do not care about the history */
@@ -1940,6 +1920,27 @@ termpty_handle_block_codepoint_overwrite_heavy(Termpty *ty, int oldc, int newc)
         tb = termpty_block_get(ty, idn);
         if (!tb) return;
         tb->refs++;
+     }
+}
+
+void
+termpty_block_refs_release(Termpty *ty, int id, int count)
+{
+   Termblock *tb = termpty_block_get(ty, id);
+
+   if (!tb) return;
+   if (EINA_UNLIKELY(count > tb->refs))
+     {
+        ERR("block %d holds %d references, %d are given back",
+            id, tb->refs, count);
+        count = tb->refs;
+     }
+   tb->refs -= count;
+   if (tb->refs == 0)
+     {
+        if (tb->active)
+          ty->block.active = eina_list_remove(ty->block.active, tb);
+        eina_hash_del(ty->block.blocks, &id, tb);
      }
 }
 
@@ -2319,7 +2320,7 @@ _ty_test_init(Termpty *ty, int w, int h)
    ty->fd = -1;
    ty->slavefd = -1;
    ty->pid = -1;
-   ty->backsize = 50;
+   ty->backlog_scrollback = 50;
    /* Real defaults (emoji_dbl_width off) so codepoints above 0xA0, such as
     * emoji, exercise the same ty->config->emoji_dbl_width path production
     * code takes. */
@@ -5009,11 +5010,12 @@ _ty_block_shown(Termpty *ty, int *id)
 
 /* A block that scrolls into the backlog keeps one reference per cell that
  * shows it there: it goes with the backlog row, whether the backlog is
- * cleared or the row falls out of the ring, and a wrapped row pulled back
- * on resize does not count it twice. */
+ * cleared or the row's page is dropped by the store, and a wrapped row pulled
+ * back on resize does not count it twice. */
 int
 tytest_backlog_block_refs(void)
 {
+   const BacklogStoreGeometry *geo;
    Termblock *blk;
    Termpty ty;
    int id, i;
@@ -5028,8 +5030,14 @@ tytest_backlog_block_refs(void)
    eina_hash_free(ty.block.blocks);
 
    _ty_block_shown(&ty, &id);
-   for (i = 0; i < 120; i++)
-     _ty_feed(&ty, "\r\n");
+   /* the store drops whole pages: the block stays until the first goes */
+   geo = backlog_store_geometry(ty.backlog_store);
+   for (i = 0; backlog_store_first_id(ty.backlog_store) == 0; i++)
+     {
+        assert(i < (int)(geo->max_entries + geo->entries_per_page) + 2);
+        assert(termpty_block_get(&ty, id));
+        _ty_feed(&ty, "\r\n");
+     }
    assert(!termpty_block_get(&ty, id));
    _ty_test_shutdown(&ty);
    eina_hash_free(ty.block.blocks);
@@ -5285,9 +5293,10 @@ tytest_backlog_wide_entry_edges(void)
 }
 
 /* Test: backlog entries pointing at cells termpty does not own count rows the
- * way owned ones do, can be repointed, dropped from the old end, are never
+ * way the store's do, can be repointed, dropped from the old end, are never
  * handed out writeable, and are never freed by termpty. The cells are static:
- * freeing them would be caught by ASan. */
+ * freeing them would be caught by ASan. Rows the screen saves go nowhere: the
+ * pty has no store. */
 int
 tytest_backlog_external(void)
 {
@@ -5297,7 +5306,11 @@ tytest_backlog_external(void)
    int i;
 
    _ty_test_init(&ty, 10, 5);
+   ty.backlog_external_only = 1;
+   termpty_backlog_free(&ty);
    termpty_backlog_size_set(&ty, 8);
+   assert(!ty.backlog_store);
+   assert(ty.backsize == 8);
    for (i = 0; i < 40; i++)
      cells[i].codepoint = 'a' + (i % 26);
 
@@ -5322,19 +5335,395 @@ tytest_backlog_external(void)
    termpty_move_cursor(&ty, 3, -4);
    ty_sb_free(&ty.write_buffer);
 
-   /* an owned row appended after external ones is still writeable */
    termpty_text_save_top(&ty, cells, 4);
-   assert(termpty_backlog_length(&ty) == 6);
-   assert(termpty_cellrow_get_writeable(&ty, -1, &w) != NULL);
-   assert(termpty_cellrow_get_writeable(&ty, -1, &w) != cells);
+   assert(termpty_backlog_length(&ty) == 5);
 
-   /* a wrapped owned row growing over an external one copies it first */
-   termpty_backlog_external_push(&ty, cells, 10);
-   cells[9].att.autowrapped = 1;
-   termpty_text_save_top(&ty, cells + 20, 3);
-   cells[9].att.autowrapped = 0;
-   assert(termpty_cellrow_get_writeable(&ty, -1, &w) != NULL);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
 
+#define TY_LINE_MAX 256
+
+typedef char Ty_Line[TY_LINE_MAX];
+
+/* Each logical line, from the oldest of the backlog to the last row of the
+ * screen, its trailing blanks trimmed. Returns how many there are. */
+static int
+_ty_lines_get(Termpty *ty, Ty_Line *lines, int max)
+{
+   int y, n = 0, entries = 0;
+   size_t len = 0;
+
+   while ((entries + 1 < (int)ty->backsize) &&
+          BACKLOG_ROW_GET(ty, entries + 1)->cells)
+     entries++;
+   for (y = -entries; y < ty->h; y++)
+     {
+        const Termcell *cells;
+        ssize_t w, x;
+
+        if (y < 0)
+          {
+             const Termsave *ts = BACKLOG_ROW_GET(ty, -y);
+
+             cells = ts->cells;
+             w = ts->w;
+          }
+        else
+          {
+             cells = &TERMPTY_SCREEN(ty, 0, y);
+             w = ty->w;
+          }
+        for (x = 0; x < w; x++)
+          {
+             assert(len + 1 < TY_LINE_MAX);
+             lines[n][len++] = cells[x].codepoint ? (char)cells[x].codepoint
+                                                  : ' ';
+          }
+        if ((w > 0) && cells[w - 1].att.autowrapped)
+          continue;
+        while ((len > 0) && (lines[n][len - 1] == ' '))
+          len--;
+        lines[n][len] = '\0';
+        len = 0;
+        assert(++n < max);
+     }
+   return n;
+}
+
+/* The text of backlog row -y, its trailing blanks trimmed */
+static const char *
+_ty_backlog_text(Termpty *ty, int y)
+{
+   static char text[TY_LINE_MAX];
+   const Termcell *cells;
+   ssize_t w = 0, x;
+
+   cells = termpty_cellrow_get(ty, -y, &w);
+   assert(cells && (w < TY_LINE_MAX));
+   for (x = 0; x < w; x++)
+     text[x] = cells[x].codepoint ? (char)cells[x].codepoint : ' ';
+   while ((x > 0) && (text[x - 1] == ' '))
+     x--;
+   text[x] = '\0';
+   return text;
+}
+
+/* Every backlog entry points into a page the store still has. */
+static void
+_ty_backlog_pages_check(Termpty *ty)
+{
+   uint32_t first = backlog_store_first_id(ty->backlog_store);
+   uint32_t count = backlog_store_count(ty->backlog_store);
+   int y;
+
+   for (y = 1; (y < (int)ty->backsize) && BACKLOG_ROW_GET(ty, y)->cells; y++)
+     {
+        const Termsave *ts = BACKLOG_ROW_GET(ty, y);
+
+        assert(ts->page_id >= first && ts->page_id < first + count);
+     }
+}
+
+/* termpty_backlog_length(), from where the beacon was left, counts the rows
+ * of the entries in the ring. */
+static void
+_ty_backlog_rows_check(Termpty *ty)
+{
+   ssize_t rows = 0;
+   int y;
+
+   for (y = 1; (y < (int)ty->backsize) && BACKLOG_ROW_GET(ty, y)->cells; y++)
+     rows += termpty_backlog_entry_rows(ty, BACKLOG_ROW_GET(ty, y)->w);
+   assert(termpty_backlog_length(ty) == rows);
+}
+
+static void
+_ty_numbers_feed(Termpty *ty, int first, int last, int link1, int link2)
+{
+   char buf[128];
+   int i;
+
+   for (i = first; i <= last; i++)
+     {
+        if ((i == link1) || (i == link2))
+          snprintf(buf, sizeof(buf),
+                   "\033]8;;http://line/%d\033\\%d\033]8;;\033\\\r\n", i, i);
+        else
+          snprintf(buf, sizeof(buf), "%d\r\n", i);
+        _ty_feed(ty, buf);
+     }
+}
+
+/* Test: the scrollback of a terminal is kept in its store, with the
+ * scrollback asked for rounded up to whole pages. */
+int
+tytest_termpty_store_basic(void)
+{
+   Termpty ty;
+   char expected[16], long_line[128];
+   int i;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   assert(ty.backlog_store);
+   assert(backlog_store_geometry(ty.backlog_store)->max_entries == 2048);
+   memset(long_line, 'x', 100);
+   strcpy(long_line + 100, "\r\n");
+
+   /* the screen keeps the last 23 and the cursor row */
+   _ty_numbers_feed(&ty, 1, 3000, 0, 0);
+   assert(termpty_backlog_length(&ty) == 2048);
+   assert(!strcmp(_ty_backlog_text(&ty, 1), "2977"));
+   snprintf(expected, sizeof(expected), "%d", 2977 - 2048 + 1);
+   assert(!strcmp(_ty_backlog_text(&ty, 2048), expected));
+   _ty_backlog_pages_check(&ty);
+   _ty_backlog_rows_check(&ty);
+   termpty_save_register(&ty);
+   assert(termpty_backlog_memory_get() ==
+          (int64_t)backlog_store_memory_get(ty.backlog_store));
+   assert(termpty_backlog_memory_get() > 2048 * 4 * (int64_t)sizeof(Termcell));
+   termpty_save_unregister(&ty);
+
+   /* wrapped lines of two rows, each extending its entry, the beacon going
+    * round the ring: with an even number of rows above the cursor, a line
+    * starts an entry, which resets the beacon once the ring is full, then
+    * extends it in the same feed */
+   termpty_resize(&ty, 80, 25);
+   for (i = 0; i < 3 * (int)ty.backsize; i++)
+     {
+        _ty_feed(&ty, long_line);
+        _ty_backlog_rows_check(&ty);
+     }
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+static void
+_ty_resize_lines_check(Termpty *ty, int pre)
+{
+   Ty_Line lines[96];
+   char expected[TY_LINE_MAX];
+   int n, i;
+
+   n = _ty_lines_get(ty, lines, 96);
+   while ((n > 0) && (lines[n - 1][0] == '\0'))
+     n--;
+   assert(n == pre + 1 + 5);
+   for (i = 0; i < pre; i++)
+     {
+        snprintf(expected, sizeof(expected), "pre%d", i);
+        assert(!strcmp(lines[i], expected));
+     }
+   for (i = 0; i < 200; i++)
+     assert(lines[pre][i] == 'A' + (i % 26));
+   assert(lines[pre][200] == '\0');
+   for (i = 0; i < 5; i++)
+     {
+        snprintf(expected, sizeof(expected), "line%d", i);
+        assert(!strcmp(lines[pre + 1 + i], expected));
+     }
+}
+
+static void
+_ty_resize_lines_feed(Termpty *ty, int pre)
+{
+   char buf[TY_LINE_MAX];
+   int i;
+
+   for (i = 0; i < pre; i++)
+     {
+        snprintf(buf, sizeof(buf), "pre%d\r\n", i);
+        _ty_feed(ty, buf);
+     }
+   for (i = 0; i < 200; i++)
+     buf[i] = 'A' + (i % 26);
+   buf[200] = '\0';
+   _ty_feed(ty, buf);
+   _ty_feed(ty, "\r\n");
+   for (i = 0; i < 5; i++)
+     {
+        snprintf(buf, sizeof(buf), "line%d\r\n", i);
+        _ty_feed(ty, buf);
+     }
+}
+
+static void
+_ty_resize_round(Termpty *ty, int pre)
+{
+   static const int widths[] = { 40, 120, 80 };
+   unsigned int i;
+
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(widths); i++)
+     {
+        termpty_resize(ty, widths[i], ty->h);
+        _ty_resize_lines_check(ty, pre);
+        _ty_backlog_pages_check(ty);
+     }
+}
+
+/* Test: resizing narrower and wider while the newest backlog entry is
+ * wrapped onto the screen neither loses nor duplicates a line, also when
+ * that entry is the first of its page. */
+int
+tytest_termpty_store_resize_no_dup(void)
+{
+   Termpty ty;
+   int pre, round;
+
+   _ty_test_init(&ty, 80, 8);
+   _ty_resize_lines_feed(&ty, 3);
+   /* the first row of the long line is in the backlog, the rest on the
+    * screen */
+   assert(BACKLOG_ROW_GET((&ty), 1)->w == 80);
+   _ty_resize_lines_check(&ty, 3);
+   for (round = 0; round < 3; round++)
+     _ty_resize_round(&ty, 3);
+   _ty_test_shutdown(&ty);
+
+   /* the long line starting a page */
+   for (pre = 0; pre < 128; pre++)
+     {
+        Termpty *t = &ty;
+        const Termsave *newest, *older;
+
+        _ty_test_init(&ty, 80, 8);
+        /* the pages stay 64 entries long, all the lines stay visible */
+        termpty_backlog_size_set(&ty, 1000);
+        _ty_resize_lines_feed(&ty, pre);
+        newest = BACKLOG_ROW_GET(t, 1);
+        older = BACKLOG_ROW_GET(t, 2);
+        if (newest->cells && older->cells && (newest->w == 80) &&
+            (newest->page_id != older->page_id))
+          break;
+        _ty_test_shutdown(&ty);
+     }
+   assert(pre < 128);
+   _ty_resize_lines_check(&ty, pre);
+   _ty_resize_round(&ty, pre);
+   _ty_test_shutdown(&ty);
+
+   /* The row saved last evicted the oldest page, whose last entry the
+    * free slot of the full ring still points at. Taking that row back, with
+    * nothing saved again, must not show it. */
+   _ty_test_init(&ty, 80, 8);
+   _ty_resize_lines_feed(&ty, 127);
+   assert(backlog_store_first_id(ty.backlog_store) == 1);
+   assert(BACKLOG_ROW_GET((&ty), 1)->w == 80);
+   termpty_resize(&ty, 120, 9);
+   assert(BACKLOG_ROW_GET((&ty), 1)->w == strlen("pre126"));
+   _ty_backlog_pages_check(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: changing the scrollback of a running store keeps the newest lines,
+ * drops the oldest by whole pages, and releases their links. */
+int
+tytest_termpty_store_scrollback_change(void)
+{
+   Termpty ty;
+   const Termcell *cells;
+   ssize_t w = 0, len;
+   uint16_t old_link, new_link;
+   uint32_t epp;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 4000);
+   epp = backlog_store_geometry(ty.backlog_store)->entries_per_page;
+   assert(epp == 256);
+   _ty_numbers_feed(&ty, 1, 3023, 10, 2990);
+   assert(termpty_backlog_length(&ty) == 3000);
+   cells = termpty_cellrow_get(&ty, -(3000 - 10 + 1), &w);
+   old_link = cells[0].att.link_id;
+   cells = termpty_cellrow_get(&ty, -(3000 - 2990 + 1), &w);
+   new_link = cells[0].att.link_id;
+   assert(old_link && new_link && (old_link != new_link));
+   assert(ty.hl.links[old_link].refcount == 2);
+   assert(ty.hl.links[new_link].refcount == 4);
+
+   termpty_backlog_size_set(&ty, 5000);
+   assert(backlog_store_geometry(ty.backlog_store)->entries_per_page == epp);
+   assert(termpty_backlog_length(&ty) == 3000);
+   assert(!strcmp(_ty_backlog_text(&ty, 3000), "1"));
+   _ty_backlog_pages_check(&ty);
+
+   termpty_backlog_size_set(&ty, 100);
+   len = termpty_backlog_length(&ty);
+   assert(len == (ssize_t)epp);
+   assert(!strcmp(_ty_backlog_text(&ty, 1), "3000"));
+   assert(!strcmp(_ty_backlog_text(&ty, len), "2745"));
+   _ty_backlog_pages_check(&ty);
+   assert(ty.hl.links[old_link].refcount == 0);
+   assert(!ty.hl.links[old_link].url);
+   assert(ty.hl.links[new_link].refcount == 4);
+
+   termpty_backlog_size_set(&ty, 0);
+   assert(!ty.backlog_store);
+   assert(termpty_backlog_length(&ty) == 0);
+   assert(!ty.hl.links[new_link].url);
+   _ty_numbers_feed(&ty, 1, 30, 0, 0);
+   assert(termpty_backlog_length(&ty) == 0);
+
+   termpty_backlog_size_set(&ty, 2000);
+   assert(ty.backlog_store);
+   assert(termpty_backlog_length(&ty) == 0);
+   _ty_numbers_feed(&ty, 31, 40, 0, 0);
+   assert(termpty_backlog_length(&ty) == 10);
+   assert(!strcmp(_ty_backlog_text(&ty, 1), "17"));
+
+   termpty_backlog_free(&ty);
+   free(ty.hl.links);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: a link that scrolls into the backlog keeps its references there,
+ * and is freed once the store evicts its line. Backlog rows are writeable,
+ * in the store's own cells. */
+int
+tytest_termpty_store_links(void)
+{
+   Termpty ty;
+   const Termcell *cells;
+   Termcell *wcells;
+   ssize_t w = 0;
+   uint16_t link_id;
+   int i;
+
+   _ty_test_init(&ty, 80, 4);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 100);
+   _ty_feed(&ty, "\033]8;;http://example.com\033\\link\033]8;;\033\\\r\n");
+   _ty_numbers_feed(&ty, 1, 3, 0, 0);
+   assert(termpty_backlog_length(&ty) == 1);
+   cells = termpty_cellrow_get(&ty, -1, &w);
+   assert(cells && (w == 4));
+   link_id = cells[0].att.link_id;
+   assert(link_id);
+   assert(ty.hl.links[link_id].refcount == 4);
+
+   wcells = termpty_cellrow_get_writeable(&ty, -1, &w);
+   assert(wcells == cells);
+   assert(BACKLOG_ROW_GET((&ty), 1)->cells == wcells);
+
+   /* hidden past the visible scrollback, but its page is kept */
+   _ty_numbers_feed(&ty, 4, 3 + 128, 0, 0);
+   assert(termpty_backlog_length(&ty) == 128);
+   assert(ty.hl.links[link_id].refcount == 4);
+   assert(ty.hl.links[link_id].url);
+
+   for (i = 0; ty.hl.links[link_id].refcount && (i < 64); i++)
+     _ty_numbers_feed(&ty, 1, 1, 0, 0);
+   assert(ty.hl.links[link_id].refcount == 0);
+   assert(!ty.hl.links[link_id].url);
+   _ty_backlog_pages_check(&ty);
+
+   termpty_backlog_free(&ty);
+   free(ty.hl.links);
    _ty_test_shutdown(&ty);
    return 0;
 }

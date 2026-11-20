@@ -310,13 +310,14 @@ _cb_pty_change(void *data)
  * is the scrollback clients map; the daemon's termpty only keeps
  * TERMD_TYMUX_PTY_BACKLOG entries, to merge wrapped rows. */
 static void
-_cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w, Eina_Bool extends)
+_cb_pty_backlog(void *data, Termpty *ty, const Termcell *cells, ssize_t w, Eina_Bool extends)
 {
    TermDTymux *td = data;
 
    if (!cells)
      return;
-   if (!backlog_store_append(td->backlog, cells, w, extends) &&
+   if (!backlog_store_append(td->backlog, cells, w, extends,
+                             ty->hl.size != 0) &&
        !td->backlog_append_failed)
      {
         ERR("cannot store the backlog in pages");

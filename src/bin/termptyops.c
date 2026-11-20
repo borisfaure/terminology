@@ -896,15 +896,18 @@ termpty_cursor_copy(Termpty *ty, Eina_Bool save)
 }
 
 
-/* The row above the screen may belong to a backlog entry termpty does not
- * own, which has no writeable row: read it instead. */
+/* The live screen row, not the one a synchronized update shows. A backlog
+ * row is only read: getting it writeable would tell the store its page
+ * was written to. */
 static Eina_Bool
 _row_autowrapped(Termpty *ty, int y)
 {
    ssize_t wlen = 0;
-   const Termcell *cells = termpty_cellrow_get_writeable(ty, y, &wlen);
+   const Termcell *cells;
 
-   if (!cells)
+   if (y >= 0)
+     cells = termpty_cellrow_get_writeable(ty, y, &wlen);
+   else
      cells = termpty_cellrow_get(ty, y, &wlen);
    return cells && (wlen > 0) && cells[wlen - 1].att.autowrapped;
 }

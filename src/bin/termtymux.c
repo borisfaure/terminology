@@ -176,10 +176,10 @@ _shadow_pty_new(int cols, int rows, Config *config)
     * to hold a whole page when the scrollback is 0. Without a config
     * (unit tests building a bare shadow pty) it is left at 0, to be sized
     * once by the test. */
+   ty->backlog_external_only = 1;
    if (config)
      termpty_backlog_size_set(ty, config->scrollback +
                               TERMSRV_BACKLOG_ENTRIES_MAX + 1);
-   ty->backlog_external_only = 1;
 
    return ty;
 }

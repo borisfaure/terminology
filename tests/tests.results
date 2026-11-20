@@ -73,11 +73,11 @@ decic-decdc.sh 1f2adffced66cb2247bfd10cb89f2b01
 decic-large.sh d31c381096f38f200b54a6b3b4570551
 ich.sh acdafb711331a5f75c0d96176a8a695a
 deccra.sh 56d7e0786523c12e88ad4c64c2082b1f
-ed-0.sh 4552dc3c36c7a2a8f88d6b55da542f69
-ed-1.sh 8e96eb06e1e2043b4d5eb17b623235ff
-ed-2.sh da2d8ae5f3861a4845473b7db652ef6e
+ed-0.sh d50108ed726badb4d4b2cfa129382923
+ed-1.sh 2edb80d90910a99b95f90ae3fc1abd1b
+ed-2.sh 274387b45fd1fe3f49d17a0791a31215
 ed-3.sh 4dcc7ee1a8dd1c76317480127e63b602
-ed-4.sh a82ee48470e0ba40c95f68749a3e0d72
+ed-4.sh d699731440be191192f7eb911292b79a
 el.sh adc8453b8fbc34fbc8cbe441cfe52428
 il.sh 8b3b91fea9f27b8f043c3f0803ab28eb
 dl.sh c9cfe13038505c84c8c718e5a33fc81e
@@ -195,7 +195,7 @@ xterm-set-cursor-color.sh 9867bcaf9cc2fe71a1b1a4ab85f2bea6
 csi-38-no-value.sh 320a1a1dc583d6ce1109efdc796c4df1
 osc_selection.sh 28a36b17c3714d1468ca6625ad2f58e3
 lf_below_bottom_margin.sh 02e4df0e6de5f23e8947245d9a8e4adf
-backlog_scroll_stress.sh 614fa95207570793cb0089243a059eda
+backlog_scroll_stress.sh 895ee117f38af2341cce4f8731c6e825
 sgr-underline-subparam.sh 527b0d806a768efbae630bf276fa9f6c
 sgr-overline.sh f9b5f05cd6ef8a2f261f3cf14b8459d8
 apc.sh 2a091bf1bac87b941cc481d1c179768c
@@ -235,7 +235,7 @@ osc-50-size.sh 54d79d82f23d7bfaeb693d60bffa17dc
 rect-huge-args.sh ba2946480420ed690b567f7263766b7c
 resize-shrink-margins.sh ba1d05b35f8a21f3f398c334a82aeeab
 tab-one-column.sh 95a395357401ea44a1308017842c3677
-rect-last-column.sh b9ebef7c23ee278b65d7ea16371cdd27
+rect-last-column.sh 95a529954d94f34b803701d539f22133
 decslrm-two-columns.sh 2bc3f2840cc2e18a5e68b3d9e053a5f2
 decstbm-one-row.sh 1657d126de08379e16ac0e7ec5693309
 irm-runs.sh d3a480e2a58939db077a06b95712371a

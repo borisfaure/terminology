@@ -11,7 +11,8 @@
 # Known state.
 printf '\033c'
 
-# Backlog is 50 rows in the test harness; 120 lines guarantees eviction.
+# Backlog is 50 rows in the test harness, rounded up to a page of 64; 120
+# lines guarantees eviction.
 i=1
 while [ $i -le 120 ]; do
     # Vary the colour so saved rows are not all attribute-identical.

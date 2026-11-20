@@ -45,6 +45,11 @@ static struct {
        { "backlog_wide_entry_rows", tytest_backlog_wide_entry_rows},
        { "backlog_wide_entry_edges", tytest_backlog_wide_entry_edges},
        { "backlog_external", tytest_backlog_external},
+       { "backlog_store_termpty", tytest_backlog_store_termpty},
+       { "termpty_store_basic", tytest_termpty_store_basic},
+       { "termpty_store_resize_no_dup", tytest_termpty_store_resize_no_dup},
+       { "termpty_store_scrollback_change", tytest_termpty_store_scrollback_change},
+       { "termpty_store_links", tytest_termpty_store_links},
        { "backlog_window", tytest_backlog_window},
        { "simd_parity", tytest_simd_parity},
        { "rgb_to_palette", tytest_rgb_to_palette},
@@ -670,7 +675,8 @@ static void
 _termpty_to_termpty_tests(Termpty *ty, Termpty_Tests *tt)
 {
    memset(tt, '\0', sizeof(*tt));
-   tt->backsize = ty->backsize;
+   /* the scrollback asked for: the ring is sized from the store's pages */
+   tt->backsize = ty->backlog_scrollback;
    tt->backpos = ty->backpos;
    tt->backlog_beacon = ty->backlog_beacon;
    {

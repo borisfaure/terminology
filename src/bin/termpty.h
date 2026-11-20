@@ -8,7 +8,6 @@
 typedef struct tag_Termcell      Termcell;
 typedef struct tag_Termatt       Termatt;
 typedef struct tag_Termsave      Termsave;
-typedef struct tag_Termsavecomp  Termsavecomp;
 typedef struct tag_Termblock     Termblock;
 typedef struct tag_Termexp       Termexp;
 typedef struct tag_Termpty       Termpty;
@@ -240,8 +239,14 @@ struct tag_Termpty
    Eina_Unicode last_char;
    Eina_Bool buf_have_zero;
    unsigned char oldbuf[4];
+   /* The scrollback: ring entries pointing into the store's pages. A pty
+    * without a store, such as the shadow pty of a tymux client, holds
+    * the entries termpty_backlog_external_*() put in its ring. */
+   struct tag_BacklogStore *backlog_store;
    Termsave *back;
    size_t backsize, backpos;
+   /* the scrollback asked for, in lines, which the store rounds up */
+   size_t backlog_scrollback;
    /* this beacon in the backlog tells about the top line in screen
     * coordinates that maps to a line in the backlog */
    Backlog_Beacon backlog_beacon;
@@ -343,10 +348,9 @@ struct tag_Termpty
    unsigned int apc_skip : 1; /* inside an APC split across reads */
    unsigned int ty_escape_skip : 1; /* discarding a too long ESC } */
    uint64_t saved_modes; /* one bit per entry of _xtsave_modes[] */
-   /* The backlog only holds the entries termpty_backlog_external_*() put
-    * in it, as in a tymux shadow pty mirroring the daemon's: once sized, it
-    * keeps its size, and the screen never saves rows into it nor takes
-    * them back on resize. */
+   /* The pty never has a store: its backlog only holds the entries
+    * termpty_backlog_external_*() put in it, as in a tymux shadow pty
+    * mirroring the daemon's. Once sized, it keeps its size. */
    unsigned int backlog_external_only : 1;
    /* how far the scan of the incomplete sequence at the head of buf went */
    unsigned int seq_scanned;
@@ -372,29 +376,15 @@ struct tag_Termcell
 
 _Static_assert(sizeof(Termcell) == 16, "Termcell is expected to be 16 bytes");
 
+/* A line of the scrollback. termpty never frees the cells: they are in a
+ * page of the store, or belong to the caller of
+ * termpty_backlog_external_push(). */
 struct tag_Termsave
 {
    unsigned int   gen  : 8;
-   unsigned int   comp : 1;
-   /* The cells belong to someone else: termpty never frees, reallocates or
-    * writes them. See termpty_backlog_external_push(). */
-   unsigned int   ext  : 1;
    unsigned int   w    : 22;
-   /* Cells the allocation holds, which is >= 'w': a row keeps its block when
-    * rewritten. Free on LP64, where the pointer below already forced padding. */
-   unsigned int   cap;
-   /* TODO: union ? */
+   uint32_t       page_id; /* the store's page holding the cells */
    Termcell       *cells;
-};
-
-/* TODO: RESIZE rewrite Termsavecomp */
-struct tag_Termsavecomp
-{
-   unsigned int   gen  : 8;
-   unsigned int   comp : 1;
-   unsigned int   z    : 1;
-   unsigned int   w    : 22; // compressed size in bytes
-   unsigned int   wout; // output width in Termcells
 };
 
 struct tag_Termblock
@@ -521,6 +511,9 @@ ssize_t termpty_line_length(const Termcell *cells, ssize_t nb_cells);
 
 void termpty_handle_buf(Termpty *ty, const Eina_Unicode *codepoints, int len);
 void termpty_handle_block_codepoint_overwrite_heavy(Termpty *ty, int oldc, int newc);
+/* Gives back count of the references that cells hold on the block id, as
+ * overwriting that many of its cells does. */
+void termpty_block_refs_release(Termpty *ty, int id, int count);
 
 Term_Link * term_link_new(Termpty *ty);
 void term_link_free(Termpty *ty, Term_Link *link);

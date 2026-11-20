@@ -796,7 +796,7 @@ _termpty_init(Termpty *ty, Config *config)
    ty->h = TY_H;
    ty->cell_w = TY_CH_W;
    ty->cell_h = TY_CH_H;
-   ty->backsize = TY_BACKSIZE;
+   ty->backlog_scrollback = TY_BACKSIZE;
    termpty_resize_tabs(ty, 0, ty->w);
    termpty_reset_state(ty);
    ty->screen = calloc(1, sizeof(Termcell) * ty->w * ty->h);

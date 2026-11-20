@@ -3,23 +3,33 @@
 
 void termpty_save_register(Termpty *ty);
 void termpty_save_unregister(Termpty *ty);
-Termsave *termpty_save_extract(Termsave *ts);
-Termsave *termpty_save_new(Termpty *ty, Termsave *ts, int w);
-void termpty_save_free(Termpty *ty, Termsave *ts);
-Termsave *termpty_save_expand(Termpty *ty, Termsave *ts,
-                              Termcell *cells, size_t delta);
 
 void
 termpty_clear_backlog(Termpty *ty);
 void
 termpty_backlog_free(Termpty *ty);
+/* Keep size lines of scrollback, rounded up to whole pages of the store:
+ * a running store keeps its page size, and drops its oldest pages at once.
+ * 0 frees the store and the ring. A pty with backlog_external_only set has
+ * no store: its ring is sized to size once, and keeps that size. */
 void
 termpty_backlog_size_set(Termpty *ty, size_t size);
 ssize_t
 termpty_backlog_length(Termpty *ty);
 
+/* The bytes the stores of the registered ptys use. */
 int64_t
 termpty_backlog_memory_get(void);
+
+/* Point a new newest entry at w cells, of page_id of the store. */
+void
+termpty_backlog_push(Termpty *ty, Termcell *cells, ssize_t w,
+                     uint32_t page_id);
+/* Take the newest entry back from the store and the ring. Its cells stay
+ * readable until the next row is saved. Returns EINA_FALSE, and changes
+ * nothing, if there is no store or the store could not take it back. */
+Eina_Bool
+termpty_backlog_pop(Termpty *ty);
 
 /* Rows an entry of w cells takes on a screen ty->w wide. */
 static inline int
