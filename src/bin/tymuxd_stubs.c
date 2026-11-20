@@ -27,6 +27,12 @@ tymuxd_textgrid_palette_get(const Evas_Object *obj EINA_UNUSED,
    if (a) *a = ca;
 }
 
+/* The config is only read here: there is no window to tell about a save. */
+void
+main_config_sync(const Config *config EINA_UNUSED)
+{
+}
+
 void
 termio_scroll(Evas_Object *obj EINA_UNUSED, int direction EINA_UNUSED,
               int start_y EINA_UNUSED, int end_y EINA_UNUSED)
@@ -147,12 +153,6 @@ termio_selection_buffer_get_cb(Evas_Object *obj EINA_UNUSED,
                                Elm_Drop_Cb cb EINA_UNUSED,
                                void *data EINA_UNUSED)
 {
-}
-
-const char *
-config_term_type_name(int term_type EINA_UNUSED)
-{
-   return "xterm-256color";
 }
 
 Cursor_Shape

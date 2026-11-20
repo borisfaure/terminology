@@ -1,10 +1,14 @@
 #ifndef TERMINOLOGY_TERMD_TYMUX_H_
 #define TERMINOLOGY_TERMD_TYMUX_H_ 1
 
+#include <stdint.h>
+
 typedef struct tag_TermDTymux TermDTymux;
 
-/* Lines of scrollback the session keeps, in the pages clients map. */
-#define TERMD_TYMUX_SCROLLBACK 10000
+/* Lines of scrollback the session keeps, in the pages clients map: the
+ * scrollback of the Terminology config of the user, or its default when
+ * there is none, and at least 1: a page. */
+uint32_t termd_tymux_scrollback_get(void);
 
 /* Start the shell (cmd, or the user's shell if NULL) on a new pty whose
  * screen is published in shared memory. The main loop is quit when the

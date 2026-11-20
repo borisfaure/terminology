@@ -19,16 +19,58 @@
 #include <unistd.h>
 #include <Eina.h>
 #include <Ecore.h>
+#include <Ecore_File.h>
+#include "config.h"
 #include "termsrv.h"
 
 #define DEFAULT_ITERATIONS 5
 #define DEFAULT_LINES      100000
+#define DAEMON_SCROLLBACK  10000
 
 typedef struct
 {
    double seconds;
    long   notifies;
 } Run;
+
+int _log_domain = -1;
+
+/* config_save() has nobody to tell here. */
+void
+main_config_sync(const Config *config EINA_UNUSED)
+{
+}
+
+static char _config_home[] = "/tmp/tybenchd-XXXXXX";
+static bool _config_home_made = false;
+
+/* The daemon reads its scrollback from the Terminology config: give it a
+ * private one, so the numbers do not depend on the user's settings. */
+static int
+_config_home_pin(void)
+{
+   Config *config;
+   int level = eina_log_domain_registered_level_get(_log_domain);
+
+   if (!mkdtemp(_config_home))
+     return -1;
+   _config_home_made = true;
+   setenv("XDG_CONFIG_HOME", _config_home, 1);
+   config_init();
+   /* the color scheme lookup of config_new() finds no theme data in a build
+    * tree, and does not matter here */
+   eina_log_domain_level_set("tybenchd", EINA_LOG_LEVEL_CRITICAL);
+   config = config_new();
+   eina_log_domain_level_set("tybenchd", level);
+   if (config)
+     {
+        config->scrollback = DAEMON_SCROLLBACK;
+        config_save(config);
+        config_del(config);
+     }
+   config_shutdown();
+   return 0;
+}
 
 static double
 _now(void)
@@ -194,6 +236,12 @@ _main(int argc, char **argv)
    /* a plain shell: the startup files of the user's shell are not what is
     * measured */
    setenv("SHELL", "/bin/sh", 1);
+   if (_config_home_pin() < 0)
+     {
+        perror("tybenchd");
+        free(runs);
+        return 1;
+     }
    if (termsrv_ensure_tymux_dir() < 0)
      {
         perror("tybenchd");
@@ -242,7 +290,10 @@ main(int argc, char **argv)
    /* no use for power/timezone/D-Bus system monitoring in a benchmark */
    ecore_app_no_system_modules();
    ecore_init();
+   _log_domain = eina_log_domain_register("tybenchd", NULL);
    ret = _main(argc, argv);
+   if (_config_home_made)
+     ecore_file_recursive_rm(_config_home);
    ecore_shutdown();
    eina_shutdown();
    return ret;

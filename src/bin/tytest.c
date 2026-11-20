@@ -270,6 +270,9 @@ static const struct {
        { "tymux_live_compress", tytest_tymux_live_compress},
        { "tymux_live_resize_no_dup", tytest_tymux_live_resize_no_dup},
        { "tymux_live_clear", tytest_tymux_live_clear},
+       { "tymux_live_scrollback_config",
+         tytest_tymux_live_scrollback_config},
+       { "tymux_live_scrollback_zero", tytest_tymux_live_scrollback_zero},
 #endif
        { NULL, NULL},
 };

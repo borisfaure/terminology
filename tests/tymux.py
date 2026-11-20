@@ -33,8 +33,8 @@ with open(SHELL_RC, "w") as f:
 ENV = {k: v for k, v in os.environ.items()
        if k not in ("DISPLAY", "WAYLAND_DISPLAY", "TYMUX_NAME",
                     "TERMINOLOGY", "TMUX", "STY", "TYMUX_NO_NATIVE")}
-ENV.update(XDG_RUNTIME_DIR=XDG, SHELL="/bin/sh", PS1="$ ", ENV=SHELL_RC,
-           TERM="xterm-256color")
+ENV.update(XDG_RUNTIME_DIR=XDG, XDG_CONFIG_HOME=XDG, SHELL="/bin/sh",
+           PS1="$ ", ENV=SHELL_RC, TERM="xterm-256color")
 failures = []
 stopped = []
 

@@ -757,6 +757,20 @@ _cb_backlog_timer(void *data)
    return ECORE_CALLBACK_RENEW;
 }
 
+uint32_t
+termd_tymux_scrollback_get(void)
+{
+   Config *config;
+   int scrollback;
+
+   config_init();
+   config = config_load();
+   scrollback = config ? config->scrollback : 0;
+   config_del(config);
+   config_shutdown();
+   return scrollback < 1 ? 1 : scrollback;
+}
+
 TermDTymux *
 termd_tymux_new(const char *name, const char *cmd)
 {
@@ -813,8 +827,8 @@ termd_tymux_new(const char *name, const char *cmd)
     * the session's is in memfds, for the clients to map */
    termpty_backlog_store_backing_set(td->pty, BACKLOG_STORE_MEMFD);
    td->pty->backlog_head_only = 1;
-   td->config->scrollback = TERMD_TYMUX_SCROLLBACK;
-   termpty_backlog_size_set(td->pty, TERMD_TYMUX_SCROLLBACK);
+   td->config->scrollback = termd_tymux_scrollback_get();
+   termpty_backlog_size_set(td->pty, td->config->scrollback);
    if (!td->pty->backlog_store)
      goto err;
    td->backlog_timer = ecore_timer_add(BACKLOG_MAINTAIN_SECONDS,

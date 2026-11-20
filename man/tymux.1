@@ -200,7 +200,8 @@ miniview work on it like on any other terminal. Hyperlinks in that backlog
 are not: the daemon does not send the link targets, only inert text. A
 terminal that attaches keeps as many of the lines the daemon holds as its
 own scrollback setting allows, the oldest ones being dropped first; the
-daemon itself holds up to 10000. The
+daemon itself holds as many as the scrollback setting of Terminology's
+configuration when the session started. The
 inline proxy still has no scrollback of its own.
 .PP
 When proxied (not natively handed off), the attached terminal is also

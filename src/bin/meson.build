@@ -243,6 +243,7 @@ if host_os == 'linux'
                     'termptystatus.c', 'termptystatus.h',
                     'backlog.c', 'backlog.h',
                     'colors.c', 'colors.h',
+                    'config.c', 'config.h',
                     'sb.c', 'sb.h',
                     'utf8.c', 'utf8.h',
                     'utils.c', 'utils.h',
@@ -341,9 +342,10 @@ if benchmarks
              dependencies: terminology_dependencies)
   if host_os == 'linux'
     tybenchd = executable('tybenchd',
-                          ['tybenchd.c', 'termsrv.c', 'termsrv.h'],
+                          ['tybenchd.c', 'termsrv.c', 'termsrv.h',
+                           'config.c', 'config.h', 'colors.c', 'colors.h'],
                           install: false,
                           include_directories: config_dir,
-                          dependencies: [eina_dep, ecore_dep])
+                          dependencies: terminology_dependencies)
   endif
 endif

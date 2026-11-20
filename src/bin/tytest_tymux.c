@@ -16,11 +16,13 @@
 #include "config.h"
 #include "tytest_tymux.h"
 #include "backlog.h"
+#include "backlog_store.h"
 #include "backlog_window.h"
 #include "utf8.h"
 
 #define LIVE_TIMEOUT_SECONDS 100
 #define DAEMON_EXIT_TIMEOUT_SECONDS 5.0
+#define DAEMON_SCROLLBACK 10000
 
 #define RUNTIME_DIR_TEMPLATE "/tmp/tytest-tymux-XXXXXX"
 static char _runtime_dir[] = RUNTIME_DIR_TEMPLATE;
@@ -93,10 +95,26 @@ _environment_setup(void)
    unsetenv("STY");
    unsetenv("TYMUX_NO_NATIVE");
    setenv("XDG_RUNTIME_DIR", _runtime_dir, 1);
+   setenv("XDG_CONFIG_HOME", _runtime_dir, 1);
    setenv("SHELL", "/bin/sh", 1);
    setenv("PS1", "$ ", 1);
    setenv("TERM", "xterm-256color", 1);
    _rc_file_write();
+}
+
+/* What tymuxd reads, as it starts, for the scrollback of its session. */
+static void
+_daemon_scrollback_set(int scrollback)
+{
+   Config *config;
+
+   config_init();
+   config = config_new();
+   assert(config);
+   config->scrollback = scrollback;
+   config_save(config);
+   config_del(config);
+   config_shutdown();
 }
 
 /* The tymuxd processes that have our XDG_RUNTIME_DIR in their environment,
@@ -200,6 +218,7 @@ tytest_tymux_live_run(int (*body)(void))
 
         alarm(LIVE_TIMEOUT_SECONDS);
         ecore_init();
+        _daemon_scrollback_set(DAEMON_SCROLLBACK);
         ret = body();
         if (_config) config_del(_config);
         ecore_shutdown();
@@ -227,7 +246,7 @@ tytest_tymux_start(const char *name, int cols, int rows,
      {
         _config = config_new();
         assert(_config);
-        _config->scrollback = 10000;
+        _config->scrollback = DAEMON_SCROLLBACK;
      }
    *ts = termtymux_new(name, cols, rows, _config, TSRV_ATTACH_HIJACK, ty);
    return *ts != NULL;
@@ -1410,4 +1429,89 @@ int
 tytest_tymux_live_clear(void)
 {
    return tytest_tymux_live_run(_live_clear_body);
+}
+
+#define CONFIG_SCROLLBACK 300
+
+/* The numbers up to the last one are in the backlog, and the shell is back
+ * at its prompt: nothing more is coming. */
+static Eina_Bool
+_config_seq_finished(void *data)
+{
+   return _backlog_find(data, "1990") != 0 && _prompt_done(data);
+}
+
+/* The daemon sizes its scrollback from the Terminology config of the
+ * user, read once as it starts: the store rounds it up to whole pages. */
+static int
+_live_scrollback_config_body(void)
+{
+   BacklogStoreGeometry geo;
+   TermTymux *ts;
+   Termpty *ty;
+   char *oldest, *newest;
+   int count;
+
+   _daemon_scrollback_set(CONFIG_SCROLLBACK);
+   backlog_store_geometry_get(CONFIG_SCROLLBACK, sysconf(_SC_PAGESIZE), &geo);
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty, "seq 1 2000\n"));
+   assert(tytest_tymux_wait(_config_seq_finished, ty, 20.0));
+
+   termpty_backlog_viewport_set(ts->shadow_pty, termpty_backlog_length(ty));
+   count = _backlog_entries(ty);
+   assert(count >= (int)geo.max_entries);
+   assert(count < (int)(geo.max_entries + geo.entries_per_page));
+   newest = tytest_tymux_backlog_line(ty, 1);
+   oldest = tytest_tymux_backlog_line(ty, count);
+   assert(newest && oldest);
+   assert(atoi(oldest) == atoi(newest) - count + 1);
+   free(newest);
+   free(oldest);
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_scrollback_config(void)
+{
+   return tytest_tymux_live_run(_live_scrollback_config_body);
+}
+
+static Eina_Bool
+_zero_seq_finished(void *data)
+{
+   return _backlog_find(data, "190") != 0 && _prompt_done(data);
+}
+
+/* A scrollback of 0 in the config still gives the session a page. */
+static int
+_live_scrollback_zero_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+
+   _daemon_scrollback_set(0);
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_type(ts, ty, "seq 1 200\n"));
+   assert(tytest_tymux_wait(_zero_seq_finished, ty, 20.0));
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_scrollback_zero(void)
+{
+   return tytest_tymux_live_run(_live_scrollback_zero_body);
 }
