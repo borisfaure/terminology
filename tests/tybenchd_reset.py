@@ -15,6 +15,7 @@ without ever reaching the fd handler. The stand-in ends by itself after
 """
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,17 +55,33 @@ while True:
 """
 
 
-def alive(pid):
+def stand_in_open(pidfile, program):
+    """A pidfd of the stand-in, which program is the file of, so that it is
+    the one process this test signals. The pid may have been given to
+    another process since the stand-in ended: the pidfd pins whichever has
+    it once open, whose command line tells them apart. None if there is no
+    pidfile, or no stand-in any more."""
     try:
-        with open("/proc/%d/stat" % pid) as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        with open(pidfile) as f:
+            pid = int(f.read())
+        pidfd = os.pidfd_open(pid)
+    except (OSError, ValueError):
+        return None
+    try:
+        # empty for a process that ended and was not reaped yet
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmdline = f.read()
     except OSError:
-        return False
+        cmdline = b""
+    if cmdline and program.encode() not in cmdline:
+        os.close(pidfd)
+        return None
+    return pidfd
 
 
 def main():
     tmp = tempfile.mkdtemp(prefix="tybenchd-reset-")
-    pid = None
+    pidfd = None
     try:
         shutil.copy(TYBENCHD, os.path.join(tmp, "tybenchd"))
         fake = os.path.join(tmp, "tymuxd")
@@ -78,13 +95,15 @@ def main():
         res = subprocess.run([os.path.join(tmp, "tybenchd"), "-i", "1", "10"],
                              env=env, timeout=60, capture_output=True,
                              text=True)
-        with open(pidfile) as f:
-            pid = int(f.read())
+        pidfd = stand_in_open(pidfile, fake)
         if res.returncode == 0:
             print("FAIL: tybenchd succeeded against a daemon that resets")
             return 1
-        with open(commandfile) as f:
-            command = f.read()
+        try:
+            with open(commandfile) as f:
+                command = f.read()
+        except OSError:
+            command = "none"
         if command != str(TSRV_MSG_INPUT):
             print("FAIL: tybenchd did not send its input after the attach "
                   "(message %s):\n%s" % (command, res.stderr))
@@ -99,8 +118,12 @@ def main():
         print("PASS: tybenchd reported the reset and nothing else")
         return 0
     finally:
-        if pid and alive(pid):
-            os.kill(pid, 9)
+        if pidfd is not None:
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pidfd)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
