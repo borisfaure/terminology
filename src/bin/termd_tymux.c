@@ -584,10 +584,8 @@ _client_page_queue_log(size_t bytes_ahead)
    close(fd);
 }
 
-/* Queue the reply in the output, ahead of what comes later, with a duplicate
- * of the page memfd that _client_flush() passes along with it, so that a
-/* Queue the reply in the output, ahead of what comes later, with a duplicate
- * of the page memfd that _client_flush() passes along with it, so that a
+/* Queue the reply in the output, ahead of what comes later, with a read-only
+ * fd of the page memfd that _client_flush() passes along with it, so that a
  * full socket only delays the page. Returns EINA_FALSE if it was not
  * sent. The output limits are not checked here: past CLIENT_OUT_MAX the
  * queue timer drops a client that made no progress for CLIENT_OUT_GRACE,
@@ -612,7 +610,7 @@ _client_page_fd_send(Client *client, const TermSrvMsgBacklogPageId *reply,
         _client_page_refuse(client, reply);
         return EINA_FALSE;
      }
-   queued->fd = fcntl(page_fd, F_DUPFD_CLOEXEC, 0);
+   queued->fd = termsrv_fd_read_only(page_fd);
    if (queued->fd < 0)
      {
         free(queued);
@@ -1045,6 +1043,7 @@ termd_tymux_new(const char *name, const char *cmd)
 {
    TermDTymux *td;
    char memfd_name[128];
+   int rw_fd = -1;
 
    td = calloc(1, sizeof(*td));
    if (!td)
@@ -1057,25 +1056,44 @@ termd_tymux_new(const char *name, const char *cmd)
    td->config->term_type = TERM_TYPE_XTERM_256COLOR;
 
    snprintf(memfd_name, sizeof(memfd_name), "tymux-%s", name);
-   td->shm_fd = memfd_create(memfd_name, MFD_CLOEXEC);
-   if (td->shm_fd < 0)
+   rw_fd = memfd_create(memfd_name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+   if (rw_fd < 0)
      {
         ERR("memfd_create: %s", strerror(errno));
         goto err;
      }
-   if (ftruncate(td->shm_fd, TERMSRV_SHM_TOTAL_SIZE) < 0)
+   if (ftruncate(rw_fd, TERMSRV_SHM_TOTAL_SIZE) < 0)
      {
         ERR("ftruncate: %s", strerror(errno));
         goto err;
      }
    td->shm = mmap(NULL, TERMSRV_SHM_TOTAL_SIZE, PROT_READ | PROT_WRITE,
-                  MAP_SHARED, td->shm_fd, 0);
+                  MAP_SHARED, rw_fd, 0);
    if (td->shm == MAP_FAILED)
      {
         ERR("mmap: %s", strerror(errno));
         td->shm = NULL;
         goto err;
      }
+   if (termsrv_memfd_seal(rw_fd) < 0)
+     {
+        ERR("sealing the screen memfd: %s", strerror(errno));
+        goto err;
+     }
+#if defined(F_SEAL_FUTURE_WRITE)
+   if (!(fcntl(rw_fd, F_GET_SEALS) & F_SEAL_FUTURE_WRITE))
+#endif
+     WRN("no F_SEAL_FUTURE_WRITE (Linux < 5.1): a client that reopens its "
+         "memfds can write to them");
+   /* what clients get: they only read the screen */
+   td->shm_fd = termsrv_fd_read_only(rw_fd);
+   if (td->shm_fd < 0)
+     {
+        ERR("read-only screen memfd: %s", strerror(errno));
+        goto err;
+     }
+   close(rw_fd);
+   rw_fd = -1;
    td->shm->magic = TERMSRV_SHM_MAGIC;
    td->shm->version = TERMSRV_SHM_VERSION;
 
@@ -1113,6 +1131,8 @@ termd_tymux_new(const char *name, const char *cmd)
    return td;
 
 err:
+   if (rw_fd >= 0)
+     close(rw_fd);
    termd_tymux_free(td);
    return NULL;
 }

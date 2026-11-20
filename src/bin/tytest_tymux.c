@@ -2143,3 +2143,148 @@ tytest_tymux_live_paste(void)
 {
    return tytest_tymux_live_run(_live_paste_body);
 }
+
+#define READ_ONLY_COLS 60
+
+/* What a client that turned hostile gets out of fd: a shared mapping of
+ * size bytes it can write to, either through fd or through a reopen of it,
+ * or NULL. Every other way of changing the memfd must fail too. */
+static void *
+_fd_writable_map(int fd, size_t size)
+{
+   char path[64];
+   void *map;
+   int rw;
+
+   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (map != MAP_FAILED)
+     return map;
+   assert(errno == EACCES);
+   assert(pwrite(fd, "x", 1, 0) < 0);
+   assert(ftruncate(fd, 0) < 0);
+   snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+   rw = open(path, O_RDWR | O_CLOEXEC);
+   if (rw < 0)
+     return NULL;
+   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+   if (map == MAP_FAILED)
+     {
+        assert(errno == EPERM);
+        assert(pwrite(rw, "x", 1, 0) < 0);
+        assert(ftruncate(rw, 0) < 0);
+#if defined(FALLOC_FL_PUNCH_HOLE)
+        assert(fallocate(rw, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                         0, size) < 0);
+#endif
+        map = NULL;
+     }
+   close(rw);
+   return map;
+}
+
+/* Turns the newest entry of the head page mapped writable at page into one
+ * that references the last link id, and continues on the screen: a resize
+ * then makes the daemon take references on that id. */
+static void
+_page_newest_entry_poison(TermSrvBacklogPage *page)
+{
+   uint32_t epp = page->entries_per_page, n, off, w, k;
+   Termcell *cells;
+
+   n = atomic_load(&page->num_entries);
+   assert(n > 0 && n <= epp);
+   off = termsrv_backlog_entry_off(page)[n - 1];
+   w = atomic_load(&termsrv_backlog_entry_w(page, epp)[n - 1]);
+   assert(w > 0);
+   cells = (Termcell *)((char *)page + page->header_size) + off;
+   for (k = 0; k < w; k++)
+     cells[k].att.link_id = UINT16_MAX;
+   cells[w - 1].att.autowrapped = 1;
+}
+
+static Eina_Bool
+_seq_scrolled_done(void *data)
+{
+   return _backlog_find(data, "25") != 0;
+}
+
+static Eina_Bool
+_alive_done(void *data)
+{
+   return _logical_line_done(data, "alive");
+}
+
+/* The screen and the backlog pages that the daemon hands out are read-only
+ * to its clients: a client that could write the cells of the head page
+ * could have the daemon take references on a link id past its table. */
+static int
+_live_pages_read_only_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   TermSrvReader reader = { 0 };
+   TermSrvMsgAttached attached;
+   TermSrvMsgBacklogPageId req;
+   Screen_Cols_Wait wait;
+   void *payload, *screen, *writable;
+   uint32_t size;
+   uint8_t mode = TSRV_ATTACH_READONLY;
+   int fd, shm_fd, page_fd = -1, type;
+   struct stat st;
+
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   /* a link gives the daemon a link table */
+   assert(tytest_tymux_type(ts, ty, "printf '\\033]8;;http://x/\\033\\\\l"
+                            "\\033]8;;\\033\\\\\\n'; seq 1 40\n"));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+   assert(tytest_tymux_wait(_seq_scrolled_done, ty, 5.0));
+
+   fd = termsrv_connect(SESSION);
+   assert(fd >= 0);
+   assert(termsrv_msg_send(fd, TSRV_MSG_ATTACH, &mode, sizeof(mode)) == 0);
+   assert(termsrv_recv_attached(fd, &shm_fd, &attached) == 0);
+   assert(attached.page_count > 0);
+   screen = _fd_writable_map(shm_fd, TERMSRV_SHM_TOTAL_SIZE);
+   if (screen)
+     munmap(screen, TERMSRV_SHM_TOTAL_SIZE);
+   close(shm_fd);
+
+   req.page_id = attached.first_page_id + attached.page_count - 1;
+   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req,
+                           sizeof(req)) == 0);
+   do
+     {
+        type = _pages_recv(&reader, fd, 5000, &payload, &size, &page_fd);
+        assert(type > 0);
+        free(payload);
+     }
+   while (type != TSRV_MSG_BACKLOG_PAGE);
+   assert(page_fd >= 0);
+   assert(fstat(page_fd, &st) == 0);
+   writable = _fd_writable_map(page_fd, st.st_size);
+   if (writable)
+     _page_newest_entry_poison(writable);
+   close(page_fd);
+
+   wait.ty = ty;
+   wait.cols = READ_ONLY_COLS;
+   termtymux_resize(ts, READ_ONLY_COLS, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_cols_done, &wait, 5.0));
+   assert(tytest_tymux_type(ts, ty, "echo al''ive\n"));
+   assert(tytest_tymux_wait(_alive_done, ty, 5.0));
+   assert(!screen && !writable);
+
+   termsrv_reader_clear(&reader);
+   close(fd);
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_pages_read_only(void)
+{
+   return tytest_tymux_live_run(_live_pages_read_only_body);
+}

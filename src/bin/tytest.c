@@ -295,6 +295,7 @@ static const struct {
        { "tymux_live_fd_starved", tytest_tymux_live_fd_starved},
        { "tymux_live_page_async", tytest_tymux_live_page_async},
        { "tymux_live_paste", tytest_tymux_live_paste},
+       { "tymux_live_pages_read_only", tytest_tymux_live_pages_read_only},
 #endif
        { NULL, NULL},
 };

@@ -353,8 +353,7 @@ _page_memfd_name(const BacklogStore *bs, const char *kind, uint32_t page_id,
 
 #if defined(__linux__)
 /* Safe to call from any thread: the memfd is not counted in _memfds.
- * The memfd is sealed against resizing, as a peer that truncates it makes
- * whoever touches the mapping raise SIGBUS. */
+ * The memfd is sealed: clients can only read it. */
 static void *
 _memfd_map(const char *memfd_name, size_t file_size, size_t size,
            int *fd_out)
@@ -374,16 +373,17 @@ _memfd_map(const char *memfd_name, size_t file_size, size_t size,
         close(fd);
         return NULL;
      }
-   if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) < 0)
-     {
-        ERR("F_ADD_SEALS: %s", strerror(errno));
-        close(fd);
-        return NULL;
-     }
    map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    if (map == MAP_FAILED)
      {
         ERR("mmap: %s", strerror(errno));
+        close(fd);
+        return NULL;
+     }
+   if (termsrv_memfd_seal(fd) < 0)
+     {
+        ERR("F_ADD_SEALS: %s", strerror(errno));
+        munmap(map, size);
         close(fd);
         return NULL;
      }
@@ -2164,15 +2164,12 @@ _test_pages(BacklogStoreBacking backing)
      assert(page_cells[_test_off(page)[last] + i].codepoint == 'a' + i);
    _test_page_unmap(bs, page);
 
-   /* the memfd is writable by the clients: what they put in the head must
-    * not steer the daemon */
+   /* what the header of the head says does not steer the store, which
+    * only ever stores to it */
    if (backing == BACKLOG_STORE_MEMFD)
      {
-        TermSrvBacklogPage *rw = mmap(NULL, bs->geo.page_size,
-                                      PROT_READ | PROT_WRITE, MAP_SHARED,
-                                      backlog_store_page_fd(bs, 2), 0);
+        TermSrvBacklogPage *rw = _page_find(bs, 2)->header;
 
-        assert(rw != MAP_FAILED);
         atomic_store(&rw->num_entries, 0x7fffffff);
         atomic_store(&_test_w(rw)[last], 0xffffffff);
         _test_row_fill(row, 10, 'a');
@@ -2180,7 +2177,6 @@ _test_pages(BacklogStoreBacking backing)
         assert(atomic_load(&_test_w(rw)[last]) == 40);
         assert(backlog_store_append(bs, row, 10, EINA_FALSE, EINA_TRUE, NULL));
         assert(atomic_load(&rw->num_entries) == last + 2);
-        munmap(rw, bs->geo.page_size);
      }
 
    assert(backlog_store_page_fd(bs, 3) < 0);
@@ -2968,9 +2964,9 @@ tytest_backlog_store_held_evict(void)
    return 0;
 }
 
-/* The widths a client wrote into the memfd of the head do not steer pop,
- * nor do the page ids it wrote into a page being compressed, or into a held
- * page once evicted. */
+/* The widths in the header of the head do not steer pop, nor do the page
+ * ids in the header of a page being compressed, or of a held page once
+ * evicted: the store never reads back what it stores there. */
 static void
 _test_pop_untrusted(void)
 {
@@ -2980,9 +2976,7 @@ _test_pop_untrusted(void)
 
    assert(bs);
    _test_pages_fill(bs, 0, 3);
-   rw = mmap(NULL, bs->geo.page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-             backlog_store_page_fd(bs, 0), 0);
-   assert(rw != MAP_FAILED);
+   rw = _page_find(bs, 0)->header;
    atomic_store(&rw->num_entries, 77);
    atomic_store(&_test_w(rw)[1], 0xffffffff);
    atomic_store(&_test_w(rw)[2], 1);
@@ -2994,16 +2988,13 @@ _test_pop_untrusted(void)
    assert(atomic_load(&rw->num_entries) == 2);
    assert(_test_off(rw)[1] == TEST_ROW_W);
    assert(atomic_load(&_test_w(rw)[1]) == TEST_ROW_W);
-   munmap(rw, bs->geo.page_size);
    backlog_store_free(bs);
 
    bs = _test_store_new(BACKLOG_STORE_MEMFD, 300);
    assert(bs);
    _test_pages_fill(bs, 0, 2 * _TEST_ENTRIES + 1);
    backlog_store_hold(bs, 0);
-   rw = mmap(NULL, bs->geo.page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-             backlog_store_page_fd(bs, 1), 0);
-   assert(rw != MAP_FAILED);
+   rw = _page_find(bs, 1)->header;
    backlog_store_maintain(bs, ecore_time_get() + 6.0);
    assert(_page_find(bs, 1)->state == PAGE_COMPRESSING);
    rw->page_id = 999;
@@ -3017,7 +3008,6 @@ _test_pop_untrusted(void)
    assert(atomic_load(&rw->num_entries) == _TEST_ENTRIES);
    assert(_test_off(rw)[_TEST_ENTRIES - 1] ==
           (_TEST_ENTRIES - 1) * TEST_ROW_W);
-   munmap(rw, bs->geo.page_size);
 
    _test_pages_fill(bs, 2 * _TEST_ENTRIES, 300);
    assert(backlog_store_first_id(bs) > 0);
@@ -4318,17 +4308,32 @@ static void
 _test_fd_sealed_check(int fd, size_t page_size)
 {
    const int wanted = F_SEAL_SHRINK | F_SEAL_GROW;
+   void *map;
 
    assert(fd >= 0);
    assert((fcntl(fd, F_GET_SEALS) & wanted) == wanted);
    assert(ftruncate(fd, page_size - 4096) < 0 && errno == EPERM);
    assert(ftruncate(fd, page_size + 4096) < 0 && errno == EPERM);
+# if defined(F_SEAL_FUTURE_WRITE)
+   if (!(fcntl(fd, F_GET_SEALS) & F_SEAL_FUTURE_WRITE))
+     return;
+   map = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   assert(map == MAP_FAILED && errno == EPERM);
+   assert(pwrite(fd, "x", 1, 0) < 0 && errno == EPERM);
+   map = mmap(NULL, page_size, PROT_READ, MAP_SHARED, fd, 0);
+   assert(map != MAP_FAILED);
+   assert(mprotect(map, page_size, PROT_READ | PROT_WRITE) < 0);
+   munmap(map, page_size);
+# else
+   (void)map;
+# endif
 }
 #endif
 
-/* Test: the memfds of a MEMFD store cannot be shrunk or grown by a peer
- * holding them, whether they are raw pages, exports, or pages rebuilt on
- * a thread, as a truncated memfd makes the mapping of the others SIGBUS. */
+/* Test: the memfds of a MEMFD store cannot be shrunk, grown or written to
+ * by a peer holding them, whether they are raw pages, exports, or pages
+ * rebuilt on a thread, as a truncated memfd makes the mapping of the others
+ * SIGBUS, and the store writes the head while a peer reads it. */
 int
 tytest_backlog_store_sealed(void)
 {

@@ -4,7 +4,7 @@
 /* Wire protocol between tymuxd and its clients.
  *
  * A client connects to the daemon's unix socket, sends ATTACH and receives
- * ATTACHED along with a memfd (SCM_RIGHTS) holding the screen: a
+ * ATTACHED along with a read-only memfd (SCM_RIGHTS) holding the screen: a
  * TermSrvShmHeader followed by rows * cols TermSrvCell, row 0 at the top.
  * The daemon then sends NOTIFY whenever the screen was updated. */
 
@@ -380,6 +380,36 @@ int termsrv_msg_send(int fd, TermSrvMsgType type,
  * negative. The caller keeps its own copy of pass_fd. */
 int termsrv_msg_send_fd(int fd, TermSrvMsgType type,
                         const void *payload, uint32_t size, int pass_fd);
+
+#if defined(__linux__)
+# include <errno.h>
+# include <fcntl.h>
+
+/* Seals memfd fd, which the caller has already mapped for writing, against
+ * resizing and against any new write: a peer that truncates it would make
+ * whoever touches a mapping raise SIGBUS, and a peer that can write to it
+ * could change what the daemon reads back. Whoever is handed fd, read-only
+ * or not, or reopens it, can then only map it read-only. The mappings made
+ * before keep their access. Linux before 5.1 has no F_SEAL_FUTURE_WRITE:
+ * there only the read-only fds peers are handed protect the memfd.
+ * Returns 0 on success, -1 on error. */
+static inline int
+termsrv_memfd_seal(int fd)
+{
+   if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) < 0)
+     return -1;
+# if defined(F_SEAL_FUTURE_WRITE)
+   if ((fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE) < 0) && (errno != EINVAL))
+     return -1;
+# endif
+   return 0;
+}
+#endif
+
+/* A read-only fd of the file that fd opens, for a peer: a reopen, as a
+ * duplicate would share the read-write access of fd. Returns -1 on
+ * error. */
+int termsrv_fd_read_only(int fd);
 
 /* Gathers the bytes of a connection until they make whole messages.
  * Zero it before use. */

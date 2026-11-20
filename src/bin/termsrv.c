@@ -518,6 +518,15 @@ termsrv_msg_send_fd(int fd, TermSrvMsgType type,
 }
 
 int
+termsrv_fd_read_only(int fd)
+{
+   char path[64];
+
+   snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+   return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+int
 termsrv_msg_send(int fd, TermSrvMsgType type,
                  const void *payload, uint32_t size)
 {
