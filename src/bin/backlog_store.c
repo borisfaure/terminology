@@ -35,6 +35,12 @@
 # define MAP_NORESERVE 0
 #endif
 
+/* A page first maps what its entries take at this many cells each, and
+ * grows by doubling as its cells need more, up to a whole page: a whole
+ * page is 80 MiB of address space, which a 32-bit process, a strict
+ * overcommit or a ulimit -v cannot give each page. */
+#define PAGE_RESERVE_ENTRY_CELLS 128u
+
 _Static_assert(sizeof(Termcell) == sizeof(TermSrvCell),
                "TermSrvCell must mirror Termcell");
 
@@ -87,6 +93,8 @@ typedef struct
    uint32_t              attempts;
    size_t                cells_size; /* the bytes of cells in use */
    uint32_t              header_size; /* the store's, kept for _page_close() */
+   /* What header maps, of the whole page: the head grows it as its cells
+    * need, and a sealed page keeps what it had. */
    size_t                map_size;
    Eina_Binbuf          *blob;
    /* blob holds the cells as they are: compression did not help, but the
@@ -176,6 +184,8 @@ struct tag_BacklogStore
    Eina_List          *rebuilds;
    void              (*prefetch_cb)(void *data, uint32_t page_id);
    void               *prefetch_data;
+   void              (*moved_cb)(void *data, uint32_t page_id);
+   void               *moved_data;
    /* evicted pages still held, each a BacklogStorePage of its own */
    Eina_List          *detached;
    /* heads that backlog_store_pop() dropped, after the count pages in
@@ -185,6 +195,9 @@ struct tag_BacklogStore
     * one: a new mapping costs a page fault per 4 KiB its cells fill */
    TermSrvBacklogPage *spare;
    size_t              spare_used; /* the bytes its page had in use */
+   size_t              spare_size; /* what it maps */
+   size_t              reserve_size; /* what a new page maps */
+   size_t              sys_page_size;
    void              (*link_release_cb)(void *data, uint16_t link_id,
                                         uint16_t count);
    void               *link_release_data;
@@ -430,11 +443,77 @@ _page_anon_map(size_t size)
 #if defined(MADV_DONTFORK)
    /* termpty forks the shell: the child would otherwise share the pages
     * copy-on-write until it execs, and the next write to the head would
-    * copy it */
+    * copy it. mremap() keeps it. */
    if (madvise(map, size, MADV_DONTFORK) < 0)
      WRN("madvise: %s", strerror(errno));
 #endif
    return map;
+}
+
+/* What a page whose cells take cells_size bytes needs mapped */
+static size_t
+_page_used_size(const BacklogStore *bs, size_t cells_size)
+{
+   size_t used = bs->geo.header_size + cells_size;
+
+   return (used + bs->sys_page_size - 1) / bs->sys_page_size *
+      bs->sys_page_size;
+}
+
+/* Resizes the mapping of size bytes at map to new_size, where it is or
+ * elsewhere, its cells kept. fd is its memfd, -1 for anonymous memory.
+ * Returns where it is now, or NULL, the mapping then left as it was. */
+static void *
+_map_resize(void *map, size_t size, size_t new_size, int fd)
+{
+   void *got;
+
+#if defined(__linux__)
+   /* a memfd mapping keeps the write access it had before the seal */
+   (void)fd;
+   got = mremap(map, size, new_size, MREMAP_MAYMOVE);
+   if (got == MAP_FAILED)
+     {
+        ERR("mremap: %s", strerror(errno));
+        return NULL;
+     }
+#else
+   (void)fd;
+   got = _page_anon_map(new_size);
+   if (!got)
+     return NULL;
+   memcpy(got, map, MIN(size, new_size));
+   munmap(map, size);
+#endif
+   return got;
+}
+
+/* Makes the head map at least its first bytes, doubling what it maps up to
+ * a whole page. Its mapping may move; the moved callback is told of every
+ * growth. */
+static Eina_Bool
+_page_grow(BacklogStore *bs, BacklogStorePage *page, size_t bytes)
+{
+   size_t size = page->map_size;
+   void *map;
+
+   if (EINA_LIKELY(bytes <= size))
+     return EINA_TRUE;
+   while (size < bytes)
+     size *= 2;
+   size = MIN(size, bs->geo.page_size);
+   map = _map_resize(page->header, page->map_size, size, page->fd);
+   if (!map)
+     {
+        ERR("cannot grow page %u of '%s' to %zu bytes", page->id, bs->name,
+            size);
+        return EINA_FALSE;
+     }
+   page->map_size = size;
+   page->header = map;
+   if (bs->moved_cb)
+     bs->moved_cb(bs->moved_data, page->id);
+   return EINA_TRUE;
 }
 
 /* Map the first size bytes of a new page: anonymous memory, or for a MEMFD
@@ -709,6 +788,7 @@ _page_new(BacklogStore *bs, uint32_t page_id)
    if (bs->spare)
      {
         page->header = bs->spare;
+        page->map_size = bs->spare_size;
         page->fd = -1;
         bs->spare = NULL;
         /* what lies past the entries' offsets and widths is never read */
@@ -717,8 +797,11 @@ _page_new(BacklogStore *bs, uint32_t page_id)
                    2 * sizeof(uint32_t) * bs->geo.entries_per_page));
      }
    else
-     page->header = _page_map(bs, "ty-backlog", page_id,
-                              bs->geo.page_size, &page->fd);
+     {
+        page->map_size = bs->reserve_size;
+        page->header = _page_map(bs, "ty-backlog", page_id, page->map_size,
+                                 &page->fd);
+     }
    if (!page->header)
      {
         free(page->widths);
@@ -726,7 +809,6 @@ _page_new(BacklogStore *bs, uint32_t page_id)
      }
    page->id = page_id;
    page->header_size = bs->geo.header_size;
-   page->map_size = bs->geo.page_size;
    page->header->magic = TERMSRV_BACKLOG_MAGIC;
    page->header->version = TERMSRV_BACKLOG_VERSION;
    page->header->page_id = page_id;
@@ -796,9 +878,10 @@ static Eina_Bool
 _page_recycle(BacklogStore *bs, BacklogStorePage *page)
 {
    if (bs->backing != BACKLOG_STORE_ANON || bs->spare ||
-       page->state != PAGE_RAW || page->map_size != bs->geo.page_size)
+       page->state != PAGE_RAW)
      return EINA_FALSE;
    bs->spare = page->header;
+   bs->spare_size = page->map_size;
    bs->spare_used = page->header_size + page->cells_size;
    page->header = NULL;
    _page_close(bs, page);
@@ -857,8 +940,12 @@ backlog_store_new(const char *name, BacklogStoreBacking backing,
    bs->name = eina_stringshare_add(name);
    bs->backing = backing;
    sys_page_size = sysconf(_SC_PAGESIZE);
-   backlog_store_geometry_get(scrollback, sys_page_size > 0 ? sys_page_size :
-                              4096, &bs->geo);
+   bs->sys_page_size = sys_page_size > 0 ? sys_page_size : 4096;
+   backlog_store_geometry_get(scrollback, bs->sys_page_size, &bs->geo);
+   bs->reserve_size = MIN(_page_used_size(bs, (size_t)bs->geo.entries_per_page *
+                                          PAGE_RESERVE_ENTRY_CELLS *
+                                          sizeof(TermSrvCell)),
+                          bs->geo.page_size);
    if (backing == BACKLOG_STORE_MEMFD)
      _memfd_stores = eina_list_append(_memfd_stores, bs);
    return bs;
@@ -905,7 +992,7 @@ backlog_store_free(BacklogStore *bs)
    EINA_LIST_FREE(bs->rebuilds, rebuild)
      rebuild->bs = NULL;
    if (bs->spare)
-     munmap(bs->spare, bs->geo.page_size);
+     munmap(bs->spare, bs->spare_size);
    free(bs->pages);
    eina_stringshare_del(bs->name);
    free(bs);
@@ -953,6 +1040,10 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS - cur_w);
         if (add > 0)
           {
+             if (!_page_grow(bs, head_page, bs->geo.header_size +
+                             (bs->head_cells + add) * sizeof(Termcell)))
+               goto failed;
+             head = head_page->header;
              if (refs && !_page_refs_add(head_page, cells, add))
                goto failed;
              memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
@@ -976,6 +1067,10 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
              added = EINA_TRUE;
           }
         add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS);
+        if (!_page_grow(bs, head_page, bs->geo.header_size +
+                        (bs->head_cells + add) * sizeof(Termcell)))
+          goto failed;
+        head = head_page->header;
         if (refs && !_page_refs_add(head_page, cells, add))
           goto failed;
         if (add > 0)
@@ -1185,13 +1280,14 @@ _page_rebuild(unsigned char *map, const TermSrvBacklogPage *header,
 }
 
 /* Rebuild a COMPRESSED page into export_map, in the layout it had, mapped
- * as a whole page so that it can be the head again. It expands on the
- * calling thread: up to TERMSRV_BACKLOG_PAGE_SEAL_CELLS cells, which takes
- * some milliseconds. */
+ * as far as its cells go: the head it may become again grows it. The memfd
+ * of a MEMFD store still has the size of a whole page, which clients map.
+ * It expands on the calling thread: up to TERMSRV_BACKLOG_PAGE_SEAL_CELLS
+ * cells, which takes some milliseconds. */
 static Eina_Bool
 _page_export(const BacklogStore *bs, BacklogStorePage *page)
 {
-   size_t size = page->map_size;
+   size_t size = _page_used_size(bs, page->cells_size);
    unsigned char *map;
    int fd;
 
@@ -1274,6 +1370,16 @@ backlog_store_prefetch_cb_set(BacklogStore *bs,
    EINA_SAFETY_ON_NULL_RETURN(bs);
    bs->prefetch_cb = cb;
    bs->prefetch_data = data;
+}
+
+void
+backlog_store_moved_cb_set(BacklogStore *bs,
+                           void (*cb)(void *data, uint32_t page_id),
+                           void *data)
+{
+   EINA_SAFETY_ON_NULL_RETURN(bs);
+   bs->moved_cb = cb;
+   bs->moved_data = data;
 }
 
 static void
@@ -1404,7 +1510,7 @@ _rebuild_new(BacklogStore *bs, BacklogStorePage *page)
    rebuild->stored_raw = page->stored_raw;
    rebuild->header_size = page->header_size;
    rebuild->cells_size = page->cells_size;
-   rebuild->map_size = page->map_size;
+   rebuild->map_size = _page_used_size(bs, page->cells_size);
    rebuild->file_size = bs->geo.page_size;
    rebuild->fd = -1;
    if (bs->backing == BACKLOG_STORE_MEMFD)
@@ -1760,6 +1866,7 @@ _page_reopen(BacklogStore *bs, BacklogStorePage *page)
         eina_binbuf_free(page->blob);
         page->blob = NULL;
         page->header = page->export_map;
+        page->map_size = page->export_size;
         page->fd = page->export_fd;
         page->export_map = NULL;
         page->export_fd = -1;
@@ -2794,6 +2901,7 @@ tytest_backlog_store_anon(void)
    const void *raw;
 #if defined(__linux__)
    unsigned int fds;
+   size_t raw_size;
 #endif
 
    ecore_init();
@@ -2820,7 +2928,8 @@ tytest_backlog_store_anon(void)
    raw = page;
    assert(!backlog_store_page_get(bs, 4));
 #if defined(__linux__)
-   assert(_test_range_mapped(raw, bs->geo.page_size));
+   raw_size = _page_find(bs, 0)->map_size;
+   assert(_test_range_mapped(raw, raw_size));
 #endif
 
    /* the oldest pages go first: page 0 is in the first round */
@@ -2829,7 +2938,7 @@ tytest_backlog_store_anon(void)
    _test_jobs_wait(bs);
    assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
 #if defined(__linux__)
-   assert(!_test_range_mapped(raw, bs->geo.page_size));
+   assert(!_test_range_mapped(raw, raw_size));
 #else
    (void)raw;
 #endif
@@ -2876,7 +2985,7 @@ static void
 _test_held_evict(BacklogStoreBacking backing)
 {
    const TermSrvBacklogPage *raw, *rebuilt;
-   size_t rebuilt_size, page_size;
+   size_t rebuilt_size, raw_size;
    BacklogStore *bs;
 
    ecore_init();
@@ -2887,6 +2996,7 @@ _test_held_evict(BacklogStoreBacking backing)
    backlog_store_hold(bs, 0);
    raw = backlog_store_page_get(bs, 0);
    assert(raw);
+   raw_size = _page_find(bs, 0)->map_size;
    _test_pages_fill(bs, 300, 300);
    assert(backlog_store_first_id(bs) > 0);
    assert(!backlog_store_page_exists(bs, 0));
@@ -2895,7 +3005,7 @@ _test_held_evict(BacklogStoreBacking backing)
    backlog_store_hold(bs, 0);
    _test_page_mapping_check(raw, 0);
 #if defined(__linux__)
-   assert(_test_range_mapped(raw, bs->geo.page_size));
+   assert(_test_range_mapped(raw, raw_size));
 #endif
    backlog_store_release(bs, 0);
    /* an ANON store keeps the mapping for its next page */
@@ -2903,7 +3013,7 @@ _test_held_evict(BacklogStoreBacking backing)
      assert(bs->spare == (TermSrvBacklogPage *)raw);
 #if defined(__linux__)
    else
-     assert(!_test_range_mapped(raw, bs->geo.page_size));
+     assert(!_test_range_mapped(raw, raw_size));
 #endif
    assert(!bs->detached);
    backlog_store_release(bs, 0);
@@ -2940,16 +3050,16 @@ _test_held_evict(BacklogStoreBacking backing)
 
    /* freeing the store ends the holds */
    bs = _test_store_new(backing, 300);
-   page_size = bs->geo.page_size;
    assert(bs);
    _test_pages_fill(bs, 0, 300);
    backlog_store_hold(bs, 0);
    raw = backlog_store_page_get(bs, 0);
+   raw_size = _page_find(bs, 0)->map_size;
    _test_pages_fill(bs, 300, 300);
    assert(eina_list_count(bs->detached) == 1);
    backlog_store_free(bs);
 #if defined(__linux__)
-   assert(!_test_range_mapped(raw, page_size));
+   assert(!_test_range_mapped(raw, raw_size));
 #endif
    ecore_shutdown();
 }
@@ -3379,6 +3489,161 @@ _test_pop_compressing(BacklogStoreBacking backing)
    _test_page_unmap(bs, raw);
    backlog_store_free(bs);
    free(big);
+}
+
+#if defined(__linux__)
+static uint32_t _test_moved_id, _test_moved_calls;
+
+static void
+_test_moved_cb(void *data EINA_UNUSED, uint32_t page_id)
+{
+   _test_moved_id = page_id;
+   _test_moved_calls++;
+}
+
+/* Maps a page right after the mapping of page, unless something is there
+ * already: either way the page cannot grow in place. Returns the mapping to
+ * unmap, or NULL. */
+static void *
+_test_after_block(const BacklogStorePage *page)
+{
+   void *want = (unsigned char *)page->header + page->map_size, *got;
+
+   got = mmap(want, 4096, PROT_NONE,
+              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+   if (got == MAP_FAILED)
+     {
+        assert(errno == EEXIST);
+        return NULL;
+     }
+   assert(got == want);
+   return got;
+}
+
+#define TEST_GROW_CHUNK 65536u
+#define TEST_GROW_CELLS (32u * TEST_GROW_CHUNK)
+
+/* Test: a page maps what its entries are expected to take, and the head
+ * doubles it as an entry outgrows it, up to the whole page, and whoever set
+ * the moved callback is told of each growth. With something mapped right
+ * after it, it moves: where it was is unmapped, and the cells are all there,
+ * through the store and, for a MEMFD store, through the memfd that clients
+ * map. A page keeps what it mapped once sealed, and so does the spare. */
+static void
+_test_grow(BacklogStoreBacking backing)
+{
+   const TermSrvBacklogPage *client;
+   const Termcell *cells;
+   BacklogStorePage *page;
+   const void *old;
+   BacklogStore *bs;
+   Termcell *chunk;
+   void *block;
+   size_t reserve, map_size;
+   uint32_t i, w, page_id, grows = 0;
+   struct stat st;
+
+   chunk = calloc(TEST_GROW_CHUNK, sizeof(Termcell));
+   assert(chunk);
+   bs = backlog_store_new("test", backing, _TEST_SCROLLBACK);
+   assert(bs);
+   backlog_store_moved_cb_set(bs, _test_moved_cb, NULL);
+   _test_moved_calls = 0;
+   reserve = _page_used_size(bs, _TEST_ENTRIES * PAGE_RESERVE_ENTRY_CELLS *
+                             sizeof(Termcell));
+   assert(bs->reserve_size == reserve && reserve < bs->geo.page_size);
+   _test_pages_fill(bs, 0, 3);
+   page = _page_find(bs, 0);
+   assert(page->map_size == reserve);
+   if (backing == BACKLOG_STORE_MEMFD)
+     assert(fstat(page->fd, &st) == 0 &&
+            (size_t)st.st_size == bs->geo.page_size);
+
+   old = page->header;
+   block = _test_after_block(page);
+   for (i = 0; i < TEST_GROW_CELLS; i += TEST_GROW_CHUNK)
+     {
+        uint32_t k;
+
+        for (k = 0; k < TEST_GROW_CHUNK; k++)
+          chunk[k].codepoint = 'a' + (i + k) % 26;
+        map_size = page->map_size;
+        assert(backlog_store_append(bs, chunk, TEST_GROW_CHUNK, i > 0,
+                                    EINA_TRUE, NULL));
+        page = _page_find(bs, 0);
+        if (page->map_size != map_size)
+          {
+             assert(page->map_size == MIN(2 * map_size, bs->geo.page_size) ||
+                    page->map_size > 2 * map_size);
+             grows++;
+          }
+        if (i == 0)
+          {
+             /* it had to move */
+             assert(_test_moved_calls == 1 && _test_moved_id == 0);
+             assert(page->header != old);
+             assert(!_test_range_mapped(old, 1));
+          }
+     }
+   assert(grows >= 4);
+   assert(_test_moved_calls == grows);
+   assert(page->map_size >= bs->geo.header_size + (3 * TEST_ROW_W +
+                                                   TEST_GROW_CELLS) *
+          sizeof(Termcell));
+   cells = backlog_store_newest_get(bs, &w, &page_id);
+   assert(cells && page_id == 0 && w == TEST_GROW_CELLS);
+   for (i = 0; i < w; i++)
+     assert(cells[i].codepoint == 'a' + i % 26);
+   client = _test_page_map(bs, 0);
+   assert(atomic_load(&client->num_entries) == 4);
+   assert(atomic_load(&_test_w(client)[3]) == TEST_GROW_CELLS);
+   assert(_test_page_cells(client)[_test_off(client)[3] + TEST_GROW_CELLS - 1]
+          .codepoint == 'a' + (TEST_GROW_CELLS - 1) % 26);
+   for (i = 0; i < 3; i++)
+     assert(_test_page_cells(client)[_test_off(client)[i]].codepoint ==
+            'a' + i);
+   _test_page_unmap(bs, client);
+
+   /* sealed, it keeps what it maps */
+   map_size = page->map_size;
+   _test_pages_fill(bs, 3, 1);
+   assert(backlog_store_count(bs) == 2);
+   assert(_page_find(bs, 0)->map_size == map_size);
+   assert(_page_find(bs, 1)->map_size == reserve);
+   if (block)
+     munmap(block, 4096);
+   backlog_store_free(bs);
+
+   /* the spare keeps its size, and the page made of it too */
+   if (backing == BACKLOG_STORE_ANON)
+     {
+        bs = backlog_store_new("test", backing, 100);
+        assert(bs && bs->geo.entries_per_page == 64);
+        assert(backlog_store_append(bs, chunk, TEST_GROW_CHUNK, EINA_FALSE,
+                                    EINA_TRUE, NULL));
+        map_size = _page_find(bs, 0)->map_size;
+        assert(map_size > bs->reserve_size);
+        _test_pages_fill(bs, 0, 3 * 64 - 1);
+        assert(backlog_store_first_id(bs) == 1);
+        assert(bs->spare && bs->spare_size == map_size);
+        _test_pages_fill(bs, 0, 1);
+        assert(!bs->spare);
+        assert(_page_find(bs, 3)->map_size == map_size);
+        backlog_store_free(bs);
+     }
+   free(chunk);
+}
+#endif
+
+int
+tytest_backlog_store_grow(void)
+{
+#if defined(__linux__)
+   ecore_init();
+   _test_backings_run(_test_grow);
+   ecore_shutdown();
+#endif
+   return 0;
 }
 
 static void

@@ -6121,6 +6121,216 @@ tytest_backlog_view_local_pop_compressed(void)
    return 0;
 }
 
+#if defined(__linux__)
+#include <sys/mman.h>
+
+/* Where the mapping holding addr ends, or NULL if none holds it. */
+static void *
+_ty_mapping_end(const void *addr)
+{
+   FILE *maps = fopen("/proc/self/maps", "r");
+   unsigned long start, end;
+   char line[512];
+   void *found = NULL;
+
+   assert(maps);
+   while (!found && fgets(line, sizeof(line), maps))
+     {
+        if (sscanf(line, "%lx-%lx", &start, &end) == 2 &&
+            (uintptr_t)addr >= start && (uintptr_t)addr < end)
+          found = (void *)(uintptr_t)end;
+     }
+   fclose(maps);
+   return found;
+}
+
+/* Maps a page right after the mapping that holds addr, unless something is
+ * there already. Returns what to unmap, or NULL. */
+static void *
+_ty_after_block(const void *addr)
+{
+   void *end = _ty_mapping_end(addr), *block;
+
+   assert(end);
+   block = mmap(end, 4096, PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+   return (block == MAP_FAILED) ? NULL : block;
+}
+
+#define TY_LONG_LINE (80 * 4000)
+
+/* A line of TY_LONG_LINE letters, then a newline */
+static void
+_ty_long_line_feed(Termpty *ty)
+{
+   Eina_Unicode *buf = malloc((TY_LONG_LINE + 2) * sizeof(Eina_Unicode));
+   int i;
+
+   assert(buf);
+   for (i = 0; i < TY_LONG_LINE; i++)
+     buf[i] = 'a' + i % 26;
+   buf[i++] = '\r';
+   buf[i++] = '\n';
+   termpty_handle_buf(ty, buf, i);
+   free(buf);
+}
+
+/* No entry of page_id in the ring points into the old_size bytes at old
+ * any more: they point into the size bytes at mapped, unless they read as
+ * blank, the page let go of. */
+static void
+_ty_backlog_page_entries_moved(Termpty *ty, uint32_t page_id,
+                               const void *old, size_t old_size,
+                               const void *mapped, size_t size)
+{
+   const char *start = mapped, *old_start = old;
+   int y, in = 0;
+
+   termpty_backlog_follow(ty);
+   for (y = 1; (y < (int)ty->backsize) && BACKLOG_ROW_GET(ty, y)->cells; y++)
+     {
+        const Termsave *ts = BACKLOG_ROW_GET(ty, y);
+        const char *cells = (const char *)ts->cells;
+
+        if (ts->page_id != page_id)
+          continue;
+        assert(cells < old_start || cells >= old_start + old_size);
+        if ((cells < start) || (cells >= start + size))
+          continue;
+        assert(cells + ts->w * sizeof(Termcell) <= start + size);
+        in++;
+     }
+   assert(in > 0);
+}
+
+/* The number the entry at y starts with */
+static int
+_ty_backlog_entry_number(Termpty *ty, int y)
+{
+   const Termsave *ts;
+   int n = 0, i;
+
+   termpty_backlog_follow(ty);
+   ts = BACKLOG_ROW_GET(ty, y);
+   assert(ts->cells);
+   for (i = 0; (i < (int)ts->w) && (ts->cells[i].codepoint >= '0') &&
+        (ts->cells[i].codepoint <= '9'); i++)
+     n = n * 10 + ts->cells[i].codepoint - '0';
+   return n;
+}
+
+/* The entry at y is the long line of _ty_long_line_feed() */
+static void
+_ty_backlog_long_line_check(Termpty *ty, int y)
+{
+   const Termsave *ts;
+   int i;
+
+   termpty_backlog_follow(ty);
+   ts = BACKLOG_ROW_GET(ty, y);
+   assert(ts->cells && ts->w == TY_LONG_LINE);
+   for (i = 0; i < TY_LONG_LINE; i++)
+     assert(ts->cells[i].codepoint == (Eina_Unicode)('a' + i % 26));
+}
+#endif
+
+/* Test: a head whose cells outgrow what it maps grows, and moves when
+ * something is mapped right after it: the entries of the ring that pointed
+ * into it point into its new mapping, with the same cells, and where it
+ * was is unmapped. So does a page that pop made the head again, mapped as
+ * far as its cells went. Also for the memfd pages of tymuxd. */
+int
+tytest_backlog_view_local_grow_moved(void)
+{
+#if defined(__linux__)
+   const BacklogStoreGeometry *geo;
+   const TermSrvBacklogPage *old, *moved;
+   Termpty ty;
+   uint32_t head, prev;
+   size_t old_size;
+   void *block;
+   int backing, len, i;
+
+   for (backing = BACKLOG_STORE_ANON; backing <= BACKLOG_STORE_MEMFD;
+        backing++)
+     {
+        /* the head */
+        _ty_test_init(&ty, 80, 24);
+        termpty_backlog_size_set(&ty, 0);
+        termpty_backlog_store_backing_set(&ty, backing);
+        termpty_backlog_size_set(&ty, 2000);
+        geo = backlog_store_geometry(ty.backlog_store);
+        _ty_padded_feed(&ty, 1, 50 + 23, 0);
+        head = backlog_store_first_id(ty.backlog_store) +
+           backlog_store_count(ty.backlog_store) - 1;
+        old = backlog_store_page_get(ty.backlog_store, head);
+        old_size = (char *)_ty_mapping_end(old) - (const char *)old;
+        block = _ty_after_block(old);
+        _ty_long_line_feed(&ty);
+        _ty_padded_feed(&ty, 100, 100 + 23, 0);
+        assert(head == backlog_store_first_id(ty.backlog_store) +
+               backlog_store_count(ty.backlog_store) - 1);
+        moved = backlog_store_page_get(ty.backlog_store, head);
+        assert(moved != old);
+        assert(!_ty_mapping_end(old));
+        _ty_backlog_page_entries_moved(&ty, head, old, old_size, moved,
+                                       geo->page_size);
+        _ty_backlog_ring_readable(&ty);
+        _ty_backlog_long_line_check(&ty, 2);
+        assert(_ty_backlog_entry_number(&ty, 3) == 50 + 23);
+        _ty_backlog_pages_check(&ty);
+        if (block)
+          munmap(block, 4096);
+        _ty_test_shutdown(&ty);
+
+        /* a compressed page made the head again by pop */
+        _ty_test_init(&ty, 80, 24);
+        termpty_backlog_size_set(&ty, 0);
+        termpty_backlog_store_backing_set(&ty, backing);
+        /* 64 entries a page, 5 pages */
+        termpty_backlog_size_set(&ty, 300);
+        geo = backlog_store_geometry(ty.backlog_store);
+        _ty_padded_feed(&ty, 1, 4 * 64 + 1 + 23, 0);
+        prev = backlog_store_first_id(ty.backlog_store) + 3;
+        len = termpty_backlog_length(&ty);
+        termpty_backlog_viewport_set(&ty, len);
+        _ty_backlog_settle(&ty);
+        assert(!backlog_store_page_ready(ty.backlog_store, prev));
+        /* the view holds it rebuilt, its entries pointing into it */
+        assert(_ty_backlog_number(&ty, 2) == 256);
+        old = backlog_store_page_get(ty.backlog_store, prev);
+        assert(old);
+        /* room in it for what the screen lets go of, the long line too */
+        for (i = 0; i < 32; i++)
+          assert(termpty_backlog_pop(&ty));
+        assert(backlog_store_page_get(ty.backlog_store, prev) == old);
+        old_size = (char *)_ty_mapping_end(old) - (const char *)old;
+        block = _ty_after_block(old);
+        _ty_long_line_feed(&ty);
+        _ty_padded_feed(&ty, 1000, 1000 + 23, 0);
+        moved = backlog_store_page_get(ty.backlog_store, prev);
+        assert(moved != old);
+        assert(!_ty_mapping_end(old));
+        _ty_backlog_page_entries_moved(&ty, prev, old, old_size, moved,
+                                       geo->page_size);
+        _ty_backlog_ring_readable(&ty);
+        /* the screen went to it, the entries popped are gone */
+        assert(_ty_backlog_entry_number(&ty, 3) == 280);
+        assert(_ty_backlog_entry_number(&ty, 25) == 258);
+        assert(_ty_backlog_entry_number(&ty, 26) == 225);
+        _ty_backlog_long_line_check(&ty, 2);
+        termpty_backlog_viewport_set(&ty, 0);
+        _ty_backlog_settle(&ty);
+        _ty_backlog_ring_readable(&ty);
+        _ty_backlog_rows_check(&ty);
+        if (block)
+          munmap(block, 4096);
+        _ty_test_shutdown(&ty);
+     }
+#endif
+   return 0;
+}
+
 /* Test: a full ring keeps the newest entries, one leaving it for each new
  * one, rather than a page at a time; taking the newest back shows the last
  * one that left again, as long as its page is still there, as a ring

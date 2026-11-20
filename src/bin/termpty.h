@@ -443,7 +443,8 @@ void       termpty_palette_changed(Termpty *ty);
 
 /* The cells of row y, negative in the backlog. A backlog row of a pty with
  * a store is read from its page, mapped for it if it was not: the cells are
- * valid until the main loop runs again. */
+ * valid until the main loop runs again, or, for a row of the head page, until
+ * a row is saved, which may move them. */
 const Termcell *termpty_cellrow_get(Termpty *ty, int y, ssize_t *wret);
 /* The same, to be written to. The writer must not change the link_id of
  * backlog cells: the store counts the references of its pages from the

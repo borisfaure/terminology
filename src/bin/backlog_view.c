@@ -13,6 +13,11 @@
 #include "backlog_view.h"
 #include "backlog_window.h"
 
+/* FreeBSD removed MAP_NORESERVE */
+#ifndef MAP_NORESERVE
+# define MAP_NORESERVE 0
+#endif
+
 #define PAGE_CELLS_MAX \
    ((size_t)TERMSRV_BACKLOG_PAGE_SEAL_CELLS + TERMSRV_BACKLOG_ENTRY_MAX_CELLS)
 
@@ -31,7 +36,7 @@ _blank_cells_get(void)
    if (_blank_cells)
      return _blank_cells;
    cells = mmap(NULL, TERMSRV_BACKLOG_ENTRY_MAX_CELLS * sizeof(Termcell),
-                PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
    if (cells == MAP_FAILED)
      {
         ERR("backlog_view: mmap blank cells: %s", strerror(errno));
@@ -1019,6 +1024,28 @@ _local_page_prefetched(void *data, uint32_t page_id)
      _local_page_map(view, page_id);
 }
 
+/* The page now lives elsewhere: its entries point at it again before
+ * anything reads them */
+static void
+_local_page_moved(void *data, uint32_t page_id)
+{
+   BacklogView *view = data;
+   BacklogViewPage *page = backlog_view_page_find(view, page_id);
+   const TermSrvBacklogPage *mapped;
+
+   if (!page || !page->mapped)
+     return;
+   mapped = backlog_store_page_get(view->store, page_id);
+   if (!mapped)
+     {
+        ERR("backlog_view: page %u moved out of reach", page_id);
+        return;
+     }
+   page->mapped = mapped;
+   _page_entries_repoint(view, page);
+   view->changed = EINA_TRUE;
+}
+
 static void
 _local_page_release(void *data, uint32_t page_id)
 {
@@ -1067,6 +1094,7 @@ backlog_view_local_new(Termpty *ty, BacklogStore *bs)
    view->data = view;
    view->store = bs;
    backlog_store_prefetch_cb_set(bs, _local_page_prefetched, view);
+   backlog_store_moved_cb_set(bs, _local_page_moved, view);
    return view;
 }
 
@@ -1170,7 +1198,10 @@ backlog_view_free(BacklogView *view)
    if (view->release_idler)
      ecore_idler_del(view->release_idler);
    if (view->store)
-     backlog_store_prefetch_cb_set(view->store, NULL, NULL);
+     {
+        backlog_store_prefetch_cb_set(view->store, NULL, NULL);
+        backlog_store_moved_cb_set(view->store, NULL, NULL);
+     }
    while (view->pages_count)
      _page_forget_oldest(view);
    if (view->ty->backlog_view == view)

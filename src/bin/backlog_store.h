@@ -87,7 +87,8 @@ const BacklogStoreGeometry *backlog_store_geometry(const BacklogStore *bs);
 void backlog_store_scrollback_set(BacklogStore *bs, uint32_t scrollback);
 
 /* The cells of the newest entry, in the head page, its width in *w and the
- * id of the head in *page_id. The cells do not move while the entry grows.
+ * id of the head in *page_id. The cells may move when backlog_store_append()
+ * grows the head's mapping, which backlog_store_moved_cb_set() reports.
  * Returns NULL if the head holds no entry, as when it is new or
  * backlog_store_pop() emptied it: backlog_store_append() always leaves one
  * there. */
@@ -170,8 +171,10 @@ Eina_Bool backlog_store_page_fd_async(BacklogStore *bs, uint32_t page_id,
  * anonymous memory or into the memfd that backlog_store_page_fd() returns.
  * Hold the page to keep the mapping valid: it then stays valid, even once
  * the page is evicted, until the last backlog_store_release() of the page
- * or backlog_store_free(). Returns NULL for an unknown or evicted page, or
- * if the rebuild fails. */
+ * or backlog_store_free(). The exception is the head, whose mapping may be
+ * replaced as it grows: the moved callback is told, and the page must be
+ * got again. Returns NULL for an unknown or evicted page, or if the rebuild
+ * fails. */
 const TermSrvBacklogPage *backlog_store_page_get(BacklogStore *bs,
                                                  uint32_t page_id);
 
@@ -192,6 +195,13 @@ Eina_Bool backlog_store_page_prefetch(BacklogStore *bs, uint32_t page_id);
 void backlog_store_prefetch_cb_set(BacklogStore *bs,
                                    void (*cb)(void *data, uint32_t page_id),
                                    void *data);
+
+/* Call cb when the mapping of the head page_id grows for the cells appended
+ * to it. It may have moved: what backlog_store_page_get() gave for it must
+ * be got again. Called from within backlog_store_append(). */
+void backlog_store_moved_cb_set(BacklogStore *bs,
+                                void (*cb)(void *data, uint32_t page_id),
+                                void *data);
 
 /* Count a client holding page_id, or one letting go of it. Holds do not
  * keep a page from being evicted: an evicted page is gone from the store,
