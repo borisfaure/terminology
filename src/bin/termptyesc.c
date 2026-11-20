@@ -6567,14 +6567,14 @@ _handle_esc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
         DBG("move to next line");
         ty->cursor_state.wrapnext = 0;
         ty->cursor_state.cy++;
-        termpty_text_scroll_test(ty, EINA_FALSE);
+        termpty_text_scroll_test(ty, EINA_TRUE);
         return 1;
       case 'E': // NEL
         DBG("NEL");
         ty->cursor_state.wrapnext = 0;
         _cursor_to_start_of_line(ty);
         ty->cursor_state.cy++;
-        termpty_text_scroll_test(ty, EINA_FALSE);
+        termpty_text_scroll_test(ty, EINA_TRUE);
         return 1;
       case 'Z': // same a 'ESC [ Pn c'
         _term_txt_write(ty, "\033[?1;2C");
