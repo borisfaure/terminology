@@ -1532,6 +1532,20 @@ _cells_links_ref(Termpty *ty, const Termcell *cells, int n, Eina_Bool take)
      }
 }
 
+/* Give back the block and link references of n cells about to be freed. */
+static void
+_cells_refs_release(Termpty *ty, const Termcell *cells, int n)
+{
+   int i;
+
+   if (ty->block.blocks)
+     {
+        for (i = 0; i < n; i++)
+          HANDLE_BLOCK_CODEPOINT_OVERWRITE(ty, cells[i].codepoint, 0);
+     }
+   _cells_links_ref(ty, cells, n, EINA_FALSE);
+}
+
 static void
 _backlog_remove_latest_nolock(Termpty *ty)
 {
@@ -1695,7 +1709,7 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
      }
 
    /* the rewrap took references for the cells it copied */
-   _cells_links_ref(ty, ty->screen, old_w * old_h, EINA_FALSE);
+   _cells_refs_release(ty, ty->screen, old_w * old_h);
    free(ty->screen);
    ty->screen = new_screen;
 
@@ -4831,6 +4845,40 @@ tytest_resize_screen_link_refs(void)
    assert(ty.hl.size == 0 && !ty.hl.links);
 
    _ty_test_shutdown(&ty);
+   return 0;
+}
+#endif
+
+#if defined(BINARY_TYTEST)
+/* A resize moves the screen's cells to a new screen: a block keeps one
+ * reference per cell that shows it, and goes once the screen is cleared. */
+int
+tytest_resize_screen_block_refs(void)
+{
+   Termblock *blk;
+   Termpty ty;
+   int id;
+
+   _ty_test_init(&ty, 10, 3);
+   blk = termpty_block_new(&ty, 1, 1, "/img.png", NULL);
+   assert(blk);
+   id = blk->id;
+   termpty_block_insert(&ty, '#', blk);
+   ty.block.on = EINA_TRUE;
+   _ty_feed(&ty, "\033[1;3H#");
+   ty.block.on = EINA_FALSE;
+   assert(blk->refs == 1);
+
+   termpty_resize(&ty, 12, 4);
+   assert(termpty_block_get(&ty, id) == blk && blk->refs == 1);
+   termpty_resize(&ty, 8, 3);
+   assert(termpty_block_get(&ty, id) == blk && blk->refs == 1);
+
+   _ty_feed(&ty, "\033[2J");
+   assert(!termpty_block_get(&ty, id));
+
+   _ty_test_shutdown(&ty);
+   eina_hash_free(ty.block.blocks);
    return 0;
 }
 #endif
