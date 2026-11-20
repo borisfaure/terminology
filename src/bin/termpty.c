@@ -1694,6 +1694,8 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
                              old_y == ty->cursor_state.cy);
      }
 
+   /* the rewrap took references for the cells it copied */
+   _cells_links_ref(ty, ty->screen, old_w * old_h, EINA_FALSE);
    free(ty->screen);
    ty->screen = new_screen;
 
@@ -4796,6 +4798,39 @@ tytest_resize_wrapped_link(void)
 
    _ty_test_shutdown(&ty);
    free(ty.hl.links);
+   return 0;
+}
+#endif
+
+#if defined(BINARY_TYTEST)
+/* A resize moves the screen's cells to a new screen: the links they hold
+ * keep the count of cells that show them, so that a reset can still free
+ * them and drop the link table. */
+int
+tytest_resize_screen_link_refs(void)
+{
+   const Termcell *cells;
+   Termpty ty;
+   ssize_t w = 0;
+   uint16_t link_id;
+
+   _ty_test_init(&ty, 10, 3);
+   _ty_feed(&ty, "\033]8;;http://example.com\033\\LLLL\033]8;;\033\\");
+   cells = termpty_cellrow_get(&ty, 0, &w);
+   link_id = cells[0].att.link_id;
+   assert(link_id && ty.hl.links[link_id].refcount == 4);
+
+   termpty_resize(&ty, 12, 4);
+   assert(ty.hl.links[link_id].refcount == 4);
+   termpty_resize(&ty, 8, 3);
+   assert(ty.hl.links[link_id].refcount == 4);
+   cells = termpty_cellrow_get(&ty, 0, &w);
+   assert(cells[0].att.link_id == link_id);
+
+   _ty_feed(&ty, "\033c");
+   assert(ty.hl.size == 0 && !ty.hl.links);
+
+   _ty_test_shutdown(&ty);
    return 0;
 }
 #endif
