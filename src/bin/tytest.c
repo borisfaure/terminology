@@ -80,6 +80,7 @@ static struct {
        { "resize_wrapped_link", tytest_resize_wrapped_link},
        { "resize_screen_link_refs", tytest_resize_screen_link_refs},
        { "resize_screen_block_refs", tytest_resize_screen_block_refs},
+       { "resize_screen2_link_refs", tytest_resize_screen2_link_refs},
        { "percent_decode", tytest_percent_decode},
        { "sgr_58_no_leak", tytest_sgr_58_no_leak},
        { "xmodkeys_set", tytest_xmodkeys_set},

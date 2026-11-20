@@ -1632,10 +1632,12 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
           {
              int src_y = (y + ty->circular_offset2) % old_h;
 
-             memcpy(&ty->screen2[y * new_w],
-                    &old_screen2[src_y * old_w],
-                    copy_w * sizeof(Termcell));
+             TERMPTY_CELL_COPY(ty, &old_screen2[src_y * old_w],
+                               &ty->screen2[y * new_w], copy_w);
           }
+        /* the copy took references for the cells it kept, the cells cut
+         * off give theirs back with the rest */
+        _cells_refs_release(ty, old_screen2, old_w * old_h);
      }
    free(old_screen2);
 
@@ -4879,6 +4881,52 @@ tytest_resize_screen_block_refs(void)
 
    _ty_test_shutdown(&ty);
    eina_hash_free(ty.block.blocks);
+   return 0;
+}
+#endif
+
+#if defined(BINARY_TYTEST)
+/* A resize that shrinks the inactive screen drops the cells it cuts off:
+ * a link or a block only they showed is freed, a link still shown keeps
+ * its count. */
+int
+tytest_resize_screen2_link_refs(void)
+{
+   const Termcell *cells;
+   Termblock *blk;
+   Termpty ty;
+   ssize_t w = 0;
+   uint16_t kept_id, cut_id;
+   int blk_id;
+
+   _ty_test_init(&ty, 10, 3);
+   blk = termpty_block_new(&ty, 1, 1, "/img.png", NULL);
+   assert(blk);
+   blk_id = blk->id;
+   termpty_block_insert(&ty, '#', blk);
+   _ty_feed(&ty, "\033[?1049h"
+            "\033]8;;http://kept\033\\KK\033]8;;\033\\"
+            "\033[1;9H\033]8;;http://cut\033\\CC\033]8;;\033\\");
+   ty.block.on = EINA_TRUE;
+   _ty_feed(&ty, "\033[2;9H#");
+   ty.block.on = EINA_FALSE;
+   assert(blk->refs == 1);
+   cells = termpty_cellrow_get(&ty, 0, &w);
+   kept_id = cells[0].att.link_id;
+   cut_id = cells[8].att.link_id;
+   assert(kept_id && cut_id && (kept_id != cut_id));
+   assert(ty.hl.links[cut_id].refcount == 2);
+
+   termpty_resize(&ty, 6, 3);
+   assert(ty.hl.links[kept_id].refcount == 2);
+   assert(ty.hl.links[kept_id].url);
+   assert(ty.hl.links[cut_id].refcount == 0);
+   assert(!ty.hl.links[cut_id].url);
+   assert(!termpty_block_get(&ty, blk_id));
+
+   _ty_test_shutdown(&ty);
+   eina_hash_free(ty.block.blocks);
+   free(ty.hl.links);
    return 0;
 }
 #endif
