@@ -4981,4 +4981,32 @@ tytest_termpty_free_backlog_block(void)
 }
 #endif
 
+#if defined(BINARY_TYTEST)
+/* BACKLOG_ROW_GET() reads the ring of the pty it is given, whatever the
+ * name of that pty and the shape of the row expression. */
+int
+tytest_backlog_row_get_args(void)
+{
+   Termsave rows[4];
+   Termpty main_pty, other;
+   Termpty *ty = &main_pty;
+   Termpty *ptys[1] = { &other };
+   int y = 1;
+
+   memset(&main_pty, 0, sizeof(main_pty));
+   memset(&other, 0, sizeof(other));
+   main_pty.back = rows;
+   main_pty.backsize = 4;
+   main_pty.backpos = 1;
+   other.back = rows;
+   other.backsize = 4;
+   other.backpos = 3;
+
+   assert(BACKLOG_ROW_GET(ty, y + 1) == &rows[2]);
+   assert(BACKLOG_ROW_GET(ptys[0], 1) == &rows[1]);
+   assert(BACKLOG_ROW_GET(ptys[0], y + 1) == &rows[0]);
+   return 0;
+}
+#endif
+
 #endif /* BINARY_TYFUZZ || BINARY_TYTEST */

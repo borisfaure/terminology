@@ -83,6 +83,7 @@ static struct {
        { "resize_screen2_link_refs", tytest_resize_screen2_link_refs},
        { "backlog_block_refs", tytest_backlog_block_refs},
        { "termpty_free_backlog_block", tytest_termpty_free_backlog_block},
+       { "backlog_row_get_args", tytest_backlog_row_get_args},
        { "percent_decode", tytest_percent_decode},
        { "sgr_58_no_leak", tytest_sgr_58_no_leak},
        { "xmodkeys_set", tytest_xmodkeys_set},
