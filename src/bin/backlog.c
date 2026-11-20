@@ -55,20 +55,6 @@ termpty_save_extract(Termsave *ts)
    return ts;
 }
 
-/* Release the link refcounts held by a row's contents. hl.size stays zero
- * until the first link is created, and most terminals never make one. */
-static void
-_ts_links_release(Termpty *ty, Termsave *ts)
-{
-   unsigned int i;
-
-   if (EINA_LIKELY(ty->hl.size == 0)) return;
-   for (i = 0; i < ts->w; i++)
-     {
-        if (EINA_UNLIKELY(ts->cells[i].att.link_id))
-          term_link_refcount_dec(ty, ts->cells[i].att.link_id, 1);
-     }
-}
 
 Termsave *
 termpty_save_new(Termpty *ty, Termsave *ts, int w)
@@ -81,13 +67,11 @@ termpty_save_new(Termpty *ty, Termsave *ts, int w)
     * scrollback times columns. */
    if (ts->cells && !ts->comp && (ts->cap >= (unsigned int)w))
      {
-        _ts_links_release(ty, ts);
+        termpty_cells_refs_release(ty, ts->cells, ts->w);
         /* Zeroing is only needed when the caller's copy does bookkeeping:
-         * with hyperlinks, it stops TERMPTY_CELL_COPY from decrementing
-         * the refcounts _ts_links_release() already released; with
-         * blocks, it keeps stale block codepoints from firing the
-         * overwrite handler. Otherwise the copy overwrites every cell
-         * anyway and this would write the same bytes twice. */
+         * it stops TERMPTY_CELL_COPY from releasing again the link and
+         * block references just given back. Otherwise the copy overwrites
+         * every cell anyway and this would write the same bytes twice. */
         if ((w > 0) && ((ty->hl.size != 0) || (ty->block.blocks != NULL)))
           memset(ts->cells, 0, (size_t)w * sizeof(Termcell));
         ts->w = w;
@@ -148,7 +132,7 @@ termpty_save_free(Termpty *ty, Termsave *ts)
    if (ts->comp) ts_comp--;
    else ts_uncomp--;
    ts_freeops++;
-   _ts_links_release(ty, ts);
+   termpty_cells_refs_release(ty, ts->cells, ts->w);
 
    free(ts->cells);
    ts->cells = NULL;

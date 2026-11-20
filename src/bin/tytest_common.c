@@ -1060,6 +1060,8 @@ _termpty_release(Termpty *ty)
    free(ty->osc52_long.data);
    EINA_LIST_FREE(ty->block.expecting, ex) free(ex);
    if (ty->block.blocks) eina_hash_free(ty->block.blocks);
+   /* so that the backlog, freed below, has no block left to release */
+   ty->block.blocks = NULL;
    if (ty->block.chid_map) eina_hash_free(ty->block.chid_map);
    if (ty->block.active) eina_list_free(ty->block.active);
    termpty_sync_output_reset(ty);

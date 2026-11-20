@@ -619,6 +619,55 @@ termpty_cells_copy_refs(Termpty *ty, const Termcell *src, const Termcell *dst,
    termpty_cells_link_refs(ty, src, dst, n);
 }
 
+/* Take or give back the block and link references n cells hold, as when
+ * cells are copied with memcpy() or freed. */
+static inline void
+termpty_cells_refs_adjust(Termpty *ty, const Termcell *cells, int n,
+                          Eina_Bool take)
+{
+   int i, j;
+
+   if (ty->block.blocks)
+     {
+        for (i = 0; i < n; i++)
+          {
+             if (take)
+               HANDLE_BLOCK_CODEPOINT_OVERWRITE(ty, 0, cells[i].codepoint);
+             else
+               HANDLE_BLOCK_CODEPOINT_OVERWRITE(ty, cells[i].codepoint, 0);
+          }
+     }
+   if (EINA_LIKELY(ty->hl.size == 0))
+     return;
+   for (i = 0; i < n; i = j)
+     {
+        uint16_t link_id = cells[i].att.link_id;
+
+        j = i + 1;
+        while ((j < n) && (j - i < UINT16_MAX) &&
+               (cells[j].att.link_id == link_id))
+          j++;
+        if (!link_id)
+          continue;
+        if (take)
+          term_link_refcount_inc(ty, link_id, j - i);
+        else
+          term_link_refcount_dec(ty, link_id, j - i);
+     }
+}
+
+static inline void
+termpty_cells_refs_take(Termpty *ty, const Termcell *cells, int n)
+{
+   termpty_cells_refs_adjust(ty, cells, n, EINA_TRUE);
+}
+
+static inline void
+termpty_cells_refs_release(Termpty *ty, const Termcell *cells, int n)
+{
+   termpty_cells_refs_adjust(ty, cells, n, EINA_FALSE);
+}
+
 /* As termpty_cells_copy_refs(), for overlapping ranges: blocks are walked
  * so that a cell gains its new reference before losing its old one. */
 static inline void

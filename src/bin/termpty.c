@@ -886,6 +886,8 @@ termpty_free(Termpty *ty)
    free(ty->osc52_long.data);
    EINA_LIST_FREE(ty->block.expecting, ex) free(ex);
    if (ty->block.blocks) eina_hash_free(ty->block.blocks);
+   /* so that the backlog, freed below, has no block left to release */
+   ty->block.blocks = NULL;
    if (ty->block.chid_map) eina_hash_free(ty->block.chid_map);
    if (ty->block.active) eina_list_free(ty->block.active);
    if (ty->fd >= 0)
@@ -1507,45 +1509,6 @@ _termpty_line_rewrap(Termpty *ty, Termcell *src_cells, int len,
      }
 }
 
-/* Take or give back the references n cells hold on their hyperlinks. */
-static void
-_cells_links_ref(Termpty *ty, const Termcell *cells, int n, Eina_Bool take)
-{
-   int i, j;
-
-   if (EINA_LIKELY(ty->hl.size == 0))
-     return;
-   for (i = 0; i < n; i = j)
-     {
-        uint16_t link_id = cells[i].att.link_id;
-
-        j = i + 1;
-        while ((j < n) && (j - i < UINT16_MAX) &&
-               (cells[j].att.link_id == link_id))
-          j++;
-        if (!link_id)
-          continue;
-        if (take)
-          term_link_refcount_inc(ty, link_id, j - i);
-        else
-          term_link_refcount_dec(ty, link_id, j - i);
-     }
-}
-
-/* Give back the block and link references of n cells about to be freed. */
-static void
-_cells_refs_release(Termpty *ty, const Termcell *cells, int n)
-{
-   int i;
-
-   if (ty->block.blocks)
-     {
-        for (i = 0; i < n; i++)
-          HANDLE_BLOCK_CODEPOINT_OVERWRITE(ty, cells[i].codepoint, 0);
-     }
-   _cells_links_ref(ty, cells, n, EINA_FALSE);
-}
-
 static void
 _backlog_remove_latest_nolock(Termpty *ty)
 {
@@ -1637,7 +1600,7 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
           }
         /* the copy took references for the cells it kept, the cells cut
          * off give theirs back with the rest */
-        _cells_refs_release(ty, old_screen2, old_w * old_h);
+        termpty_cells_refs_release(ty, old_screen2, old_w * old_h);
      }
    free(old_screen2);
 
@@ -1686,14 +1649,15 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
              len+= ts->w;
 
              /* the entry gives its references back before the rewrap takes
-              * them again: a link only it referenced would be freed */
-             _cells_links_ref(ty, new_cells, len, EINA_TRUE);
+              * them again: a link or a block only it showed would be
+              * freed */
+             termpty_cells_refs_take(ty, new_cells, len);
              _backlog_remove_latest_nolock(ty);
 
              _termpty_line_rewrap(ty, new_cells, len, &new_si,
                                   old_y == ty->cursor_state.cy);
 
-             _cells_links_ref(ty, new_cells, len, EINA_FALSE);
+             termpty_cells_refs_release(ty, new_cells, len);
              free(new_cells);
              old_y = 1;
           }
@@ -1711,7 +1675,7 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
      }
 
    /* the rewrap took references for the cells it copied */
-   _cells_refs_release(ty, ty->screen, old_w * old_h);
+   termpty_cells_refs_release(ty, ty->screen, old_w * old_h);
    free(ty->screen);
    ty->screen = new_screen;
 
@@ -4927,6 +4891,100 @@ tytest_resize_screen2_link_refs(void)
    _ty_test_shutdown(&ty);
    eina_hash_free(ty.block.blocks);
    free(ty.hl.links);
+   return 0;
+}
+#endif
+
+#if defined(BINARY_TYTEST)
+/* A 1x1 block shown at the top left of a new 10x3 terminal. */
+static Termblock *
+_ty_block_shown(Termpty *ty, int *id)
+{
+   Termblock *blk;
+
+   _ty_test_init(ty, 10, 3);
+   blk = termpty_block_new(ty, 1, 1, "/img.png", NULL);
+   assert(blk);
+   *id = blk->id;
+   termpty_block_insert(ty, '#', blk);
+   ty->block.on = EINA_TRUE;
+   _ty_feed(ty, "#");
+   ty->block.on = EINA_FALSE;
+   assert(blk->refs == 1);
+   return blk;
+}
+
+/* A block that scrolls into the backlog keeps one reference per cell that
+ * shows it there: it goes with the backlog row, whether the backlog is
+ * cleared or the row falls out of the ring, and a wrapped row pulled back
+ * on resize does not count it twice. */
+int
+tytest_backlog_block_refs(void)
+{
+   Termblock *blk;
+   Termpty ty;
+   int id, i;
+
+   blk = _ty_block_shown(&ty, &id);
+   _ty_feed(&ty, "\r\n\r\n\r\n");
+   assert(termpty_backlog_length(&ty) == 1);
+   assert(blk->refs == 1);
+   termpty_clear_backlog(&ty);
+   assert(!termpty_block_get(&ty, id));
+   _ty_test_shutdown(&ty);
+   eina_hash_free(ty.block.blocks);
+
+   _ty_block_shown(&ty, &id);
+   for (i = 0; i < 120; i++)
+     _ty_feed(&ty, "\r\n");
+   assert(!termpty_block_get(&ty, id));
+   _ty_test_shutdown(&ty);
+   eina_hash_free(ty.block.blocks);
+
+   blk = _ty_block_shown(&ty, &id);
+   _ty_feed(&ty, "LLLLLLLLLabcdefghijklmnopqrstuvw");
+   assert(termpty_backlog_length(&ty) == 1);
+   assert(blk->refs == 1);
+   termpty_resize(&ty, 12, 4);
+   assert(termpty_backlog_length(&ty) == 0);
+   assert(termpty_block_get(&ty, id) == blk);
+   assert(blk->refs == 1);
+   _ty_test_shutdown(&ty);
+   eina_hash_free(ty.block.blocks);
+   return 0;
+}
+
+/* Freeing a terminal with a block in its backlog: the backlog gives its
+ * block references back after the block table is gone, which must not
+ * reach the freed table. Run in a child, as a crash is what fails. */
+int
+tytest_termpty_free_backlog_block(void)
+{
+   pid_t pid;
+   int status = 0;
+
+   pid = fork();
+   assert(pid >= 0);
+   if (pid == 0)
+     {
+        Config *config;
+        Termpty *ty;
+        int id;
+
+        ty = malloc(sizeof(*ty));
+        assert(ty);
+        _ty_block_shown(ty, &id);
+        _ty_feed(ty, "\r\n\r\n\r\n");
+        assert(termpty_backlog_length(ty) == 1);
+        config = ty->config;
+        termpty_free(ty);
+        config_del(config);
+        ecore_shutdown();
+        eina_shutdown();
+        _exit(0);
+     }
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
    return 0;
 }
 #endif
