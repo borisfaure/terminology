@@ -71,10 +71,11 @@ _cb_fd(void *data, Ecore_Fd_Handler *fdh __attribute__((unused)))
    int type = 0;
 
    ecore_timer_reset(watch->timeout);
+   /* _run() deletes the handler once the loop is done */
    if (termsrv_reader_fill(&watch->reader, watch->sock) < 0)
      {
         ecore_main_loop_quit();
-        return ECORE_CALLBACK_CANCEL;
+        return ECORE_CALLBACK_RENEW;
      }
    while ((type = termsrv_reader_next(&watch->reader, &payload, &size)) > 0)
      {

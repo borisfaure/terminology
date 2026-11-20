@@ -155,6 +155,11 @@ if benchmarks
          args: [files('tybenchd_kill.py'), tybenchd.full_path()],
          depends: tybenchd,
          timeout: 120)
+    test('tybenchd-reset',
+         python3,
+         args: [files('tybenchd_reset.py'), tybenchd.full_path()],
+         depends: tybenchd,
+         timeout: 120)
     benchmark('tymuxd-throughput',
               tybenchd,
               args: ['-i', '5', '1000000'],
