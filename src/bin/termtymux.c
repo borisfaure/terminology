@@ -274,8 +274,18 @@ _page_header_valid(const TermSrvBacklogPage *hdr, uint32_t id,
    return file_size == termsrv_backlog_page_size(hdr->header_size);
 }
 
-/* Maps the memfd of page id, NULL if it is not a backlog page. The
- * geometry of the page is returned in *header_size and *entries_per_page. */
+static Eina_Bool
+_fd_shrink_sealed(int fd)
+{
+   int seals = fcntl(fd, F_GET_SEALS);
+
+   return (seals >= 0) && (seals & F_SEAL_SHRINK);
+}
+
+/* Maps the memfd of page id, NULL if it is not a backlog page or if its
+ * size is not sealed, as a peer could then truncate it under the mapping
+ * and make us raise SIGBUS. The geometry of the page is returned in
+ * *header_size and *entries_per_page. */
 static TermSrvBacklogPage *
 _page_map(uint32_t id, int fd, uint32_t *header_size,
           uint32_t *entries_per_page)
@@ -284,6 +294,7 @@ _page_map(uint32_t id, int fd, uint32_t *header_size,
    struct stat st;
 
    if (fstat(fd, &st) < 0 ||
+       !_fd_shrink_sealed(fd) ||
        pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
        !_page_header_valid(&hdr, id, st.st_size))
      {
@@ -1609,7 +1620,7 @@ _tt_page_memfd_new(uint32_t id, uint32_t header_size, uint32_t entries,
                    size_t file_size)
 {
    TermSrvBacklogPage hdr = { 0 };
-   int fd = memfd_create("tt-page", MFD_CLOEXEC);
+   int fd = memfd_create("tt-page", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 
    assert(fd >= 0);
    assert(ftruncate(fd, file_size) == 0);
@@ -1619,6 +1630,7 @@ _tt_page_memfd_new(uint32_t id, uint32_t header_size, uint32_t entries,
    hdr.header_size = header_size;
    hdr.entries_per_page = entries;
    assert(pwrite(fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr));
+   assert(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) == 0);
    return fd;
 }
 
@@ -1719,6 +1731,88 @@ tytest_termtymux_backlog_header_checks(void)
                                      termsrv_backlog_page_size(4096)));
    assert(!page->failed && page->mapped);
    assert(page->entries_per_page == 64);
+
+   backlog_view_free(ts.view);
+   close(ts.sock_fd);
+   close(peer);
+   termpty_free(ty);
+   return 0;
+}
+
+/* Test: a page memfd that a peer can still shrink or grow is refused and
+ * marked failed, as touching its mapping could then raise SIGBUS. */
+int
+tytest_termtymux_backlog_unsealed_refused(void)
+{
+   TermSrvBacklogPage hdr = { 0 };
+   TermSrvMsgBacklogPageId reply = { 0 };
+   const struct
+   {
+      unsigned int flags, seals;
+      Eina_Bool    accepted;
+   } cases[] = {
+      { 0, 0, EINA_FALSE },
+      { MFD_ALLOW_SEALING, 0, EINA_FALSE },
+      { MFD_ALLOW_SEALING, F_SEAL_GROW, EINA_FALSE },
+      { MFD_ALLOW_SEALING, F_SEAL_SHRINK, EINA_TRUE },
+      { MFD_ALLOW_SEALING, F_SEAL_SHRINK | F_SEAL_GROW, EINA_TRUE },
+   };
+   Termpty *ty = _tt_test_pty_new(10, 2);
+   BacklogViewPage *page;
+   TermTymux ts;
+   unsigned int i;
+   int peer;
+
+   assert(ty);
+   termpty_backlog_size_set(ty, 32);
+   memset(&ts, 0, sizeof(ts));
+   ts.shadow_pty = ty;
+   ts.view = backlog_view_new(ty, &_backlog_source, &ts);
+   assert(ts.view);
+   _tt_tymux_connect(&ts, &peer);
+   hdr.magic = TERMSRV_BACKLOG_MAGIC;
+   hdr.version = TERMSRV_BACKLOG_VERSION;
+   hdr.page_id = 0;
+   hdr.header_size = 4096;
+   hdr.entries_per_page = 128;
+   /* a plain file, which no peer sealed: on tmpfs it reports F_SEAL_SEAL,
+    * elsewhere it cannot be sealed at all */
+   {
+      char path[] = "/tmp/tt-page-XXXXXX";
+      int fd = mkstemp(path), seals;
+
+      assert(fd >= 0);
+      unlink(path);
+      assert(ftruncate(fd, termsrv_backlog_page_size(4096)) == 0);
+      assert(pwrite(fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr));
+      seals = fcntl(fd, F_GET_SEALS);
+      assert(seals < 0 || !(seals & F_SEAL_SHRINK));
+      _backlog_range_set(&ts, 0, 1);
+      page = backlog_view_page_find(ts.view, 0);
+      page->failed = EINA_FALSE;
+      _page_received(&ts, &reply, sizeof(reply), fd);
+      assert(page->failed && !page->mapped);
+      _tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_RELEASE, NULL, 0);
+   }
+
+   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+     {
+        int fd = memfd_create("tt-page", MFD_CLOEXEC | cases[i].flags);
+
+        assert(fd >= 0);
+        assert(ftruncate(fd, termsrv_backlog_page_size(4096)) == 0);
+        assert(pwrite(fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr));
+        if (cases[i].seals)
+          assert(fcntl(fd, F_ADD_SEALS, cases[i].seals) == 0);
+        _backlog_range_set(&ts, 0, 1);
+        page = backlog_view_page_find(ts.view, 0);
+        page->failed = EINA_FALSE;
+        _page_received(&ts, &reply, sizeof(reply), fd);
+        assert(page->failed == !cases[i].accepted);
+        assert((page->mapped != NULL) == cases[i].accepted);
+        if (!cases[i].accepted)
+          _tt_sent(peer, TSRV_MSG_BACKLOG_PAGE_RELEASE, NULL, 0);
+     }
 
    backlog_view_free(ts.view);
    close(ts.sock_fd);

@@ -1,5 +1,6 @@
 #include "private.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -350,7 +351,9 @@ _page_memfd_name(const BacklogStore *bs, const char *kind, uint32_t page_id,
 }
 
 #if defined(__linux__)
-/* Safe to call from any thread: the memfd is not counted in _memfds. */
+/* Safe to call from any thread: the memfd is not counted in _memfds.
+ * The memfd is sealed against resizing, as a peer that truncates it makes
+ * whoever touches the mapping raise SIGBUS. */
 static void *
 _memfd_map(const char *memfd_name, size_t file_size, size_t size,
            int *fd_out)
@@ -358,7 +361,7 @@ _memfd_map(const char *memfd_name, size_t file_size, size_t size,
    void *map;
    int fd;
 
-   fd = memfd_create(memfd_name, MFD_CLOEXEC);
+   fd = memfd_create(memfd_name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
    if (fd < 0)
      {
         ERR("memfd_create: %s", strerror(errno));
@@ -367,6 +370,12 @@ _memfd_map(const char *memfd_name, size_t file_size, size_t size,
    if (ftruncate(fd, file_size) < 0)
      {
         ERR("ftruncate: %s", strerror(errno));
+        close(fd);
+        return NULL;
+     }
+   if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) < 0)
+     {
+        ERR("F_ADD_SEALS: %s", strerror(errno));
         close(fd);
         return NULL;
      }
@@ -4258,6 +4267,46 @@ tytest_backlog_store_page_fd_async(void)
 
    assert(backlog_store_raw_fds_get() == 0);
    assert(_test_fd_count() == fds);
+   ecore_shutdown();
+#endif
+   return 0;
+}
+
+#if defined(__linux__)
+static void
+_test_fd_sealed_check(int fd, size_t page_size)
+{
+   const int wanted = F_SEAL_SHRINK | F_SEAL_GROW;
+
+   assert(fd >= 0);
+   assert((fcntl(fd, F_GET_SEALS) & wanted) == wanted);
+   assert(ftruncate(fd, page_size - 4096) < 0 && errno == EPERM);
+   assert(ftruncate(fd, page_size + 4096) < 0 && errno == EPERM);
+}
+#endif
+
+/* Test: the memfds of a MEMFD store cannot be shrunk or grown by a peer
+ * holding them, whether they are raw pages, exports, or pages rebuilt on
+ * a thread, as a truncated memfd makes the mapping of the others SIGBUS. */
+int
+tytest_backlog_store_sealed(void)
+{
+#if defined(__linux__)
+   Test_Fd_Async got = { 0, 0, -1 };
+   BacklogStore *bs;
+   size_t page_size;
+
+   ecore_init();
+   bs = _test_fd_async_store_new(BACKLOG_STORE_MEMFD, _TEST_SCROLLBACK);
+   page_size = bs->geo.page_size;
+   _test_fd_sealed_check(backlog_store_page_fd(bs, 2), page_size);
+   _test_fd_sealed_check(backlog_store_page_fd(bs, 0), page_size);
+   assert(backlog_store_page_fd_async(bs, 1, _test_fd_async_done, &got));
+   _test_rebuilds_wait();
+   assert(got.calls == 1);
+   _test_fd_sealed_check(got.fd, page_size);
+   close(got.fd);
+   backlog_store_free(bs);
    ecore_shutdown();
 #endif
    return 0;
