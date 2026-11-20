@@ -27,6 +27,7 @@
 
 #define RUNTIME_DIR_TEMPLATE "/tmp/tytest-tymux-XXXXXX"
 static char _runtime_dir[] = RUNTIME_DIR_TEMPLATE;
+static char _page_queue_log[sizeof(_runtime_dir) + sizeof("/page-queue.log")];
 static Config *_config = NULL;
 
 static double
@@ -100,6 +101,9 @@ _environment_setup(void)
    setenv("SHELL", "/bin/sh", 1);
    setenv("PS1", "$ ", 1);
    setenv("TERM", "xterm-256color", 1);
+   snprintf(_page_queue_log, sizeof(_page_queue_log), "%s/page-queue.log",
+            _runtime_dir);
+   setenv("TYMUXD_PAGE_QUEUE_LOG", _page_queue_log, 1);
    _rc_file_write();
 }
 
@@ -849,6 +853,38 @@ _never_done(void *data EINA_UNUSED)
    "T=$(printf '%04000d' 0); for i in $(seq 1 " #COUNT "); do " \
    "printf '\\033]0;%s\\007' \"$T\"; done\n"
 
+#define PAGE_QUEUED_BEHIND_MIN (64 * 1024)
+#define FLOOD_SECONDS_MAX 15.0
+
+/* The most output a PAGE reply waited behind in the daemon's queue, as the
+ * daemon logged it, or -1 if it logged nothing. */
+static long
+_page_queue_log_max(void)
+{
+   FILE *f = fopen(_page_queue_log, "r");
+   long ahead, max = -1;
+
+   if (!f)
+     return -1;
+   while (fscanf(f, "page queued behind %ld\n", &ahead) == 1)
+     if (ahead > max)
+       max = ahead;
+   fclose(f);
+   return max;
+}
+
+static void
+_page_queue_log_check(long ahead)
+{
+   if (ahead < 0)
+     fprintf(stderr, "no page queue log '%s': is tymuxd older than the "
+             "tests, without TYMUXD_PAGE_QUEUE_LOG?\n", _page_queue_log);
+   else if (ahead < PAGE_QUEUED_BEHIND_MIN)
+     fprintf(stderr, "the page reply queued behind only %ld bytes, "
+             "%d wanted\n", ahead, PAGE_QUEUED_BEHIND_MIN);
+   assert(ahead >= PAGE_QUEUED_BEHIND_MIN);
+}
+
 /* A client that does not read while a flood goes by has a full socket and
  * a growing queue in the daemon: a page it asks for then must wait in that
  * queue, with its memfd, and still arrive when the client reads again. */
@@ -867,6 +903,7 @@ _live_pages_busy_body(void)
    struct stat st;
    uint8_t mode = TSRV_ATTACH_READONLY;
    size_t after_page = 0;
+   double end;
 
    assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
    termtymux_resize(ts, 80, SCREEN_ROWS);
@@ -879,18 +916,30 @@ _live_pages_busy_body(void)
    assert(termsrv_recv_attached(fd, &shm_fd, &attached) == 0);
    close(shm_fd);
 
+   unlink(_page_queue_log);
    /* fd is not read from now on, until the flood is over */
    assert(tytest_tymux_type(ts, ty, "seq 1 4000\n"));
-   assert(tytest_tymux_type(ts, ty, TITLE_FLOOD(100)));
-   tytest_tymux_wait(_never_done, NULL, 3.0);
+   /* flood, then ask, until the daemon says the reply queued: how much the
+    * kernel takes of the flood depends on the host socket buffers. A round
+    * adds less than the daemon queue limit, 1 MiB, and the whole loop is
+    * bounded to stay well within the alarm of the test. */
    req.page_id = attached.first_page_id;
-   assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req,
-                           sizeof(req)) == 0);
+   end = _now() + FLOOD_SECONDS_MAX;
+   do
+     {
+        assert(tytest_tymux_type(ts, ty, TITLE_FLOOD(150)));
+        tytest_tymux_wait(_never_done, NULL, 0.3);
+        assert(termsrv_msg_send(fd, TSRV_MSG_BACKLOG_PAGE_REQ, &req,
+                                sizeof(req)) == 0);
+        tytest_tymux_wait(_never_done, NULL, 0.3);
+     }
+   while (_page_queue_log_max() < PAGE_QUEUED_BEHIND_MIN && _now() < end);
    /* more messages, which queue behind the page in the daemon: more than
     * the 4096 bytes a read takes, so that a read that picks up the page
     * memfd ends well after the page message */
    assert(tytest_tymux_type(ts, ty, TITLE_FLOOD(10)));
-   tytest_tymux_wait(_never_done, NULL, 3.0);
+   tytest_tymux_wait(_never_done, NULL, 1.0);
+   _page_queue_log_check(_page_queue_log_max());
 
    for (;;)
      {
@@ -903,8 +952,12 @@ _live_pages_busy_body(void)
         free(payload);
         if (type == TSRV_MSG_BACKLOG_PAGE)
           {
-             assert(page_fd < 0 && msg_fd >= 0);
-             page_fd = msg_fd;
+             /* one reply per round that asked */
+             assert(msg_fd >= 0);
+             if (page_fd < 0)
+               page_fd = msg_fd;
+             else
+               close(msg_fd);
              continue;
           }
         /* no other message has a memfd */

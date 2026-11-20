@@ -54,3 +54,11 @@ The shot engine can only be chosen through `ELM_ENGINE`. `ELM_DISPLAY`
 names a display system (`x11`, `wl`, `fb`, `buffer`) rather than a
 renderer; `ELM_DISPLAY=buffer` renders off-screen but writes no image.
 Elementary ignores `ECORE_EVAS_ENGINE`.
+
+# Page reply queue log
+
+If `TYMUXD_PAGE_QUEUE_LOG` names a file, tymuxd appends a line `page queued
+behind N` to it for each PAGE reply it queues, N being the bytes of output
+already waiting for that client. It exists only for the live tests, which
+use it to check that a reply really waits in the queue. Do not set it
+otherwise.

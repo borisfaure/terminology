@@ -553,6 +553,37 @@ _client_page_hold(Client *client, uint32_t page_id)
 
 static void _client_page_release(Client *client, uint32_t page_id);
 
+/* If TYMUXD_PAGE_QUEUE_LOG names a file, append to it how many bytes of
+ * output a PAGE reply waits behind. The daemon has no stderr to log to, and
+ * the live tests have to see that a reply really queued, which no client
+ * can tell from the bytes it receives: the socket buffer holds some of
+ * them too. */
+static void
+_client_page_queue_log(size_t bytes_ahead)
+{
+   static const char *path;
+   static Eina_Bool looked_up;
+   char line[48];
+   int fd, len;
+
+   if (!looked_up)
+     {
+        path = getenv("TYMUXD_PAGE_QUEUE_LOG");
+        looked_up = EINA_TRUE;
+     }
+
+   if (!path)
+     return;
+   fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+   if (fd < 0)
+     return;
+   len = snprintf(line, sizeof(line), "page queued behind %zu\n",
+                  bytes_ahead);
+   if (write(fd, line, len) < 0)
+     WRN("could not write '%s': %s", path, strerror(errno));
+   close(fd);
+}
+
 /* Queue the reply in the output, ahead of what comes later, with a duplicate
  * of the page memfd that _client_flush() passes along with it, so that a
 /* Queue the reply in the output, ahead of what comes later, with a duplicate
@@ -592,6 +623,7 @@ _client_page_fd_send(Client *client, const TermSrvMsgBacklogPageId *reply,
     * queued may be gone when that returns */
    queued->offset = eina_binbuf_length_get(client->out);
    queued->length = length;
+   _client_page_queue_log(queued->offset);
    client->queued_fds = eina_list_append(client->queued_fds, queued);
    if (!_client_send(client, TSRV_MSG_BACKLOG_PAGE, reply, sizeof(*reply)))
      {
