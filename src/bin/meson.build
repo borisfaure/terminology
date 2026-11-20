@@ -62,6 +62,8 @@ terminology_sources = ['private.h',
                        'backlog.c', 'backlog.h',
                        'backlog_store.c', 'backlog_store.h',
                        'backlog_compress.c', 'backlog_compress.h',
+                       'backlog_view.c', 'backlog_view.h',
+                       'backlog_window.h',
                        'md5.c', 'md5.h',
                        'utils.c', 'utils.h',
                        'utf8.c', 'utf8.h',
@@ -76,8 +78,7 @@ terminology_sources = ['private.h',
 
 if host_os == 'linux'
   terminology_sources += ['termsrv.c', 'termsrv.h',
-                          'termtymux.c', 'termtymux.h',
-                          'backlog_window.h']
+                          'termtymux.c', 'termtymux.h']
 endif
 
 tybg_sources = ['tycommon.c', 'tycommon.h', 'tybg.c']
@@ -117,6 +118,7 @@ tytest_sources = [color_names,
                   'backlog.c', 'backlog.h',
                   'backlog_store.c', 'backlog_store.h',
                   'backlog_compress.c', 'backlog_compress.h',
+                  'backlog_view.c', 'backlog_view.h',
                   'termptyops.c', 'termptyops.h',
                   'termptydbl.c', 'termptydbl.h',
                   'termptynotify.c', 'termptynotify.h',

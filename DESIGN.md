@@ -4,6 +4,7 @@ A simple documentation to navigate through the C files:
 * `src/bin/backlog.c`: backlog handling
 * `src/bin/backlog_compress.c`: compresses backlog pages with zlib through Emile
 * `src/bin/backlog_store.c`: scrollback pages that compress when idle, in anonymous memory, or in memfds `tymuxd` clients map
+* `src/bin/backlog_view.c`: the scrollback of a terminal over the pages of a backlog store, keeping only the pages around the viewport mapped
 * `src/bin/col.c` is about the colors handled by the terminal
 * `src/bin/config.c`: how the configuration is saved/loaded/updated
 * `src/bin/controls.c`: the widget when a right-click is done on a terminal

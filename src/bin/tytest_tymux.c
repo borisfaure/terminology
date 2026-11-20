@@ -284,10 +284,10 @@ _page_mapped_done(void *data)
    Page_Wait *wait = data;
    TermTymux *ts = wait->ts;
 
-   if (!ts->pages_count || wait->page_id < ts->pages[0].id ||
-       wait->page_id - ts->pages[0].id >= ts->pages_count)
+   if (!ts->view->pages_count || wait->page_id < ts->view->pages[0].id ||
+       wait->page_id - ts->view->pages[0].id >= ts->view->pages_count)
      return EINA_TRUE;
-   return ts->pages[wait->page_id - ts->pages[0].id].mapped != NULL;
+   return ts->view->pages[wait->page_id - ts->view->pages[0].id].mapped != NULL;
 }
 
 /* Scrolls the client of ty, as termio would, until the page that holds
@@ -300,13 +300,13 @@ _backlog_entry_show(Termpty *ty, int backlog_y)
    uint32_t newer = 0;
    int i, y, scroll = 0;
 
-   if (!ts || !ts->pages_count) return;
-   for (i = (int)ts->pages_count - 1; i >= 0; i--)
+   if (!ts || !ts->view->pages_count) return;
+   for (i = (int)ts->view->pages_count - 1; i >= 0; i--)
      {
-        newer += ts->pages[i].pushed;
+        newer += ts->view->pages[i].pushed;
         if ((uint32_t)backlog_y <= newer) break;
      }
-   if (i < 0 || ts->pages[i].mapped) return;
+   if (i < 0 || ts->view->pages[i].mapped) return;
    for (y = 1; y <= backlog_y; y++)
      {
         unsigned int w = _backlog_row(ty, y)->w;
@@ -316,7 +316,7 @@ _backlog_entry_show(Termpty *ty, int backlog_y)
    termpty_backscroll_adjust(ty, &scroll);
    termtymux_viewport_set(ts, scroll);
    wait.ts = ts;
-   wait.page_id = ts->pages[i].id;
+   wait.page_id = ts->view->pages[i].id;
    tytest_tymux_wait(_page_mapped_done, &wait, 5.0);
 }
 
@@ -957,15 +957,15 @@ static Eina_Bool
 _window_bottom_done(void *data)
 {
    TermTymux *ts = data;
-   unsigned int i, head = ts->pages_count - 1;
+   unsigned int i, head = ts->view->pages_count - 1;
 
    for (i = 0; i < head; i++)
      {
-        if (ts->pages[i].mapped &&
+        if (ts->view->pages[i].mapped &&
             i + BACKLOG_KEEP_BEHIND + BACKLOG_RELEASE_HYSTERESIS - 1 < head)
           return EINA_FALSE;
      }
-   return ts->pages[head].mapped != NULL;
+   return ts->view->pages[head].mapped != NULL;
 }
 
 static Eina_Bool
@@ -973,7 +973,7 @@ _head_mapped_done(void *data)
 {
    TermTymux *ts = data;
 
-   return ts->pages_count && ts->pages[ts->pages_count - 1].mapped;
+   return ts->view->pages_count && ts->view->pages[ts->view->pages_count - 1].mapped;
 }
 
 typedef struct
@@ -1005,9 +1005,9 @@ _client_pages_mapped(const TermTymux *ts)
    unsigned int i;
    int count = 0;
 
-   for (i = 0; i < ts->pages_count; i++)
+   for (i = 0; i < ts->view->pages_count; i++)
      {
-        if (ts->pages[i].mapped) count++;
+        if (ts->view->pages[i].mapped) count++;
      }
    return count;
 }
@@ -1098,12 +1098,12 @@ _live_window_body(void)
    assert(tytest_tymux_wait(_window_marker_done, ty, 30.0));
 
    /* 20000 lines went past a scrollback of 10000 */
-   assert(ts->pages[0].id > 0);
+   assert(ts->view->pages[0].id > 0);
    termtymux_viewport_set(ts, termpty_backlog_length(ty));
    assert(tytest_tymux_wait(_window_oldest_done, ty, 10.0));
    oldest = _backlog_number(ty, _backlog_entries(ty));
    assert(_daemon_oldest_number(&first_page_id) == oldest);
-   assert(ts->pages[0].id == first_page_id);
+   assert(ts->view->pages[0].id == first_page_id);
 
    termtymux_viewport_set(ts, 0);
    assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
@@ -1163,14 +1163,14 @@ _live_compress_body(void)
    assert(tytest_tymux_wait(_window_marker_done, ty, 30.0));
    /* more pages than the window and the release hysteresis keep, so that
     * some must have been let go of once the window settled at the bottom */
-   assert(ts->pages_count >
+   assert(ts->view->pages_count >
           BACKLOG_KEEP_BEHIND + BACKLOG_RELEASE_HYSTERESIS);
    termtymux_viewport_set(ts, 0);
    assert(tytest_tymux_wait(_window_bottom_done, ts, 10.0));
 
    wait.ts = ts;
    assert(tytest_tymux_wait(_compress_memfds_done, &wait, 30.0));
-   assert(_client_pages_mapped(ts) < (int)ts->pages_count);
+   assert(_client_pages_mapped(ts) < (int)ts->view->pages_count);
 
    termtymux_viewport_set(ts, termpty_backlog_length(ty));
    assert(_backlog_run_padded(ty, SEQ_CHECKED, COMPRESS_PAD) == SEQ_CHECKED);
