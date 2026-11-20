@@ -170,6 +170,7 @@ struct tag_BacklogStore
    uint32_t            first_id;
    BacklogStoreGeometry geo;
    uint32_t            head_cells;
+   Eina_Bool           last_append_failed; /* the row after it starts an entry */
    uint64_t            total_entries;
    Eina_List          *jobs;
    Eina_List          *rebuilds;
@@ -480,6 +481,22 @@ _page_compressed_set(BacklogStorePage *page, Eina_Binbuf *blob)
    return EINA_TRUE;
 }
 
+#if defined(BINARY_TYTEST)
+static Eina_Bool _test_fail_page, _test_fail_refs;
+
+void
+backlog_store_test_fail_next_page(void)
+{
+   _test_fail_page = EINA_TRUE;
+}
+
+void
+backlog_store_test_fail_next_refs(void)
+{
+   _test_fail_refs = EINA_TRUE;
+}
+#endif
+
 /* The index of id in refs, or where it would go. */
 static uint32_t
 _refs_find(const BacklogStoreRefs *refs, uint16_t id)
@@ -508,6 +525,13 @@ _refs_add(BacklogStoreRefs *refs, uint16_t id, uint32_t count)
         refs->refs[idx].count += count;
         return EINA_TRUE;
      }
+#if defined(BINARY_TYTEST)
+   if (_test_fail_refs)
+     {
+        _test_fail_refs = EINA_FALSE;
+        return EINA_FALSE;
+     }
+#endif
    if (refs->count == refs->alloc)
      {
         uint32_t alloc = refs->alloc ? refs->alloc * 2 : 4;
@@ -725,6 +749,13 @@ _page_add(BacklogStore *bs)
      }
    else
      {
+#if defined(BINARY_TYTEST)
+        if (_test_fail_page)
+          {
+             _test_fail_page = EINA_FALSE;
+             return NULL;
+          }
+#endif
         page = _page_new(bs, page_id);
         if (!page)
           return NULL;
@@ -882,7 +913,9 @@ backlog_store_free(BacklogStore *bs)
 
 /* Clients follow the head through its atomics without a lock: the cells
  * are written before the width that covers them is published, and a new
- * entry's offset and width before num_entries counts it. */
+ * entry's offset and width before num_entries counts it. A row that fails
+ * is lost, so the one after it cannot continue the entry before it: it
+ * starts a new one. */
 Eina_Bool
 backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
                      BacklogStoreJoin join, Eina_Bool refs,
@@ -896,6 +929,8 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
    EINA_SAFETY_ON_NULL_RETURN_VAL(bs, EINA_FALSE);
    EINA_SAFETY_ON_TRUE_RETURN_VAL(w < 0 || (w > 0 && !cells), EINA_FALSE);
    first_id = bs->first_id;
+   if (bs->last_append_failed)
+     join = BACKLOG_STORE_NEW;
 
    if (bs->count)
      {
@@ -919,7 +954,7 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         if (add > 0)
           {
              if (refs && !_page_refs_add(head_page, cells, add))
-               return EINA_FALSE;
+               goto failed;
              memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
                     cells, add * sizeof(Termcell));
              atomic_store_explicit(&_page_entry_w(bs, head)[n - 1],
@@ -935,14 +970,14 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
           {
              head = _page_add(bs);
              if (!head)
-               return EINA_FALSE;
+               goto failed;
              head_page = &bs->pages[bs->count - 1];
              n = 0;
              added = EINA_TRUE;
           }
         add = MIN((size_t)w, TERMSRV_BACKLOG_ENTRY_MAX_CELLS);
         if (refs && !_page_refs_add(head_page, cells, add))
-          return EINA_FALSE;
+          goto failed;
         if (add > 0)
           memcpy(_page_cells(head, bs->geo.header_size) + bs->head_cells,
                  cells, add * sizeof(Termcell));
@@ -976,7 +1011,12 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
         saved->added = add;
         saved->pages_changed = added || (first_id != bs->first_id);
      }
+   bs->last_append_failed = EINA_FALSE;
    return EINA_TRUE;
+
+failed:
+   bs->last_append_failed = EINA_TRUE;
+   return EINA_FALSE;
 }
 
 void
@@ -1791,6 +1831,7 @@ backlog_store_pop(BacklogStore *bs)
    head->widths[n] = 0;
    head->entries = n;
    bs->total_entries--;
+   bs->last_append_failed = EINA_FALSE;
    return EINA_TRUE;
 }
 
@@ -4467,6 +4508,141 @@ tytest_backlog_store_termpty(void)
    backlog_store_free(bs);
 #endif
    ecore_shutdown();
+   return 0;
+}
+
+/* Test: a row the store could not take ends the entry it would have
+ * continued: the next row starts a new one, however it was asked to join,
+ * and the rows after it join again. */
+static void
+_test_append_fail(BacklogStoreBacking backing)
+{
+   Termcell row[TEST_ROW_W], *cells;
+   BacklogStore *bs;
+   uint32_t w, page_id = 0;
+   int mode;
+
+   for (mode = BACKLOG_STORE_EXTEND; mode <= BACKLOG_STORE_EXTEND_WRAPPED;
+        mode++)
+     {
+        bs = _test_store_new(backing, 4 * _TEST_ENTRIES);
+        _test_pages_fill(bs, 0, _TEST_ENTRIES);
+        assert(backlog_store_count(bs) == 1);
+
+        /* the page is full: the next entry needs a page, which fails */
+        _test_row_fill(row, TEST_ROW_W, 'A');
+        backlog_store_test_fail_next_page();
+        assert(!backlog_store_append(bs, row, TEST_ROW_W, BACKLOG_STORE_NEW,
+                                     EINA_TRUE, NULL));
+        assert(backlog_store_count(bs) == 1);
+
+        /* the entry before it wraps onto the row that was lost, not onto
+         * this one */
+        cells = backlog_store_newest_get(bs, &w, &page_id);
+        cells[w - 1].att.autowrapped = 1;
+        row[2].att.autowrapped = 1;
+        assert(backlog_store_append(bs, row, 3, mode, EINA_TRUE, NULL));
+        assert(backlog_store_count(bs) == 2);
+        assert(bs->pages[0].widths[_TEST_ENTRIES - 1] == TEST_ROW_W);
+        cells = backlog_store_newest_get(bs, &w, &page_id);
+        assert(w == 3 && page_id == 1 && cells[0].codepoint == 'A');
+        assert(bs->total_entries == _TEST_ENTRIES + 1);
+
+        /* only that one row: the next joins as asked */
+        assert(backlog_store_append(bs, row, 2, mode, EINA_TRUE, NULL));
+        cells = backlog_store_newest_get(bs, &w, &page_id);
+        assert(w == 5 && bs->total_entries == _TEST_ENTRIES + 1);
+        backlog_store_free(bs);
+     }
+
+   /* a pop forgets it: the entry that is the newest then is the one the
+    * caller chose to continue */
+   bs = _test_store_new(backing, 4 * _TEST_ENTRIES);
+   _test_pages_fill(bs, 0, _TEST_ENTRIES);
+   _test_row_fill(row, TEST_ROW_W, 'A');
+   backlog_store_test_fail_next_page();
+   assert(!backlog_store_append(bs, row, TEST_ROW_W, BACKLOG_STORE_NEW,
+                                EINA_TRUE, NULL));
+   assert(backlog_store_pop(bs));
+   assert(backlog_store_append(bs, row, 3, BACKLOG_STORE_EXTEND, EINA_TRUE,
+                               NULL));
+   cells = backlog_store_newest_get(bs, &w, &page_id);
+   assert(w == TEST_ROW_W + 3 && bs->total_entries == _TEST_ENTRIES - 1);
+   backlog_store_free(bs);
+
+   /* a pop that finds nothing to take changes nothing */
+   bs = _test_store_new(backing, 4 * _TEST_ENTRIES);
+   backlog_store_test_fail_next_page();
+   assert(!backlog_store_append(bs, row, TEST_ROW_W, BACKLOG_STORE_NEW,
+                                EINA_TRUE, NULL));
+   assert(!backlog_store_pop(bs));
+   assert(backlog_store_append(bs, row, 2, BACKLOG_STORE_NEW, EINA_TRUE,
+                               NULL));
+   assert(backlog_store_append(bs, row, 2, BACKLOG_STORE_EXTEND, EINA_TRUE,
+                               NULL));
+   assert(bs->total_entries == 1);
+   backlog_store_free(bs);
+}
+
+static void
+_test_append_links_row(Termcell *row, uint16_t first, uint16_t second)
+{
+   memset(row, 0, 4 * sizeof(*row));
+   row[0].codepoint = 'a';
+   row[0].att.link_id = 3;
+   row[1].codepoint = 'b';
+   row[1].att.link_id = first;
+   row[2].codepoint = 'c';
+   row[2].att.link_id = second;
+   row[3].codepoint = 'd';
+}
+
+/* Test: a row whose links the store could not count is lost whole, along
+ * with the links it had counted, and ends the entry it would have
+ * continued. */
+static void
+_test_append_fail_links(BacklogStoreBacking backing)
+{
+   Test_Links links = { { 0 }, 0, 0 };
+   BacklogStore *bs = _test_links_store_new(backing, 4 * _TEST_ENTRIES,
+                                            &links);
+   Termcell row[4];
+   uint32_t w, page_id;
+
+   _test_append_links_row(row, 5, 5);
+   assert(backlog_store_append(bs, row, 4, BACKLOG_STORE_NEW, EINA_TRUE,
+                               NULL));
+
+   /* in the entry that grows: 3 is counted, then 7 fails */
+   _test_append_links_row(row, 7, 7);
+   backlog_store_test_fail_next_refs();
+   assert(!backlog_store_append(bs, row, 4, BACKLOG_STORE_EXTEND, EINA_TRUE,
+                                NULL));
+   assert(backlog_store_append(bs, row, 4, BACKLOG_STORE_EXTEND, EINA_TRUE,
+                               NULL));
+   assert(backlog_store_newest_get(bs, &w, &page_id) && w == 4);
+   assert(bs->total_entries == 2);
+
+   /* in a new one */
+   _test_append_links_row(row, 9, 9);
+   backlog_store_test_fail_next_refs();
+   assert(!backlog_store_append(bs, row, 4, BACKLOG_STORE_NEW, EINA_TRUE,
+                                NULL));
+   assert(backlog_store_append(bs, row, 4, BACKLOG_STORE_EXTEND, EINA_TRUE,
+                               NULL));
+   assert(backlog_store_newest_get(bs, &w, &page_id) && w == 4);
+   assert(bs->total_entries == 3);
+
+   backlog_store_free(bs);
+   assert(links.total[3] == 3 && links.total[5] == 2 &&
+          links.total[7] == 2 && links.total[9] == 2);
+}
+
+int
+tytest_backlog_store_append_fail(void)
+{
+   _test_backings_run(_test_append_fail);
+   _test_backings_run(_test_append_fail_links);
    return 0;
 }
 #endif

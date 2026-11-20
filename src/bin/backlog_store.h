@@ -71,6 +71,13 @@ Eina_Bool backlog_store_append(BacklogStore *bs, const Termcell *cells,
                                ssize_t w, BacklogStoreJoin join,
                                Eina_Bool refs, BacklogStoreSaved *saved);
 
+#if defined(BINARY_TYTEST)
+/* Make the next page creation, or the next link or block id new to its
+ * page, fail, once. */
+void backlog_store_test_fail_next_page(void);
+void backlog_store_test_fail_next_refs(void);
+#endif
+
 /* The geometry the store keeps its pages in. */
 const BacklogStoreGeometry *backlog_store_geometry(const BacklogStore *bs);
 

@@ -5689,6 +5689,94 @@ tytest_backlog_long_wrap(void)
    return 0;
 }
 
+#if defined(BINARY_TYTEST)
+/* Test: a row the store refuses is lost without a trace in the ring or
+ * the beacon, and the rows after it are saved as before, starting a new
+ * entry. */
+int
+tytest_backlog_append_fail(void)
+{
+   Termpty ty_storage, *ty = &ty_storage;
+   Term_Link *link;
+   Termcell cells[10];
+   uint32_t entries_per_page;
+   int j, length;
+   uint32_t i;
+
+   _ty_test_init(ty, 10, 5);
+   termpty_backlog_size_set(ty, 200);
+   entries_per_page = backlog_store_geometry(ty->backlog_store)->
+      entries_per_page;
+
+   memset(cells, 0, sizeof(cells));
+   for (j = 0; j < 10; j++)
+     cells[j].codepoint = 'a';
+   for (i = 0; i < entries_per_page; i++)
+     termpty_text_save_top(ty, cells, 10);
+   assert(backlog_store_count(ty->backlog_store) == 1);
+   termpty_backlog_follow(ty);
+   length = termpty_backlog_length(ty);
+
+   /* the next row needs a page, which fails: it is lost, and the ring
+    * and the beacon do not know it */
+   cells[9].att.autowrapped = 1;
+   backlog_store_test_fail_next_page();
+   termpty_text_save_top(ty, cells, 10);
+   cells[9].att.autowrapped = 0;
+   assert(backlog_store_count(ty->backlog_store) == 1);
+   termpty_backlog_follow(ty);
+   assert(termpty_backlog_length(ty) == length);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 10);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'a');
+
+   /* the rows after it are saved as before */
+   for (j = 0; j < 10; j++)
+     cells[j].codepoint = 'z';
+   termpty_text_save_top(ty, cells, 10);
+   termpty_backlog_follow(ty);
+   assert(termpty_backlog_length(ty) == length + 1);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 10);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'z');
+   assert(BACKLOG_ROW_GET(ty, 2)->w == 10);
+   assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'a');
+
+   /* a row whose link cannot be counted is lost too, and the row after it
+    * does not continue the wrapped entry before it */
+   link = term_link_new(ty);
+   assert(link && ty->hl.size);
+   for (j = 0; j < 10; j++)
+     cells[j].codepoint = 'E';
+   cells[9].att.autowrapped = 1;
+   termpty_text_save_top(ty, cells, 10);
+   for (j = 0; j < 10; j++)
+     {
+        cells[j].codepoint = 'L';
+        cells[j].att.link_id = link - ty->hl.links;
+     }
+   backlog_store_test_fail_next_refs();
+   termpty_text_save_top(ty, cells, 10);
+   for (j = 0; j < 10; j++)
+     {
+        cells[j].codepoint = 'y';
+        cells[j].att.link_id = 0;
+     }
+   cells[9].att.autowrapped = 0;
+   termpty_text_save_top(ty, cells, 10);
+   termpty_backlog_follow(ty);
+   assert(termpty_backlog_length(ty) == length + 3);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 10);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'y');
+   assert(BACKLOG_ROW_GET(ty, 2)->w == 10);
+   assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'E');
+
+   term_link_free(ty, link);
+   term_link_table_drop_if_empty(ty);
+   _ty_test_shutdown(ty);
+   return 0;
+}
+
+#endif
+
 /* Test: termpty_write() calls the hook when one is set, instead of
  * queuing the data for the real pty fd, and falls through to the real
  * pty write buffer once the hook is cleared. */
