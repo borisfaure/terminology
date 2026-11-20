@@ -1125,8 +1125,6 @@ termpty_text_save_top(Termpty *ty, Termcell *cells, ssize_t w_max)
      return;
    assert(ty->back);
 
-   termpty_backlog_lock();
-
    w = termpty_line_length(cells, w_max);
    if (w > 1)
      _mark_autowrapped(cells, w - 1);
@@ -1155,7 +1153,6 @@ add_new_ts:
    ty->backpos++;
    if (ty->backpos >= ty->backsize)
      ty->backpos = 0;
-   termpty_backlog_unlock();
 
    ty->backlog_beacon.screen_y++;
    ty->backlog_beacon.backlog_y++;
@@ -1563,8 +1560,6 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
    if (ty->sync_output.active)
      termpty_sync_output_reset(ty);
 
-   termpty_backlog_lock();
-
    if (ty->altbuf)
      {
         termpty_screen_swap(ty);
@@ -1703,15 +1698,12 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
 
    _pty_size(ty);
 
-   termpty_backlog_unlock();
-
    ty->backlog_beacon.backlog_y = 0;
    ty->backlog_beacon.screen_y = 0;
 
    return;
 
 bad:
-   termpty_backlog_unlock();
    free(new_screen);
 }
 

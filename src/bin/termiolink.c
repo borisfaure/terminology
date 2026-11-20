@@ -469,8 +469,6 @@ termio_link_find(const Evas_Object *obj, int cx, int cy,
 
    sc = termio_scroll_get(obj);
 
-   termpty_backlog_lock();
-
    y1 -= sc;
    y2 -= sc;
 
@@ -678,7 +676,6 @@ out:
           }
      }
 end:
-   termpty_backlog_unlock();
    ty_sb_free(&sb);
    return s;
 }
@@ -1429,8 +1426,6 @@ termio_color_find(const Evas_Object *obj, int cx, int cy,
 
    sc = termio_scroll_get(obj);
 
-   termpty_backlog_lock();
-
    y1 -= sc;
    y2 -= sc;
 
@@ -1524,7 +1519,6 @@ termio_color_find(const Evas_Object *obj, int cx, int cy,
    found = EINA_TRUE;
 
 end:
-   termpty_backlog_unlock();
    ty_sb_free(&sb);
    if (found)
      {

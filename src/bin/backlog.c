@@ -35,17 +35,13 @@ termpty_backlog_memory_get(void)
 void
 termpty_save_register(Termpty *ty)
 {
-   termpty_backlog_lock();
    ptys = eina_list_append(ptys, ty);
-   termpty_backlog_unlock();
 }
 
 void
 termpty_save_unregister(Termpty *ty)
 {
-   termpty_backlog_lock();
    ptys = eina_list_remove(ptys, ty);
-   termpty_backlog_unlock();
 }
 
 Termsave *
@@ -142,16 +138,6 @@ termpty_save_free(Termpty *ty, Termsave *ts)
 }
 
 void
-termpty_backlog_lock(void)
-{
-}
-
-void
-termpty_backlog_unlock(void)
-{
-}
-
-void
 termpty_backlog_free(Termpty *ty)
 {
    size_t i;
@@ -174,13 +160,11 @@ termpty_clear_backlog(Termpty *ty)
    ty->backlog_beacon.screen_y = 0;
    ty->backlog_beacon.backlog_y = 0;
 
-   termpty_backlog_lock();
    termpty_backlog_free(ty);
    ty->backpos = 0;
    backsize = ty->backsize;
    ty->backsize = 0;
    termpty_backlog_size_set(ty, backsize);
-   termpty_backlog_unlock();
 }
 
 ssize_t
@@ -220,8 +204,6 @@ termpty_backlog_size_set(Termpty *ty, size_t size)
    if (ty->backsize == size)
      return;
 
-   termpty_backlog_lock();
-
    if (size == 0)
      {
         termpty_backlog_free(ty);
@@ -255,6 +237,4 @@ end:
    /* Reset beacon */
    ty->backlog_beacon.screen_y = 0;
    ty->backlog_beacon.backlog_y = 0;
-
-   termpty_backlog_unlock();
 }

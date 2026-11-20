@@ -9,9 +9,6 @@ void termpty_save_free(Termpty *ty, Termsave *ts);
 Termsave *termpty_save_expand(Termpty *ty, Termsave *ts,
                               Termcell *cells, size_t delta);
 
-void       termpty_backlog_lock(void);
-void       termpty_backlog_unlock(void);
-
 void
 termpty_clear_backlog(Termpty *ty);
 void

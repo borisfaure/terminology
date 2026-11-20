@@ -38,7 +38,6 @@ termio_selection_get(Termio *sd,
        ty_sb_spaces_rtrim(sb);        \
 } while (0)
 
-   termpty_backlog_lock();
    for (y = c1y; y <= c2y; y++)
      {
         const Termcell *cells;
@@ -221,7 +220,6 @@ termio_selection_get(Termio *sd,
                }
           }
      }
-   termpty_backlog_unlock();
 
    RTRIM();
 
@@ -271,11 +269,10 @@ _sel_codepoints_get(const Termio *sd,
 #define TRY(ACTION) do {               \
      if (EINA_UNLIKELY(ACTION < 0))    \
        {                               \
-          goto err;                    \
+          return;                      \
        }                               \
 } while (0)
 
-   termpty_backlog_lock();
    for (y = c1y; y <= c2y; y++)
      {
         const Termcell *cells;
@@ -325,8 +322,6 @@ _sel_codepoints_get(const Termio *sd,
                }
           }
      }
-err:
-   termpty_backlog_unlock();
 }
 
 static void
@@ -468,8 +463,6 @@ _sel_line(Termio *sd, int cy)
    ssize_t w = 0;
    const Termcell *cells;
 
-   termpty_backlog_lock();
-
    termio_sel_set(sd, EINA_TRUE);
    sd->pty->selection.makesel = EINA_FALSE;
 
@@ -514,8 +507,6 @@ _sel_line(Termio *sd, int cy)
 
    sd->pty->selection.by_line = EINA_TRUE;
    sd->pty->selection.is_top_to_bottom = EINA_TRUE;
-
-   termpty_backlog_unlock();
 }
 
 static void
@@ -902,8 +893,6 @@ _sel_word(Termio *sd, int cx, int cy)
    ssize_t w = 0;
    Eina_Bool done = EINA_FALSE;
 
-   termpty_backlog_lock();
-
    termio_sel_set(sd, EINA_TRUE);
    sd->pty->selection.makesel = EINA_TRUE;
    sd->pty->selection.orig.x = cx;
@@ -1029,8 +1018,6 @@ _sel_word(Termio *sd, int cx, int cy)
    sd->pty->selection.is_top_to_bottom = EINA_TRUE;
 
    _trim_sel_word(sd);
-
-   termpty_backlog_unlock();
 }
 
 static void
@@ -1312,8 +1299,6 @@ _selection_newline_extend_fix(Termio *sd)
    if ((sd->top_left) || (sd->bottom_right) || (sd->pty->selection.is_box))
      return;
 
-   termpty_backlog_lock();
-
    start_x = sd->pty->selection.start.x;
    start_y = sd->pty->selection.start.y;
    end_x   = sd->pty->selection.end.x;
@@ -1356,8 +1341,6 @@ _selection_newline_extend_fix(Termio *sd)
    sd->pty->selection.start.y = start_y;
    sd->pty->selection.end.x = end_x;
    sd->pty->selection.end.y = end_y;
-
-   termpty_backlog_unlock();
 }
 
 void
@@ -1380,7 +1363,6 @@ termio_selection_dbl_fix(Termio *sd)
         INT_SWAP(start_x, end_x);
      }
 
-   termpty_backlog_lock();
    cells = termpty_cellrow_get(sd->pty, end_y - sd->scroll, &w);
    if (cells)
      {
@@ -1433,7 +1415,6 @@ termio_selection_dbl_fix(Termio *sd)
                }
           }
      }
-   termpty_backlog_unlock();
 
    if (!sd->pty->selection.is_top_to_bottom)
      {
@@ -2417,7 +2398,6 @@ termio_internal_render(Termio *sd,
      }
 
    inv = sd->pty->termstate.reverse;
-   termpty_backlog_lock();
    termpty_backscroll_adjust(sd->pty, &sd->scroll);
 
    /* Make selection bottom to top */
@@ -2966,7 +2946,6 @@ termio_internal_render(Termio *sd,
         preedit_x = x - sd->cursor.x;
         preedit_y = y - sd->cursor.y;
      }
-   termpty_backlog_unlock();
    *preedit_xp = preedit_x;
    *preedit_yp = preedit_y;
 }

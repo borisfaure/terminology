@@ -2166,7 +2166,6 @@ _hyperlink_mouseover(Termio *sd,
 
    /* Scan the whole screen and display links as needed */
    termio_object_geometry_get(sd, &ox, &oy, &ow, &oh);
-   termpty_backlog_lock();
    termpty_backscroll_adjust(sd->pty, &sd->scroll);
    for (y = 0; y < sd->grid.h; y++)
      {
@@ -2236,7 +2235,6 @@ _hyperlink_mouseover(Termio *sd,
                }
           }
      }
-   termpty_backlog_unlock();
 }
 
 
