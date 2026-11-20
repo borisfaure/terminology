@@ -292,11 +292,13 @@ _handle_read(Termpty *ty, Eina_Bool false_on_empty)
                {
                   ERR("error while reading from tty slave fd: %s", strerror(errno));
                }
-             close(ty->fd);
-             ty->fd = -1;
+             /* ecore cannot take a closed fd off its epoll set: on the
+              * EBADF it rebuilds its whole main loop */
              if (ty->hand_fd)
                ecore_main_fd_handler_del(ty->hand_fd);
              ty->hand_fd = NULL;
+             close(ty->fd);
+             ty->fd = -1;
              return ECORE_CALLBACK_CANCEL;
           }
         if (len <= 0) break;
@@ -4569,6 +4571,61 @@ tytest_block_region_scrolls(void)
           assert(termpty_block_get(ty, id) == NULL);
         tytest_common_shutdown();
      }
+   return 0;
+}
+#endif
+
+#if defined(BINARY_TYTEST)
+#if defined(__linux__)
+static void
+_ty_log_count(const Eina_Log_Domain *d EINA_UNUSED,
+              Eina_Log_Level level EINA_UNUSED,
+              const char *file EINA_UNUSED, const char *fnc EINA_UNUSED,
+              int line EINA_UNUSED, const char *fmt EINA_UNUSED,
+              void *data, va_list args EINA_UNUSED)
+{
+   int *count = data;
+
+   (*count)++;
+}
+#endif
+
+/* A read error on the pty takes its handler off the main loop without
+ * making ecore rebuild the loop, which it logs as a warning. */
+int
+tytest_termpty_read_error(void)
+{
+#if defined(__linux__)
+   Termpty ty;
+   int slave, ecore_level, warnings = 0;
+
+   ecore_init();
+   memset(&ty, 0, sizeof(ty));
+   ty.pid = -1;
+   ty.fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+   assert(ty.fd >= 0);
+   assert(grantpt(ty.fd) == 0);
+   assert(unlockpt(ty.fd) == 0);
+   slave = open(ptsname(ty.fd), O_RDWR | O_NOCTTY | O_CLOEXEC);
+   assert(slave >= 0);
+   /* with no slave left open, Linux fails reads on the master with EIO */
+   close(slave);
+   ty.hand_fd = ecore_main_fd_handler_add(ty.fd, ECORE_FD_READ, _cb_fd, &ty,
+                                          NULL, NULL);
+   assert(ty.hand_fd);
+
+   ecore_level = eina_log_domain_level_get("ecore");
+   eina_log_domain_level_set("ecore", EINA_LOG_LEVEL_WARN);
+   eina_log_print_cb_set(_ty_log_count, &warnings);
+   assert(_handle_read(&ty, EINA_FALSE) == ECORE_CALLBACK_CANCEL);
+   eina_log_print_cb_set(eina_log_print_cb_stderr, NULL);
+   eina_log_domain_level_set("ecore", ecore_level);
+
+   assert(!ty.hand_fd);
+   assert(ty.fd == -1);
+   assert(warnings == 0);
+   ecore_shutdown();
+#endif
    return 0;
 }
 #endif
