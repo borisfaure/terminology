@@ -1507,6 +1507,31 @@ _termpty_line_rewrap(Termpty *ty, Termcell *src_cells, int len,
      }
 }
 
+/* Take or give back the references n cells hold on their hyperlinks. */
+static void
+_cells_links_ref(Termpty *ty, const Termcell *cells, int n, Eina_Bool take)
+{
+   int i, j;
+
+   if (EINA_LIKELY(ty->hl.size == 0))
+     return;
+   for (i = 0; i < n; i = j)
+     {
+        uint16_t link_id = cells[i].att.link_id;
+
+        j = i + 1;
+        while ((j < n) && (j - i < UINT16_MAX) &&
+               (cells[j].att.link_id == link_id))
+          j++;
+        if (!link_id)
+          continue;
+        if (take)
+          term_link_refcount_inc(ty, link_id, j - i);
+        else
+          term_link_refcount_dec(ty, link_id, j - i);
+     }
+}
+
 static void
 _backlog_remove_latest_nolock(Termpty *ty)
 {
@@ -1644,11 +1669,15 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
 
              len+= ts->w;
 
+             /* the entry gives its references back before the rewrap takes
+              * them again: a link only it referenced would be freed */
+             _cells_links_ref(ty, new_cells, len, EINA_TRUE);
              _backlog_remove_latest_nolock(ty);
 
              _termpty_line_rewrap(ty, new_cells, len, &new_si,
                                   old_y == ty->cursor_state.cy);
 
+             _cells_links_ref(ty, new_cells, len, EINA_FALSE);
              free(new_cells);
              old_y = 1;
           }
@@ -4727,6 +4756,44 @@ tytest_links_reset(void)
           link = &ty.hl.links[i];
      }
    assert(link && link->refcount == 1);
+   _ty_test_shutdown(&ty);
+   free(ty.hl.links);
+   return 0;
+}
+#endif
+
+#if defined(BINARY_TYTEST)
+/* A resize that pulls a wrapped line back from the backlog keeps a
+ * hyperlink only that backlog entry referenced: the entry gives its
+ * references back before the rewrap takes them again. */
+int
+tytest_resize_wrapped_link(void)
+{
+   Termpty ty;
+   const Termcell *cells;
+   const Term_Link *link;
+   ssize_t w = 0;
+   uint16_t link_id;
+
+   _ty_test_init(&ty, 10, 3);
+   _ty_feed(&ty, "\033]8;;http://example.com\033\\LLLLLLLLLL"
+            "\033]8;;\033\\abcdefghijklmnopqrstuvw");
+   assert(termpty_backlog_length(&ty) == 1);
+   cells = termpty_cellrow_get(&ty, -1, &w);
+   assert(cells && (w == 10) && cells[9].att.autowrapped);
+   link_id = cells[0].att.link_id;
+   assert(link_id);
+   assert(ty.hl.links[link_id].refcount == 10);
+
+   termpty_resize(&ty, 12, 4);
+   assert(termpty_backlog_length(&ty) == 0);
+   assert(_ty_cell_cp(&ty, 0, 0) == 'L');
+   cells = termpty_cellrow_get(&ty, 0, &w);
+   assert(cells[0].att.link_id == link_id);
+   link = &ty.hl.links[link_id];
+   assert(link->refcount == 10);
+   assert(link->url && !strcmp(link->url, "http://example.com"));
+
    _ty_test_shutdown(&ty);
    free(ty.hl.links);
    return 0;
