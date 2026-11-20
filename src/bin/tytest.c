@@ -292,6 +292,7 @@ static const struct {
          tytest_tymux_live_scrollback_config},
        { "tymux_live_scrollback_zero", tytest_tymux_live_scrollback_zero},
        { "tymux_live_fd_budget", tytest_tymux_live_fd_budget},
+       { "tymux_live_fd_starved", tytest_tymux_live_fd_starved},
        { "tymux_live_page_async", tytest_tymux_live_page_async},
        { "tymux_live_paste", tytest_tymux_live_paste},
 #endif

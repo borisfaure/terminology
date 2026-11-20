@@ -11,7 +11,9 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <Elementary.h>
 #include "config.h"
@@ -1655,18 +1657,218 @@ tytest_tymux_live_fd_budget(void)
 #define ASYNC_WIDE_LINE \
    "head -c 1048576 /dev/zero | tr '\\0' a; echo; "
 
-static int
-_async_attach(TermSrvMsgAttached *attached)
+/* Attach read-only on a connected fd and wait for the reply */
+static void
+_attach_on(int fd, TermSrvMsgAttached *attached)
 {
    uint8_t mode = TSRV_ATTACH_READONLY;
-   int fd, shm_fd;
+   int shm_fd;
 
-   fd = termsrv_connect(SESSION);
-   assert(fd >= 0);
    assert(termsrv_msg_send(fd, TSRV_MSG_ATTACH, &mode, sizeof(mode)) == 0);
    assert(termsrv_recv_attached(fd, &shm_fd, attached) == 0);
    close(shm_fd);
+}
+
+static int
+_async_attach(TermSrvMsgAttached *attached)
+{
+   int fd;
+
+   fd = termsrv_connect(SESSION);
+   assert(fd >= 0);
+   _attach_on(fd, attached);
    return fd;
+}
+
+#define STARVED_LIMIT 64
+#define STARVED_SOCKETS (STARVED_LIMIT + 16)
+#define STARVED_WATCH_SECONDS 3.0
+#define STARVED_CPU_MAX 0.10
+
+static int
+_daemon_fd_count(pid_t pid)
+{
+   char dir[64];
+   DIR *fds;
+   int count = 0;
+
+   snprintf(dir, sizeof(dir), "/proc/%d/fd", pid);
+   fds = opendir(dir);
+   if (!fds) return -1;
+   while (readdir(fds)) count++;
+   closedir(fds);
+   /* not counted: ".", ".." and the opendir() descriptor, which the listing
+    * shows */
+   return count - 3;
+}
+
+/* The CPU time pid used so far, in seconds */
+static double
+_daemon_cpu_get(pid_t pid)
+{
+   char path[64], buf[1024], *rest;
+   unsigned long utime, stime;
+   FILE *f;
+   size_t n;
+
+   snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+   f = fopen(path, "r");
+   assert(f);
+   n = fread(buf, 1, sizeof(buf) - 1, f);
+   fclose(f);
+   buf[n] = '\0';
+   /* the command name may hold spaces: skip past its closing parenthesis,
+    * then state and the 11 fields before utime */
+   rest = strrchr(buf, ')');
+   assert(rest);
+   assert(sscanf(rest + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
+                 &utime, &stime) == 2);
+   return (utime + stime) / (double)sysconf(_SC_CLK_TCK);
+}
+
+typedef struct
+{
+   pid_t  pid;
+   int    limit;
+   int    lowest;
+   double lowest_since;
+} Starved_Wait;
+
+static Eina_Bool
+_starved_done(void *data)
+{
+   Starved_Wait *wait = data;
+
+   return _daemon_fd_count(wait->pid) >= wait->limit;
+}
+
+/* Without a descriptor for a new page the daemon cannot keep a backlog:
+ * the screen is what shows the session still works. */
+static Eina_Bool
+_starved_dropped(void *data)
+{
+   Starved_Wait *wait = data;
+   int count = _daemon_fd_count(wait->pid);
+
+   if (count < wait->lowest)
+     {
+        wait->lowest = count;
+        wait->lowest_since = _now();
+     }
+   return (wait->lowest <= wait->limit) && (_now() - wait->lowest_since > 0.1);
+}
+
+static Eina_Bool
+_starved_echo_done(void *data)
+{
+   Termpty *ty = data;
+   static const char want[] = "fd-ok";
+   int y;
+
+   for (y = 0; y < ty->h; y++)
+     {
+        const Termcell *cells;
+        ssize_t w = 0, i;
+
+        cells = termpty_cellrow_get(ty, y, &w);
+        if (!cells || w != (ssize_t)strlen(want)) continue;
+        for (i = 0; i < w; i++)
+          if (cells[i].codepoint != (Eina_Unicode)want[i]) break;
+        if (i == w) return EINA_TRUE;
+     }
+   return EINA_FALSE;
+}
+
+/* A daemon without a descriptor left for a new client stays idle, keeps
+ * serving the session it has, and takes clients again once descriptors
+ * are free. */
+static int
+_live_fd_starved_body(void)
+{
+   struct rlimit rl;
+   TermSrvMsgAttached attached;
+   TermTymux *ts;
+   Termpty *ty;
+   Starved_Wait wait;
+   int socks[STARVED_SOCKETS], i, fd, pending = -1, fds_starved, fds_after;
+   double cpu, start;
+   pid_t pid;
+
+   assert(getrlimit(RLIMIT_NOFILE, &rl) == 0);
+   assert(rl.rlim_max >= STARVED_LIMIT);
+   rl.rlim_cur = STARVED_LIMIT;
+   assert(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+   assert(tytest_tymux_start(SESSION, 80, 24, &ts, &ty));
+   /* the daemon keeps its limit: the test needs more for its clients */
+   rl.rlim_cur = rl.rlim_max;
+   assert(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+   pid = termsrv_daemon_pid(ts->sock_fd);
+   assert(pid > 1);
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+   termtymux_resize(ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, ty, 5.0));
+
+   for (i = 0; i < STARVED_SOCKETS; i++)
+     {
+        struct sockaddr_un sa = { .sun_family = AF_UNIX };
+
+        assert(termsrv_socket_path(SESSION, sa.sun_path,
+                                   sizeof(sa.sun_path)) == 0);
+        socks[i] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+                          0);
+        assert(socks[i] >= 0);
+        /* the queue of the listening socket may be full */
+        if (connect(socks[i], (struct sockaddr *)&sa, sizeof(sa)) < 0)
+          assert(errno == EAGAIN);
+        else
+          pending = i;
+        usleep(2000);
+     }
+   wait.pid = pid;
+   wait.limit = STARVED_LIMIT - 1;
+   assert(tytest_tymux_wait(_starved_done, &wait, 5.0));
+
+   cpu = _daemon_cpu_get(pid);
+   start = _now();
+   tytest_tymux_wait(_never_done, NULL, STARVED_WATCH_SECONDS);
+   cpu = _daemon_cpu_get(pid) - cpu;
+   assert(cpu < STARVED_CPU_MAX * (_now() - start));
+
+   /* quoted, so that the echoed command line does not match */
+   assert(tytest_tymux_type(ts, ty, "echo fd-''ok\n"));
+   assert(tytest_tymux_wait(_starved_echo_done, ty, 10.0));
+
+   /* the last connection that got through is still queued: the daemon
+    * has not accepted it */
+   assert(pending >= 0);
+   fds_starved = _daemon_fd_count(pid);
+   for (i = 0; i < STARVED_SOCKETS; i++)
+     {
+        if (i == pending) continue;
+        close(socks[i]);
+     }
+   /* the daemon lets go of the closed clients' descriptors */
+   wait.limit = fds_starved - 10;
+   wait.lowest = fds_starved;
+   wait.lowest_since = _now();
+   assert(tytest_tymux_wait(_starved_dropped, &wait, 5.0));
+   fds_after = wait.lowest;
+   assert(fcntl(socks[pending], F_SETFL, 0) == 0);
+   _attach_on(socks[pending], &attached);
+   assert(_daemon_fd_count(pid) > fds_after);
+   close(socks[pending]);
+   fd = _async_attach(&attached);
+   close(fd);
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_fd_starved(void)
+{
+   return tytest_tymux_live_run(_live_fd_starved_body);
 }
 
 /* The pages from first on that hold an entry of ASYNC_WIDE_CELLS cells, in
