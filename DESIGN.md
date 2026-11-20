@@ -3,6 +3,7 @@ A simple documentation to navigate through the C files:
 * `src/bin/about.c` handles the About widget
 * `src/bin/backlog.c`: backlog handling
 * `src/bin/backlog_compress.c`: compresses backlog pages with zlib through Emile
+* `src/bin/backlog_store.c`: the scrollback of a `tymuxd` session, in memfd pages its clients map
 * `src/bin/col.c` is about the colors handled by the terminal
 * `src/bin/config.c`: how the configuration is saved/loaded/updated
 * `src/bin/controls.c`: the widget when a right-click is done on a terminal
@@ -27,7 +28,6 @@ A simple documentation to navigate through the C files:
 * `src/bin/options_wallpaper.c`: the settings panel to configure a wallpaper
 * `src/bin/sel.c`: the tab selector
 * `src/bin/termcmd.c` handles custom terminology commands
-* `src/bin/termd_backlog.c`: the scrollback of a `tymuxd` session, in memfd pages its clients map
 * `src/bin/termd_tymux.c`: publishes a terminal running in `tymuxd` to its clients
 * `src/bin/termio.c`: the core term widget with the textgrid
 * `src/bin/termiolink.c`: link detection in the terminal
