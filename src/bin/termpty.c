@@ -4630,4 +4630,31 @@ tytest_termpty_read_error(void)
 }
 #endif
 
+#if defined(BINARY_TYTEST)
+/* Each OSC 8 frees the string it decodes, valid or not: run under ASan,
+ * a leak fails the test. */
+int
+tytest_osc8_no_leak(void)
+{
+   const Termcell *cells;
+   ssize_t w = 0;
+   uint16_t link_id;
+   Termpty ty;
+
+   _ty_test_init(&ty, 10, 3);
+   _ty_feed(&ty, "\033]8;id=a;http://a\033\\x\033]8;;\033\\");
+   cells = termpty_cellrow_get(&ty, 0, &w);
+   link_id = cells[0].att.link_id;
+   assert(link_id && ty.hl.links[link_id].url &&
+          !strcmp(ty.hl.links[link_id].url, "http://a"));
+   /* parameters with no ';' before the URI */
+   _ty_feed(&ty, "\033]8;id=b\033\\");
+   _ty_feed(&ty, "\033]8;;\033\\");
+
+   _ty_test_shutdown(&ty);
+   free(ty.hl.links);
+   return 0;
+}
+#endif
+
 #endif /* BINARY_TYFUZZ || BINARY_TYTEST */

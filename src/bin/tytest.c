@@ -75,6 +75,7 @@ static struct {
        { "hl_links_free_full", tytest_hl_links_free_full},
        { "hl_links_exhausted", tytest_hl_links_exhausted},
        { "termpty_read_error", tytest_termpty_read_error},
+       { "osc8_no_leak", tytest_osc8_no_leak},
        { "percent_decode", tytest_percent_decode},
        { "sgr_58_no_leak", tytest_sgr_58_no_leak},
        { "xmodkeys_set", tytest_xmodkeys_set},
