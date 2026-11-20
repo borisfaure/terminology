@@ -1098,6 +1098,14 @@ tytest_common_reset(void)
 }
 
 void
+tytest_common_scrollback_set(size_t lines)
+{
+   /* through none: a resized scrollback keeps the rows it holds */
+   termpty_backlog_size_set(&_ty, 0);
+   termpty_backlog_size_set(&_ty, lines);
+}
+
+void
 tytest_common_shutdown(void)
 {
    _termpty_release(&_ty);

@@ -105,11 +105,7 @@ if benchmarks
                 '@OUTDIR@'],
       build_by_default: false)
 
-  # Run with `meson test --benchmark`.
-  benchmark('pty-intake',
-            tybench,
-            args: ['-i', '5',
-                   bench_corpus_dir / 'fill',
+  bench_corpora = [bench_corpus_dir / 'fill',
                    bench_corpus_dir / 'hyperlink',
                    bench_corpus_dir / 'insert',
                    bench_corpus_dir / 'insert-mode',
@@ -119,7 +115,20 @@ if benchmarks
                    bench_corpus_dir / 'scroll',
                    bench_corpus_dir / 'scroll-region',
                    bench_corpus_dir / 'sgr',
-                   bench_corpus_dir / 'unicode'],
+                   bench_corpus_dir / 'unicode']
+
+  # Run with `meson test --benchmark`.
+  benchmark('pty-intake',
+            tybench,
+            args: ['-i', '5'] + bench_corpora,
+            depends: bench_corpus,
+            timeout: 600)
+
+  # With the default scrollback of the configuration, rather than the 50
+  # lines of the test terminal.
+  benchmark('pty-intake-scrollback-2000',
+            tybench,
+            args: ['-i', '5', '-s', '2000'] + bench_corpora,
             depends: bench_corpus,
             timeout: 600)
 

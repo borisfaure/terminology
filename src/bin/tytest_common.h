@@ -24,6 +24,8 @@ void tytest_common_reset(void);
 void tytest_common_set_chunk(int chunk);
 void tytest_common_init(void);
 void tytest_common_shutdown(void);
+/* Give the shared terminal a new, empty scrollback of lines. */
+void tytest_common_scrollback_set(size_t lines);
 void tytest_common_set_fd(int fd);
 #if defined(BINARY_TYTEST)
 const char *tytest_cursor_shape_get(void);

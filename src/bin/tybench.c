@@ -122,9 +122,11 @@ _feed_pass(const Corpus *c, int chunk)
  * a hyperlink keeps its link table, and with it the slower paths that keep
  * the links counted. */
 static void
-_reset_terminal(void)
+_reset_terminal(size_t scrollback)
 {
    tytest_common_reset();
+   if (scrollback)
+     tytest_common_scrollback_set(scrollback);
 }
 
 static void
@@ -136,9 +138,11 @@ _usage(const char *argv0)
            "  -i, --iterations=N  timed passes over each corpus (default %d)\n"
            "  -w, --warmup=N      untimed passes before timing (default %d)\n"
            "  -c, --chunk=N       bytes per simulated read() (default %d)\n"
+           "  -s, --scrollback=N  lines of scrollback (default %d)\n"
            "  -t, --tsv           tab-separated output for scripting\n"
            "  -h, --help          this message\n",
-           argv0, DEFAULT_ITERATIONS, DEFAULT_WARMUP, DEFAULT_CHUNK);
+           argv0, DEFAULT_ITERATIONS, DEFAULT_WARMUP, DEFAULT_CHUNK,
+           TY_BACKSIZE);
 }
 
 static int
@@ -158,6 +162,7 @@ main(int argc, char **argv)
    int iterations = DEFAULT_ITERATIONS;
    int warmup = DEFAULT_WARMUP;
    int chunk = DEFAULT_CHUNK;
+   int scrollback = 0;
    Eina_Bool tsv = EINA_FALSE;
    int i, ncorpus = 0;
    Corpus *corpus;
@@ -183,11 +188,15 @@ main(int argc, char **argv)
           warmup = atoi(argv[++i]);
         else if (!strcmp(a, "-c") && i + 1 < argc)
           chunk = atoi(argv[++i]);
+        else if (!strcmp(a, "-s") && i + 1 < argc)
+          scrollback = atoi(argv[++i]);
         else if (_int_opt(a, "--iterations", &iterations))
           continue;
         else if (_int_opt(a, "--warmup", &warmup))
           continue;
         else if (_int_opt(a, "--chunk", &chunk))
+          continue;
+        else if (_int_opt(a, "--scrollback", &scrollback))
           continue;
         else if (a[0] == '-')
           {
@@ -216,6 +225,7 @@ main(int argc, char **argv)
    if (iterations < 1) iterations = 1;
    if (warmup < 0) warmup = 0;
    if (chunk < 1) chunk = 1;
+   if (scrollback < 0) scrollback = 0;
 
    eina_init();
    _log_domain = eina_log_domain_register("tybench", NULL);
@@ -229,7 +239,8 @@ main(int argc, char **argv)
 
    if (!tsv)
      {
-        printf("chunk=%d iterations=%d warmup=%d\n\n", chunk, iterations, warmup);
+        printf("chunk=%d iterations=%d warmup=%d scrollback=%d\n\n", chunk,
+               iterations, warmup, scrollback ? scrollback : TY_BACKSIZE);
         printf("%-16s %10s %8s %10s %10s\n",
                "corpus", "bytes", "MB/s", "ns/byte", "best MB/s");
         printf("%-16s %10s %8s %10s %10s\n",
@@ -242,7 +253,7 @@ main(int argc, char **argv)
         double total, best_pass = 0.0, mbs, best_mbs;
         int pass;
 
-        _reset_terminal();
+        _reset_terminal(scrollback);
         for (pass = 0; pass < warmup; pass++)
           _feed_pass(&corpus[i], chunk);
 
