@@ -235,6 +235,8 @@ main(int argc, char **argv)
     * eina's "unknown domain" complaint path instead of the cheap level check
     * that production takes. */
    termpty_init();
+   /* the backlog view keeps a timer while output flows, as in terminology */
+   ecore_init();
    tytest_common_init();
 
    if (!tsv)
@@ -290,6 +292,7 @@ main(int argc, char **argv)
    free(corpus);
 
    tytest_common_shutdown();
+   ecore_shutdown();
    eina_shutdown();
 
    return 0;

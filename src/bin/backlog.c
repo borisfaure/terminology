@@ -209,6 +209,7 @@ termpty_backlog_pop(Termpty *ty)
    backlog_view_local_follow(ty->backlog_view);
    if (!backlog_store_pop(ty->backlog_store))
      return EINA_FALSE;
+   backlog_view_local_saved(ty->backlog_view);
    backlog_view_local_sync(ty->backlog_view);
    return EINA_TRUE;
 }

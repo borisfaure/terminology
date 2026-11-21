@@ -20,6 +20,13 @@
 
 static Termcell *_blank_cells = NULL;
 
+#if defined(BINARY_TYTEST)
+static double _test_quiet_seconds = BACKLOG_QUIET_SECONDS;
+# define VIEW_QUIET_SECONDS _test_quiet_seconds
+#else
+# define VIEW_QUIET_SECONDS BACKLOG_QUIET_SECONDS
+#endif
+
 /* What the entries of the pages that are not mapped point at: one
  * read-only anonymous mapping, which takes no memory however wide the
  * entries, shared by every view of the process. It is never unmapped:
@@ -112,6 +119,9 @@ _page_entry_get(const BacklogViewPage *page, uint32_t k, uint32_t *w)
         off = 0;
         *w = 0;
      }
+   /* a thread is still writing those cells */
+   if (k < page->ready_from)
+     return _blank_cells_get();
    return (Termcell *)((char *)mapped + page->header_size) + off;
 }
 
@@ -157,9 +167,22 @@ _page_entries_repoint(BacklogView *view, BacklogViewPage *page)
      }
 }
 
+/* Frees the copy of the newest entry of page, once no entry points at it
+ * any more. */
+static void
+_tail_drop(BacklogView *view, const BacklogViewPage *page)
+{
+   if (view->tail && (view->tail_page_id == page->id))
+     {
+        free(view->tail);
+        view->tail = NULL;
+     }
+}
+
 static void
 _page_unmap(BacklogView *view, BacklogViewPage *page)
 {
+   _tail_drop(view, page);
    view->pushed_total -= page->pushed;
    if (page->mapped)
      {
@@ -511,14 +534,34 @@ _sync(BacklogView *view)
    return changed;
 }
 
+static void _output_record(BacklogView *view);
+static void _bottom_follow(BacklogView *view);
+
 Eina_Bool
 backlog_view_sync(BacklogView *view)
 {
+   const BacklogViewPage *head;
+   uint32_t head_id = 0, head_entries = 0;
    Eina_Bool changed;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(view, EINA_FALSE);
+   if (view->pages_count)
+     {
+        head = &view->pages[view->pages_count - 1];
+        head_id = head->id;
+        head_entries = head->dropped + head->pushed;
+     }
    changed = _sync(view) || view->changed;
    view->changed = EINA_FALSE;
+   /* a local view hears of output from backlog_view_local_saved() */
+   if (!view->store && view->pages_count)
+     {
+        head = &view->pages[view->pages_count - 1];
+        if ((head->id == head_id) &&
+            (head->dropped + head->pushed > head_entries))
+          _output_record(view);
+     }
+   _bottom_follow(view);
    return changed;
 }
 
@@ -546,13 +589,86 @@ _window_head_only(const BacklogView *view)
 }
 
 static Eina_Bool
+_view_active(const BacklogView *view)
+{
+   return view->focused || view->quiet_timer;
+}
+
+/* At the bottom, an active view keeps the head, and the page before it
+ * while the head holds fewer entries than the screen has rows: an entry
+ * covers a row at least, so a screen of rows above the bottom is in those
+ * two pages. tymuxd's own view renders no screen, so it keeps only the
+ * head. A quiet view keeps nothing, for the store to compress the head. */
+static Eina_Bool
+_bottom_keeps(const BacklogView *view, const BacklogViewPage *page)
+{
+   const BacklogViewPage *head = &view->pages[view->pages_count - 1];
+   Eina_Bool known;
+
+   if (!_view_active(view))
+     return EINA_FALSE;
+   if (page == head)
+     return EINA_TRUE;
+   return !view->ty->backlog_head_only && (page + 1 == head) &&
+      (_page_entries_get(head, &known) < (uint32_t)MAX(view->ty->h, 0));
+}
+
+static Eina_Bool
 _page_kept(const BacklogView *view, const BacklogViewPage *page)
 {
+   if (_window_head_only(view))
+     return _bottom_keeps(view, page);
    if (_page_is_head(view, page))
      return EINA_TRUE;
-   if (_window_head_only(view))
-     return EINA_FALSE;
    return backlog_window_keeps((int)(page - view->pages), _anchor_index(view));
+}
+
+/* Lets go of the head of a local view, its newest entry pointing at a copy
+ * of its cells rather than at the blank: the resize that wraps it again
+ * reads it, and what the store gives for it lives only until the store
+ * runs again. */
+static void
+_local_head_release(BacklogView *view, BacklogViewPage *head)
+{
+   const Termcell *cells;
+   Termcell *tail = NULL;
+   uint32_t w = 0;
+   Eina_Bool known;
+
+   if (head->pushed)
+     {
+        /* the newest entry of the ring must be the newest of the head */
+        if (head->dropped + head->pushed != _page_entries_get(head, &known))
+          return;
+        cells = backlog_store_head_tail_get(view->store, &w);
+        if (!cells)
+          return;
+        tail = malloc(MAX(w, 1) * sizeof(Termcell));
+        if (!tail)
+          return;
+        memcpy(tail, cells, w * sizeof(Termcell));
+     }
+   _page_release(view, head);
+   if (head->mapped)
+     {
+        free(tail);
+        return;
+     }
+   _tail_drop(view, head);
+   if (!tail)
+     return;
+   view->tail = tail;
+   view->tail_page_id = head->id;
+   termpty_backlog_external_set(view->ty, 1, tail, w);
+}
+
+static void
+_page_let_go(BacklogView *view, BacklogViewPage *page)
+{
+   if (view->store && _page_is_head(view, page))
+     _local_head_release(view, page);
+   else
+     _page_release(view, page);
 }
 
 static Eina_Bool
@@ -561,15 +677,17 @@ _release_idler_cb(void *data)
    BacklogView *view = data;
    unsigned int i;
 
+   /* the sync of a stale view would schedule this pass again */
+   backlog_view_local_follow(view);
    view->release_idler = NULL;
    if (!view->pages_count)
      return ECORE_CALLBACK_CANCEL;
-   for (i = 0; i + 1 < view->pages_count; i++)
+   for (i = 0; i < view->pages_count; i++)
      {
         BacklogViewPage *page = &view->pages[i];
 
         if (page->mapped && !_page_kept(view, page))
-          _page_release(view, page);
+          _page_let_go(view, page);
      }
    view->released = EINA_TRUE;
    view->release_anchor_id = view->pages[_anchor_index(view)].id;
@@ -594,15 +712,19 @@ _page_wanted(const BacklogViewPage *page)
 static void
 _pages_request_next(BacklogView *view)
 {
-   BacklogViewPage *page = NULL;
+   BacklogViewPage *page = NULL, *head;
    int anchor, i, d;
    uint32_t id;
 
    if (view->page_pending || view->source_lost || !view->pages_count)
      return;
    anchor = _anchor_index(view);
-   if (_page_wanted(&view->pages[view->pages_count - 1]))
-     page = &view->pages[view->pages_count - 1];
+   head = &view->pages[view->pages_count - 1];
+   if (_page_wanted(head) && _page_kept(view, head))
+     page = head;
+   else if (_window_head_only(view) && (head > view->pages) &&
+            _page_wanted(head - 1) && _page_kept(view, head - 1))
+     page = head - 1;
    for (d = 0; d <= BACKLOG_KEEP_BEHIND && !page &&
         !_window_head_only(view); d++)
      {
@@ -640,6 +762,81 @@ _window_update(BacklogView *view)
        backlog_window_needs_pass(_anchor_index(view), release_index))
      _release_pass_schedule(view);
    _pages_request_next(view);
+}
+
+/* Output keeps the view active until a whole period of the timer saw
+ * none. */
+static Eina_Bool
+_quiet_timer_cb(void *data)
+{
+   BacklogView *view = data;
+
+   if (view->output_seen)
+     {
+        view->output_seen = EINA_FALSE;
+        return ECORE_CALLBACK_RENEW;
+     }
+   view->quiet_timer = NULL;
+   _window_update(view);
+   return ECORE_CALLBACK_CANCEL;
+}
+
+static void
+_quiet_timer_start(BacklogView *view)
+{
+   view->output_seen = EINA_FALSE;
+   view->quiet_timer = ecore_timer_add(VIEW_QUIET_SECONDS, _quiet_timer_cb,
+                                       view);
+}
+
+static void
+_output_record(BacklogView *view)
+{
+   view->output_seen = EINA_TRUE;
+   if (!view->quiet_timer)
+     _quiet_timer_start(view);
+}
+
+/* At the bottom, what an active view keeps changes as the head fills up,
+ * and when the view becomes active. */
+static void
+_bottom_follow(BacklogView *view)
+{
+   unsigned int i;
+
+   if (!view->pages_count || !_window_head_only(view))
+     return;
+   for (i = (view->pages_count > 1) ? view->pages_count - 2 : 0;
+        i < view->pages_count; i++)
+     {
+        if (view->pages[i].mapped && !_page_kept(view, &view->pages[i]))
+          {
+             _release_pass_schedule(view);
+             break;
+          }
+     }
+   _pages_request_next(view);
+}
+
+/* A head that was let go of kept the widths it had then: it may have taken
+ * more entries before it was sealed, which are asked for again. Its newest
+ * entry no longer has to be read right. */
+static void
+_head_sealed(BacklogView *view, BacklogViewPage *page)
+{
+   if (page->mapped || !page->widths)
+     return;
+   if (page->pushed && view->tail && (view->tail_page_id == page->id))
+     {
+        int y = _pages_pushed_after(view, page) + 1;
+
+        termpty_backlog_external_set(view->ty, y, _blank_cells,
+                                     BACKLOG_ROW_GET(view->ty, y)->w);
+     }
+   _tail_drop(view, page);
+   free(page->widths);
+   page->widths = NULL;
+   page->num_widths = 0;
 }
 
 /* Lets the pages whose widths did not come be asked for again, and the
@@ -744,6 +941,7 @@ _pages_range_set(BacklogView *view, uint32_t first_id, uint32_t count)
    Eina_Bool changed = EINA_FALSE;
    uint32_t old_first = view->pages_count ? view->pages[0].id : 0;
    uint32_t old_count = view->pages_count;
+   uint32_t old_next_id = view->pages_next_id;
 
    if (count > pages_max)
      {
@@ -762,6 +960,8 @@ _pages_range_set(BacklogView *view, uint32_t first_id, uint32_t count)
      view->page_pending = EINA_FALSE;
    if (view->pages_next_id < first_id)
      view->pages_next_id = first_id;
+   if (view->pages_count && (view->pages_next_id - first_id < count))
+     _head_sealed(view, &view->pages[view->pages_count - 1]);
    while (view->pages_next_id - first_id < count)
      {
         BacklogViewPage *page;
@@ -784,6 +984,9 @@ _pages_range_set(BacklogView *view, uint32_t first_id, uint32_t count)
    /* a page that could not be mapped is not asked for at every range */
    _pages_retry_allow(view, (old_count != view->pages_count) ||
                       (view->pages_count && old_first != view->pages[0].id));
+   /* a new head: there was output */
+   if (old_count && (view->pages_next_id > old_next_id))
+     _output_record(view);
    _pages_map_request(view);
    _window_update(view);
    return changed;
@@ -865,11 +1068,14 @@ backlog_view_page_set(BacklogView *view, uint32_t page_id,
    page->entries_per_page = entries_per_page;
    page->generation = atomic_load_explicit(&mapped->generation,
                                            memory_order_acquire);
+   page->ready_from = view->store ?
+      backlog_store_page_ready_from(view->store, page_id) : 0;
    free(page->widths);
    page->widths = NULL;
    page->num_widths = 0;
    view->settled = MIN(view->settled, (unsigned int)(page - view->pages));
    _page_entries_repoint(view, page);
+   _tail_drop(view, page);
    view->changed = EINA_TRUE;
    /* A local view syncs where its pty reads the ring, which may be the one
     * mapping the page, in the middle of a walk over the ring. */
@@ -1028,14 +1234,29 @@ _local_page_request(void *data, uint32_t page_id)
    return EINA_TRUE;
 }
 
-/* A page that was read meanwhile is not waited for any more */
+/* A page that was read meanwhile is not waited for any more. The entries
+ * of a head mapped while it was restored can now point at their cells. */
 static void
 _local_page_prefetched(void *data, uint32_t page_id)
 {
    BacklogView *view = data;
+   BacklogViewPage *page = backlog_view_page_find(view, page_id);
 
    termpty_backlog_maintain_wake();
-   if (view->page_pending && (view->page_pending_id == page_id))
+   if (page && page->mapped && page->ready_from)
+     {
+        page->ready_from = 0;
+        _page_entries_repoint(view, page);
+        view->changed = EINA_TRUE;
+     }
+   if (!view->page_pending || (view->page_pending_id != page_id))
+     return;
+   if (page && page->mapped)
+     {
+        view->page_pending = EINA_FALSE;
+        _pages_request_next(view);
+     }
+   else
      _local_page_map(view, page_id);
 }
 
@@ -1133,13 +1354,14 @@ backlog_view_local_sync(BacklogView *view)
         /* a page sealed, or one went */
         termpty_backlog_maintain_wake();
      }
-   /* The head's entries go in with their cells, even while a rebuild
-    * keeps the view waiting: the newest row must be read right, to wrap it
-    * again on a resize. A head is never compressed. */
+   /* The head's entries go in with their cells while the view keeps it,
+    * even while a rebuild keeps the view waiting or a thread restores it:
+    * the newest row must be read right, to wrap it again on a resize. A
+    * head let go of keeps its widths, and its newest entry a copy. */
    if (view->pages_count)
      {
         head = &view->pages[view->pages_count - 1];
-        if (!head->mapped)
+        if (!head->mapped && (!head->widths || _page_kept(view, head)))
           _local_page_map(view, head->id);
      }
    return backlog_view_sync(view);
@@ -1150,6 +1372,10 @@ backlog_view_local_saved(BacklogView *view)
 {
    EINA_SAFETY_ON_NULL_RETURN(view);
    view->stale = EINA_TRUE;
+   /* called for every line: the clock is only read by the timer */
+   view->output_seen = EINA_TRUE;
+   if (EINA_UNLIKELY(!view->quiet_timer))
+     _quiet_timer_start(view);
 }
 
 Eina_Bool
@@ -1175,7 +1401,7 @@ backlog_view_entry_map(BacklogView *view, const Termsave *ts)
 
         view->read_page = EINA_FALSE;
         if (read && read->mapped && !_page_kept(view, read))
-          _page_release(view, read);
+          _page_let_go(view, read);
      }
    if (!page->mapped)
      _local_page_map(view, page_id);
@@ -1186,9 +1412,36 @@ backlog_view_entry_map(BacklogView *view, const Termsave *ts)
      {
         view->read_page = EINA_TRUE;
         view->read_page_id = page_id;
+        _release_pass_schedule(view);
      }
    return EINA_TRUE;
 }
+
+void
+backlog_view_focus_set(BacklogView *view, Eina_Bool focus)
+{
+   EINA_SAFETY_ON_NULL_RETURN(view);
+   if (view->focused == !!focus)
+     return;
+   view->focused = !!focus;
+   backlog_view_local_follow(view);
+   _window_update(view);
+}
+
+Eina_Bool
+backlog_view_active_get(const BacklogView *view)
+{
+   EINA_SAFETY_ON_NULL_RETURN_VAL(view, EINA_FALSE);
+   return _view_active(view);
+}
+
+#if defined(BINARY_TYTEST)
+void
+backlog_view_test_quiet_seconds_set(double seconds)
+{
+   _test_quiet_seconds = seconds;
+}
+#endif
 
 BacklogView *
 backlog_view_new(Termpty *ty, const BacklogViewSource *src, void *data)
@@ -1213,6 +1466,8 @@ backlog_view_free(BacklogView *view)
      return;
    if (view->release_idler)
      ecore_idler_del(view->release_idler);
+   if (view->quiet_timer)
+     ecore_timer_del(view->quiet_timer);
    if (view->store)
      {
         backlog_store_prefetch_cb_set(view->store, NULL, NULL);
@@ -1222,6 +1477,7 @@ backlog_view_free(BacklogView *view)
      _page_forget_oldest(view);
    if (view->ty->backlog_view == view)
      view->ty->backlog_view = NULL;
+   free(view->tail);
    free(view->pages);
    free(view);
 }
@@ -1308,6 +1564,8 @@ _test_pty_new(int w, int h, size_t backsize)
    Termpty *ty = calloc(1, sizeof(Termpty));
 
    assert(ty);
+   /* the view keeps its activity on a timer */
+   ecore_init();
    ty->w = w;
    ty->h = h;
    ty->fd = -1;
@@ -1399,6 +1657,7 @@ _test_view_free(BacklogView *view, Termpty *ty)
 {
    backlog_view_free(view);
    termpty_free(ty);
+   ecore_shutdown();
 }
 
 /* Test: backlog_view_sync() pushes the entries of the pages whose widths
@@ -1518,6 +1777,8 @@ tytest_backlog_view_map_again(void)
    Test_Source src;
    BacklogView *view = _test_view_new(ty, &src);
 
+   /* an active view, for the head to be asked for */
+   backlog_view_focus_set(view, EINA_TRUE);
    src.connected = EINA_TRUE;
    /* page 0 is the head, asked for */
    _pages_range_set(view, 0, 1);
@@ -1636,8 +1897,9 @@ tytest_backlog_view_local_grow(void)
                                NULL));
    view = backlog_view_local_new(ty, bs);
    assert(view);
+   /* an active view, that maps the head it is told of */
+   backlog_view_focus_set(view, EINA_TRUE);
    _pages_range_set(view, 0, 1);
-   _local_page_map(view, 0);
    page = &view->pages[0];
    assert(page->mapped);
    old_size = backlog_store_page_map_size(bs, 0);
@@ -1755,6 +2017,8 @@ tytest_backlog_view_pending_evicted(void)
    Test_Source src;
    BacklogView *view = _test_view_new(ty, &src);
 
+   /* an active view, for the head to be asked for */
+   backlog_view_focus_set(view, EINA_TRUE);
    src.connected = EINA_TRUE;
    _pages_range_set(view, 5, 1);
    assert(_test_sent(&src.page_requests) == 1);
@@ -2045,6 +2309,100 @@ tytest_backlog_view_retract_short(void)
    assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'a');
 
    _test_view_free(view, ty);
+   return 0;
+}
+
+static Eina_Bool
+_test_loop_quit_cb(void *data EINA_UNUSED)
+{
+   ecore_main_loop_quit();
+   return ECORE_CALLBACK_CANCEL;
+}
+
+/* Runs the main loop, idlers and timers included, for a while */
+static void
+_test_loop_run(double seconds)
+{
+   ecore_timer_add(seconds, _test_loop_quit_cb, NULL);
+   ecore_main_loop_begin();
+}
+
+static void
+_test_page_give(BacklogView *view, TermSrvBacklogPage *page)
+{
+   backlog_view_page_set(view, page->page_id, page,
+                         termsrv_backlog_page_size(page->header_size));
+}
+
+/* Test: at the bottom, an active view of a remote source asks for the page
+ * before the head while the head does not fill the screen, and lets go of
+ * it once it does; quiet, it lets go of the head too. A new head makes it
+ * active: the new head is asked for, then the page before it. */
+int
+tytest_backlog_view_remote_short_head(void)
+{
+   const uint32_t sealed_w[] = { 3, 3 }, head_w[] = { 2, 2, 2, 2 };
+   TermSrvBacklogPage *head;
+   Termpty *ty = _test_pty_new(10, 4, 32);
+   Test_Source src;
+   BacklogView *view = _test_view_new(ty, &src);
+   uint32_t k;
+   int i;
+
+   backlog_view_test_quiet_seconds_set(0.05);
+   src.connected = EINA_TRUE;
+   backlog_view_focus_set(view, EINA_TRUE);
+   _pages_range_set(view, 0, 2);
+   assert(_test_sent(&src.page_requests) == 1);
+   assert(src.page_request_id == 1);
+   head = _test_page_new(1, 1, head_w, 'w');
+   _test_page_give(view, head);
+   assert(_test_sent(&src.page_requests) == 1);
+   assert(src.page_request_id == 0);
+   _test_page_give(view, _test_page_new(0, 2, sealed_w, 'a'));
+   backlog_view_sync(view);
+   assert(termpty_backlog_length(ty) == 2 + 1);
+
+   /* the head fills the 4 rows of the screen */
+   for (k = 1; k < 4; k++)
+     {
+        termsrv_backlog_entry_off(head)[k] = 2 * k;
+        atomic_store(&termsrv_backlog_entry_w(head,
+                                              _TEST_ENTRIES_PER_PAGE)[k], 2);
+     }
+   atomic_store(&head->num_entries, 4);
+   assert(backlog_view_sync(view));
+   _test_sent(&src.releases);
+   _test_loop_run(0.01);
+   assert(!view->pages[0].mapped && view->pages[1].mapped);
+   assert(_test_sent(&src.releases) == 1);
+   assert(src.release_id == 0);
+
+   backlog_view_focus_set(view, EINA_FALSE);
+   for (i = 0; (i < 1000) && backlog_view_active_get(view); i++)
+     _test_loop_run(0.01);
+   _test_loop_run(0.01);
+   assert(!view->pages[1].mapped);
+   assert(_test_sent(&src.releases) == 1);
+   assert(src.release_id == 1);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells == _blank_cells);
+   assert(BACKLOG_ROW_GET(ty, 1)->w == 2);
+
+   _pages_range_set(view, 0, 3);
+   assert(backlog_view_active_get(view));
+   assert(_test_sent(&src.page_requests) == 1);
+   assert(src.page_request_id == 2);
+   _test_page_give(view, _test_page_new(2, 1, head_w, 'z'));
+   assert(_test_sent(&src.page_requests) == 1);
+   assert(src.page_request_id == 1);
+   _test_page_give(view, _test_page_new(1, 4, head_w, 'w'));
+   backlog_view_sync(view);
+   assert(termpty_backlog_length(ty) == 2 + 4 + 1);
+   assert(BACKLOG_ROW_GET(ty, 1)->cells[0].codepoint == 'z');
+   assert(BACKLOG_ROW_GET(ty, 2)->cells[0].codepoint == 'w' + 3);
+
+   _test_view_free(view, ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
    return 0;
 }
 

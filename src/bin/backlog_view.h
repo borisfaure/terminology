@@ -4,8 +4,9 @@
 /* The entries of a Termpty's backlog, over the pages of a backlog store
  * (see TermSrvBacklogPage in termsrv.h) that a source hands out: each entry
  * points into the mapping of its page, or into a shared read-only blank
- * while the page is not mapped. Only the pages around the viewport, and the
- * head, are kept mapped. Include termpty.h and termsrv.h first. */
+ * while the page is not mapped. Only the pages around the viewport are kept
+ * mapped, and at the bottom those that backlog_view_focus_set() tells.
+ * Include termpty.h and termsrv.h first. */
 
 typedef struct tag_BacklogView BacklogView;
 
@@ -43,6 +44,9 @@ typedef struct
    uint32_t                  last_w;     /* width the last of them was given */
    uint32_t                  generation; /* of the mapping, when they were
                                           * pointed at its cells */
+   uint32_t                  ready_from; /* the entries before point at the
+                                          * blank while a thread restores
+                                          * their cells */
    Eina_Bool                 failed;     /* could not be mapped, not asked
                                           * again before the range of pages
                                           * changes or the viewport moves */
@@ -85,6 +89,15 @@ struct tag_BacklogView
    Eina_Bool               released;      /* a release pass ran */
    uint32_t                release_anchor_id; /* anchor_id of the last pass */
    Ecore_Idler            *release_idler;
+   Eina_Bool               focused;
+   /* output reached the backlog since quiet_timer last looked */
+   Eina_Bool               output_seen;
+   /* armed while output keeps the view active */
+   Ecore_Timer            *quiet_timer;
+   /* a copy of the newest entry, that a local view points it at while it
+    * does not hold the head, tail_page_id */
+   Termcell               *tail;
+   uint32_t                tail_page_id;
 };
 
 /* A view filling the backlog of ty, which has no store of its own, from the
@@ -104,7 +117,8 @@ BacklogView *backlog_view_local_new(Termpty *ty, struct tag_BacklogStore *bs);
 Eina_Bool backlog_view_local_sync(BacklogView *view);
 
 /* A row was saved into the store, or the newest entry taken back: the
- * ring follows at the next backlog_view_local_follow(). */
+ * ring follows at the next backlog_view_local_follow(), and the view is
+ * active for a while. */
 void backlog_view_local_saved(BacklogView *view);
 
 /* Bring the ring of a view made by backlog_view_local_new() up to date,
@@ -118,14 +132,33 @@ backlog_view_local_follow(BacklogView *view)
 
 /* Make sure that the entry ts of the pty of a view made by
  * backlog_view_local_new() points at its cells rather than at the blank,
- * mapping its page if it is not, rebuilt if it was compressed. This only
- * points entries at cells: it does not sync, so it may be called in the
- * middle of a walk over the ring. Of the pages it maps beyond the window,
- * only the last one stays held; a walk over the whole scrollback thus
- * rebuilds every compressed page in turn, and the store keeps each rebuilt
- * copy for 60 s once let go of. Returns EINA_FALSE if the page could not be
- * mapped. */
+ * mapping its page if it is not, rebuilt if it was compressed. A compressed
+ * head is mapped at once while a thread restores it: its entries before
+ * backlog_store_page_ready_from() keep reading blank until the restore
+ * ends. This only points entries at cells: it does not sync, so it may be
+ * called in the middle of a walk over the ring. Of the pages it maps beyond
+ * what the view keeps, only the last one stays held, until the main loop
+ * runs again; a walk over the whole scrollback thus rebuilds every
+ * compressed page in turn, and the store keeps each rebuilt copy for 60 s
+ * once let go of. Returns EINA_FALSE if the page could not be mapped. */
 Eina_Bool backlog_view_entry_map(BacklogView *view, const Termsave *ts);
+
+/* Whether the terminal of the view has the focus. A view is active while
+ * focused, or after output reached its backlog: it goes quiet between
+ * BACKLOG_QUIET_SECONDS and twice that after the last output, as the timer
+ * that watches for output only looks once a period. At the bottom, an
+ * active view holds the head, and the page before it while the head has
+ * fewer entries than the screen has rows, but for tymuxd's own view, which
+ * renders nothing; a quiet one holds no page, so that the store may
+ * compress the head. Focusing a view asks for those pages at once. */
+void backlog_view_focus_set(BacklogView *view, Eina_Bool focus);
+Eina_Bool backlog_view_active_get(const BacklogView *view);
+
+#if defined(BINARY_TYTEST)
+/* Views go quiet after seconds without output, rather than after
+ * BACKLOG_QUIET_SECONDS. */
+void backlog_view_test_quiet_seconds_set(double seconds);
+#endif
 
 /* Lets go of every page and drops the entries of ty that point at them. */
 void backlog_view_free(BacklogView *view);

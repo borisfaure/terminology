@@ -1351,7 +1351,8 @@ termpty_cellrow_get(Termpty *ty, int y_requested, ssize_t *wret)
 }
 
 /* Write accessor: always returns the live (mutable) row, or NULL for a
- * backlog row of a pty without a store, whose cells termpty does not own.
+ * backlog row of a pty without a store, whose cells termpty does not own,
+ * or for the newest entry while the view does not hold its page.
  * A backlog row is in a page of the store, which is told of the write.
  * Snapshot was taken eagerly at BSU, so no per-write COW is needed here. */
 Termcell *
@@ -1362,7 +1363,9 @@ termpty_cellrow_get_writeable(Termpty *ty, int y_requested, ssize_t *wret)
 
    if (!ts)
      return cells;
-   if (!ty->backlog_store || !backlog_view_entry_map(ty->backlog_view, ts))
+   /* a copy of the newest entry: what is written there would be lost */
+   if (!ty->backlog_store || !backlog_view_entry_map(ty->backlog_view, ts) ||
+       (ts->cells == ty->backlog_view->tail))
      return NULL;
    backlog_store_page_dirty(ty->backlog_store, ts->page_id);
    return cells;
@@ -6269,6 +6272,8 @@ tytest_backlog_view_local_grow_moved(void)
         termpty_backlog_size_set(&ty, 0);
         termpty_backlog_store_backing_set(&ty, backing);
         termpty_backlog_size_set(&ty, 2000);
+        /* the view holds the head however long the test takes */
+        backlog_view_focus_set(ty.backlog_view, EINA_TRUE);
         geo = backlog_store_geometry(ty.backlog_store);
         _ty_padded_feed(&ty, 1, 50 + 23, 0);
         head = backlog_store_first_id(ty.backlog_store) +
@@ -6299,6 +6304,7 @@ tytest_backlog_view_local_grow_moved(void)
         termpty_backlog_store_backing_set(&ty, backing);
         /* 64 entries a page, 5 pages */
         termpty_backlog_size_set(&ty, 300);
+        backlog_view_focus_set(ty.backlog_view, EINA_TRUE);
         geo = backlog_store_geometry(ty.backlog_store);
         _ty_padded_feed(&ty, 1, 4 * 64 + 1 + 23, 0);
         prev = backlog_store_first_id(ty.backlog_store) + 3;
@@ -6467,6 +6473,8 @@ tytest_backlog_view_head_only(void)
         _ty_padded_feed(&ty, 1000 + i * 128, 1000 + i * 128 + 127, 0);
         termpty_backlog_follow(&ty);
         _ty_loop_run(0.01);
+        /* never focused, it holds the head while output flows */
+        assert(backlog_view_active_get(ty.backlog_view));
         assert(_ty_view_mapped_count(&ty) == 1);
         assert(ty.backlog_view->pages[ty.backlog_view->pages_count - 1]
                .mapped);
@@ -6508,10 +6516,13 @@ tytest_backlog_view_bottom_head_only(void)
    _ty_test_init(&ty, 80, 24);
    termpty_backlog_size_set(&ty, 0);
    termpty_backlog_size_set(&ty, 2000);
+   view = ty.backlog_view;
+   /* the terminal the user works in holds its head however long the test
+    * takes */
+   backlog_view_focus_set(view, EINA_TRUE);
    _ty_padded_feed(&ty, 1, 128 * 6, 0);
    termpty_backlog_follow(&ty);
    _ty_loop_run(0.01);
-   view = ty.backlog_view;
    assert(view->pages_count > 3);
    /* at the bottom, only the head */
    assert(_ty_view_mapped_count(&ty) == 1);
@@ -6536,6 +6547,396 @@ tytest_backlog_view_bottom_head_only(void)
    assert(_ty_view_mapped_count(&ty) == 1);
    _ty_backlog_rows_check(&ty);
    _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Runs the main loop until the view of ty went quiet, then lets its
+ * release pass run. */
+static void
+_ty_view_quiet_wait(Termpty *ty)
+{
+   int i;
+
+   for (i = 0; (i < 1000) && backlog_view_active_get(ty->backlog_view); i++)
+     _ty_loop_run(0.01);
+   assert(!backlog_view_active_get(ty->backlog_view));
+   _ty_loop_run(0.01);
+}
+
+static uint32_t
+_ty_store_head_id(Termpty *ty)
+{
+   return backlog_store_first_id(ty->backlog_store) +
+      backlog_store_count(ty->backlog_store) - 1;
+}
+
+/* Lets maintain see the last appends, then runs it as if nothing had been
+ * appended for an hour, until it has nothing left to do: a head that
+ * nobody holds is then compressed. */
+static void
+_ty_head_compress(Termpty *ty)
+{
+   double now = ecore_time_get();
+   int i;
+
+   backlog_store_maintain(ty->backlog_store, now);
+   for (i = 0; i < 1000; i++)
+     {
+        if (!backlog_store_maintain(ty->backlog_store, now + 3600.0))
+          break;
+        _ty_loop_run(0.01);
+     }
+   assert(!backlog_store_page_ready(ty->backlog_store,
+                                    _ty_store_head_id(ty)));
+}
+
+/* Test: at the bottom, an active view keeps the page before the head while
+ * the head holds fewer entries than the screen has rows, then only the
+ * head. */
+int
+tytest_backlog_view_active_short_head(void)
+{
+   BacklogView *view;
+   Termpty ty;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   /* 128 entries a page */
+   termpty_backlog_size_set(&ty, 2000);
+   view = ty.backlog_view;
+   backlog_view_focus_set(view, EINA_TRUE);
+   _ty_padded_feed(&ty, 1, 128 + 5 + 23, 0);
+   termpty_backlog_follow(&ty);
+   _ty_loop_run(0.01);
+   assert(view->pages_count == 2);
+   assert(view->pages[0].mapped && view->pages[1].mapped);
+
+   _ty_padded_feed(&ty, 1000, 1000 + 23, 0);
+   termpty_backlog_follow(&ty);
+   _ty_loop_run(0.01);
+   assert(view->pages_count == 2);
+   assert(!view->pages[0].mapped && view->pages[1].mapped);
+   _ty_backlog_rows_check(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: a view without the focus and without output for a while lets go
+ * of the head too, so that the store compresses it; its newest entry still
+ * reads, without the head being asked for again. */
+int
+tytest_backlog_view_quiet_releases(void)
+{
+   Termpty ty;
+   size_t memory;
+   ssize_t w = 0;
+   uint32_t head;
+   int i;
+
+   backlog_view_test_quiet_seconds_set(0.05);
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 100 + 23, 0);
+   termpty_backlog_follow(&ty);
+   assert(backlog_view_active_get(ty.backlog_view));
+   assert(_ty_view_mapped_count(&ty) == 1);
+   memory = backlog_store_memory_get(ty.backlog_store);
+
+   _ty_view_quiet_wait(&ty);
+   assert(_ty_view_mapped_count(&ty) == 0);
+   assert(_ty_backlog_number(&ty, 1) == 100);
+   _ty_head_compress(&ty);
+   assert(backlog_store_memory_get(ty.backlog_store) < memory);
+   assert(_ty_backlog_number(&ty, 1) == 100);
+   assert(_ty_view_mapped_count(&ty) == 0);
+   assert(!termpty_cellrow_get_writeable(&ty, -1, &w));
+
+   /* a read of an older row maps the head, which is let go of again */
+   head = _ty_store_head_id(&ty);
+   _ty_backlog_text(&ty, 2);
+   assert(_ty_view_mapped_count(&ty) == 1);
+   /* and so is a head read again while mapped, its release pass not
+    * scheduled by the mapping any more */
+   assert(ty.backlog_view->release_idler);
+   ecore_idler_del(ty.backlog_view->release_idler);
+   ty.backlog_view->release_idler = NULL;
+   assert(BACKLOG_ROW_GET(&ty, 3)->cells[0].codepoint == 0);
+   _ty_backlog_text(&ty, 3);
+   assert(ty.backlog_view->release_idler);
+   for (i = 0; (i < 1000) &&
+        !backlog_store_page_ready(ty.backlog_store, head); i++)
+     _ty_loop_run(0.01);
+   _ty_loop_run(0.01);
+   assert(_ty_view_mapped_count(&ty) == 0);
+   _ty_test_shutdown(&ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
+   return 0;
+}
+
+/* Test: a resize of a quiet terminal, whose compressed head ends with a
+ * line that wrapped, rejoins that line once. */
+int
+tytest_backlog_view_quiet_resize(void)
+{
+   const Termcell *cells;
+   Termpty ty;
+   ssize_t w = 0;
+   int i;
+
+   backlog_view_test_quiet_seconds_set(0.05);
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 100 + 23, 0);
+   _ty_feed(&ty, "\033[2J\033[H");
+   for (i = 0; i < 100; i++)
+     _ty_feed(&ty, "w");
+   _ty_feed(&ty, "\r\n");
+   for (i = 0; i < 22; i++)
+     _ty_feed(&ty, "z\r\n");
+   termpty_backlog_follow(&ty);
+   _ty_view_quiet_wait(&ty);
+   _ty_head_compress(&ty);
+   assert(_ty_view_mapped_count(&ty) == 0);
+   assert(BACKLOG_ROW_GET(&ty, 1)->w == 80);
+   assert(BACKLOG_ROW_GET(&ty, 1)->cells[79].att.autowrapped);
+
+   termpty_resize(&ty, 120, 24);
+   /* the whole line, once, scrolled back off the screen it fills */
+   cells = termpty_cellrow_get(&ty, -1, &w);
+   assert(cells && (w == 100) && (cells[99].codepoint == 'w'));
+   assert(_ty_backlog_number(&ty, 2) == 100);
+   _ty_backlog_rows_check(&ty);
+   _ty_backlog_pages_check(&ty);
+   _ty_test_shutdown(&ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
+   return 0;
+}
+
+/* Test: a line saved into a compressed head is read at once, along with
+ * the newest entry before it, while the older entries read blank until the
+ * thread restoring the head is done. */
+int
+tytest_backlog_view_restoring_reads(void)
+{
+   const char *mapped, *older;
+   Termpty ty;
+   uint32_t head;
+   size_t size;
+   int i;
+
+   backlog_view_test_quiet_seconds_set(0.05);
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 100 + 23, 0);
+   termpty_backlog_follow(&ty);
+   _ty_view_quiet_wait(&ty);
+   _ty_head_compress(&ty);
+   head = _ty_store_head_id(&ty);
+
+   /* 101 leaves the screen */
+   _ty_padded_feed(&ty, 2000, 2000, 0);
+   termpty_backlog_follow(&ty);
+   assert(!backlog_store_page_ready(ty.backlog_store, head));
+   assert(_ty_view_mapped_count(&ty) == 1);
+   assert(_ty_backlog_number(&ty, 1) == 101);
+   assert(_ty_backlog_number(&ty, 2) == 100);
+   assert(_ty_backlog_text(&ty, 3)[0] == '\0');
+   /* not even zeros of the mapping the thread writes to */
+   mapped = (const char *)backlog_store_page_get(ty.backlog_store, head);
+   size = backlog_store_page_map_size(ty.backlog_store, head);
+   older = (const char *)BACKLOG_ROW_GET(&ty, 3)->cells;
+   assert((older < mapped) || (older >= mapped + size));
+
+   for (i = 0; (i < 1000) &&
+        !backlog_store_page_ready(ty.backlog_store, head); i++)
+     _ty_loop_run(0.01);
+   assert(backlog_store_page_ready(ty.backlog_store, head));
+   for (i = 1; i <= 101; i++)
+     assert(_ty_backlog_number(&ty, i) == 102 - i);
+   _ty_backlog_rows_check(&ty);
+   _ty_test_shutdown(&ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
+   return 0;
+}
+
+/* Test: output that seals a quiet, compressed head within one follow: the
+ * head's entries are taken in full, the newest no longer points at the copy
+ * made when the head was let go of, and the old head comes back as the page
+ * before the new short head. */
+int
+tytest_backlog_view_quiet_head_sealed(void)
+{
+   const Termcell *tail;
+   BacklogView *view;
+   Termpty ty;
+   uint32_t old_head;
+   int i;
+
+   backlog_view_test_quiet_seconds_set(0.05);
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   /* 128 entries a page */
+   termpty_backlog_size_set(&ty, 2000);
+   view = ty.backlog_view;
+   _ty_padded_feed(&ty, 1, 100 + 23, 0);
+   termpty_backlog_follow(&ty);
+   _ty_view_quiet_wait(&ty);
+   _ty_head_compress(&ty);
+   old_head = _ty_store_head_id(&ty);
+   tail = BACKLOG_ROW_GET(&ty, 1)->cells;
+   assert(tail == view->tail);
+
+   /* 101 to 140 leave the screen: 28 fill the head, 12 start a new one */
+   _ty_padded_feed(&ty, 124, 163, 0);
+   termpty_backlog_follow(&ty);
+   assert(_ty_store_head_id(&ty) == old_head + 1);
+   assert(view->pages_count == 2);
+   assert(!view->tail);
+   assert(BACKLOG_ROW_GET(&ty, 1)->cells != tail);
+   assert(termpty_backlog_length(&ty) == 140);
+   _ty_backlog_rows_check(&ty);
+   for (i = 1; i <= 12; i++)
+     assert(_ty_backlog_number(&ty, i) == 141 - i);
+
+   for (i = 0; (i < 1000) && !(view->pages[0].mapped &&
+        backlog_store_page_ready(ty.backlog_store, old_head)); i++)
+     _ty_loop_run(0.01);
+   assert(view->pages[0].mapped && view->pages[1].mapped);
+   for (i = 1; i <= 140; i++)
+     assert(_ty_backlog_number(&ty, i) == 141 - i);
+   _ty_backlog_rows_check(&ty);
+   _ty_backlog_pages_check(&ty);
+   _ty_test_shutdown(&ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
+   return 0;
+}
+
+/* Test: a terminal without the focus that keeps printing stays active even
+ * though nothing reads its ring: its head is held, and not compressed. */
+int
+tytest_backlog_view_busy_unread(void)
+{
+   BacklogView *view;
+   Termpty ty;
+   uint32_t head;
+   double now;
+   int i;
+
+   /* a line every fifth of the quiet delay */
+   backlog_view_test_quiet_seconds_set(0.2);
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 50 + 23, 0);
+   termpty_backlog_follow(&ty);
+   view = ty.backlog_view;
+   head = _ty_store_head_id(&ty);
+   for (i = 0; i < 20; i++)
+     {
+        _ty_padded_feed(&ty, 100 + i, 100 + i, 0);
+        _ty_loop_run(0.04);
+        assert(backlog_view_active_get(view));
+        assert(view->pages[view->pages_count - 1].mapped);
+     }
+   now = ecore_time_get();
+   backlog_store_maintain(ty.backlog_store, now);
+   backlog_store_maintain(ty.backlog_store, now + 3600.0);
+   _ty_loop_run(0.01);
+   assert(head == _ty_store_head_id(&ty));
+   assert(backlog_store_page_ready(ty.backlog_store, head));
+
+   /* once it stops, it goes quiet */
+   _ty_view_quiet_wait(&ty);
+   _ty_head_compress(&ty);
+   _ty_test_shutdown(&ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
+   return 0;
+}
+
+/* Test: focusing a quiet terminal whose head is compressed starts its
+ * restore at once, and the head ends mapped and ready without anything
+ * being printed. */
+int
+tytest_backlog_view_focus_in_restores(void)
+{
+   BacklogView *view;
+   Termpty ty;
+   uint32_t head;
+   int i;
+
+   backlog_view_test_quiet_seconds_set(0.05);
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 100 + 23, 0);
+   termpty_backlog_follow(&ty);
+   view = ty.backlog_view;
+   _ty_view_quiet_wait(&ty);
+   _ty_head_compress(&ty);
+   head = _ty_store_head_id(&ty);
+
+   backlog_view_focus_set(view, EINA_TRUE);
+   assert(backlog_view_active_get(view));
+   assert(backlog_store_page_ready_from(ty.backlog_store, head) > 0);
+   for (i = 0; (i < 1000) && !view->pages[view->pages_count - 1].mapped;
+        i++)
+     _ty_loop_run(0.01);
+   assert(view->pages[view->pages_count - 1].mapped);
+   assert(backlog_store_page_ready(ty.backlog_store, head));
+   for (i = 1; i <= 100; i++)
+     assert(_ty_backlog_number(&ty, i) == 101 - i);
+   /* focused, it stays so */
+   _ty_loop_run(0.2);
+   assert(view->pages[view->pages_count - 1].mapped);
+   _ty_test_shutdown(&ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
+   return 0;
+}
+
+/* Test: tymuxd's own view renders nothing, so even active at the bottom
+ * with a short head it holds only the head: the compressed page before it
+ * is neither held nor rebuilt, and the head is restored without waiting. */
+int
+tytest_backlog_view_daemon_short_head(void)
+{
+#if defined(__linux__)
+   BacklogView *view;
+   Termpty ty;
+   uint32_t head;
+
+   backlog_view_test_quiet_seconds_set(0.05);
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_store_backing_set(&ty, BACKLOG_STORE_MEMFD);
+   /* 128 entries a page */
+   termpty_backlog_size_set(&ty, 2000);
+   ty.backlog_head_only = 1;
+   view = ty.backlog_view;
+   /* a head short of a screen, yet worth compressing */
+   _ty_padded_feed(&ty, 1, 128 + 20 + 23, 0);
+   termpty_backlog_follow(&ty);
+   _ty_view_quiet_wait(&ty);
+   _ty_head_compress(&ty);
+   head = _ty_store_head_id(&ty);
+   assert(view->pages_count == 2);
+   assert(!backlog_store_page_ready(ty.backlog_store, head - 1));
+
+   /* 149 leaves the screen */
+   _ty_padded_feed(&ty, 2000, 2000, 0);
+   termpty_backlog_follow(&ty);
+   assert(backlog_view_active_get(view));
+   assert(view->pages[1].mapped);
+   assert(backlog_store_page_ready_from(ty.backlog_store, head) > 0);
+   _ty_loop_run(0.01);
+   assert(!view->pages[0].mapped);
+   assert(!backlog_store_page_ready(ty.backlog_store, head - 1));
+   assert(!backlog_store_page_map_size(ty.backlog_store, head - 1));
+   _ty_test_shutdown(&ty);
+   backlog_view_test_quiet_seconds_set(BACKLOG_QUIET_SECONDS);
+#endif
    return 0;
 }
 

@@ -258,7 +258,11 @@ tytest_tymux_start(const char *name, int cols, int rows,
         _config->scrollback = DAEMON_SCROLLBACK;
      }
    *ts = termtymux_new(name, cols, rows, _config, TSRV_ATTACH_HIJACK, ty);
-   return *ts != NULL;
+   if (!*ts)
+     return EINA_FALSE;
+   /* the terminal the user works in, whose view holds the head */
+   backlog_view_focus_set((*ts)->view, EINA_TRUE);
+   return EINA_TRUE;
 }
 
 static Eina_Bool
