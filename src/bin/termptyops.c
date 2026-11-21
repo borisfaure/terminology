@@ -54,7 +54,7 @@ termpty_cells_clear(Termpty *ty, Termcell *cells, int count)
 
 
 void
-termpty_text_scroll(Termpty *ty, Eina_Bool clear)
+termpty_text_scroll(Termpty *ty)
 {
    Termcell *cells = NULL;
    int start_y = 0, end_y = ty->h - 1;
@@ -76,8 +76,7 @@ termpty_text_scroll(Termpty *ty, Eina_Bool clear)
      {
         // screen is a circular buffer now
         cells = &(ty->screen[ty->circular_offset * ty->w]);
-        if (clear)
-          termpty_cells_clear(ty, cells, ty->w);
+        termpty_cells_clear(ty, cells, ty->w);
 
         ty->circular_offset++;
         if (ty->circular_offset >= ty->h)
@@ -106,13 +105,12 @@ termpty_text_scroll(Termpty *ty, Eina_Bool clear)
              cells2 = &(TERMPTY_SCREEN(ty, x, y));
              memcpy(cells2, cells, w * sizeof(Termcell));
           }
-        if (clear)
-          termpty_cells_clear(ty, cells, w);
+        termpty_cells_clear(ty, cells, w);
      }
 }
 
 void
-termpty_text_scroll_rev(Termpty *ty, Eina_Bool clear)
+termpty_text_scroll_rev(Termpty *ty)
 {
    Termcell *cells;
    int start_y = ty->termstate.top_margin, end_y = ty->h - 1;
@@ -132,8 +130,7 @@ termpty_text_scroll_rev(Termpty *ty, Eina_Bool clear)
           ty->circular_offset = ty->h - 1;
 
         cells = &(ty->screen[ty->circular_offset * ty->w]);
-        if (clear)
-          termpty_cells_clear(ty, cells, ty->w);
+        termpty_cells_clear(ty, cells, ty->w);
      }
    else
      {
@@ -157,8 +154,7 @@ termpty_text_scroll_rev(Termpty *ty, Eina_Bool clear)
              cells2 = &(TERMPTY_SCREEN(ty, x, y));
              memcpy(cells2, cells, w * sizeof(Termcell));
           }
-        if (clear)
-          termpty_cells_clear(ty, cells, w);
+        termpty_cells_clear(ty, cells, w);
      }
 }
 
@@ -181,7 +177,7 @@ _scroll_region_get(const Termpty *ty, int *start_y, int *end_y,
             (ty->termstate.right_margin == 0));
 }
 
-/* As n termpty_text_scroll(ty, EINA_TRUE), moving each row of a region
+/* As n termpty_text_scroll(ty), moving each row of a region
  * once rather than n times. */
 void
 termpty_text_scroll_lines(Termpty *ty, int n)
@@ -191,7 +187,7 @@ termpty_text_scroll_lines(Termpty *ty, int n)
    if ((n <= 1) || !_scroll_region_get(ty, &start_y, &end_y, &x, &w))
      {
         for (i = 0; i < n; i++)
-          termpty_text_scroll(ty, EINA_TRUE);
+          termpty_text_scroll(ty);
         return;
      }
    for (i = 0; i < n; i++)
@@ -213,7 +209,7 @@ termpty_text_scroll_lines(Termpty *ty, int n)
      termpty_cells_clear(ty, &(TERMPTY_SCREEN(ty, x, y)), w);
 }
 
-/* As n termpty_text_scroll_rev(ty, EINA_TRUE). */
+/* As n termpty_text_scroll_rev(ty). */
 void
 termpty_text_scroll_rev_lines(Termpty *ty, int n)
 {
@@ -222,7 +218,7 @@ termpty_text_scroll_rev_lines(Termpty *ty, int n)
    if ((n <= 1) || !_scroll_region_get(ty, &start_y, &end_y, &x, &w))
      {
         for (i = 0; i < n; i++)
-          termpty_text_scroll_rev(ty, EINA_TRUE);
+          termpty_text_scroll_rev(ty);
         return;
      }
    for (i = 0; i < n; i++)
@@ -242,7 +238,7 @@ termpty_text_scroll_rev_lines(Termpty *ty, int n)
 }
 
 void
-termpty_text_scroll_test(Termpty *ty, Eina_Bool clear)
+termpty_text_scroll_test(Termpty *ty)
 {
    int e = ty->h;
 
@@ -252,7 +248,7 @@ termpty_text_scroll_test(Termpty *ty, Eina_Bool clear)
    if (ty->cursor_state.cy == e)
      {
         /* Stepped off the bottom of the scrolling region: scroll it. */
-        termpty_text_scroll(ty, clear);
+        termpty_text_scroll(ty);
         ty->cursor_state.cy = e - 1;
      }
    else if (ty->cursor_state.cy >= ty->h)
@@ -269,7 +265,7 @@ termpty_text_scroll_test(Termpty *ty, Eina_Bool clear)
 }
 
 void
-termpty_text_scroll_rev_test(Termpty *ty, Eina_Bool clear)
+termpty_text_scroll_rev_test(Termpty *ty)
 {
    int b = 0;
 
@@ -277,7 +273,7 @@ termpty_text_scroll_rev_test(Termpty *ty, Eina_Bool clear)
      b = ty->termstate.top_margin;
    if (ty->cursor_state.cy < b)
      {
-        termpty_text_scroll_rev(ty, clear);
+        termpty_text_scroll_rev(ty);
         ty->cursor_state.cy = b;
         TERMPTY_RESTRICT_FIELD(ty->cursor_state.cy, 0, ty->h);
      }
@@ -502,7 +498,7 @@ termpty_text_append_known_ascii(Termpty *ty, const Eina_Unicode *codepoints,
              ty->cursor_state.wrapnext = 0;
              ty->cursor_state.cx = origin;
              ty->cursor_state.cy++;
-             termpty_text_scroll_test(ty, EINA_TRUE);
+             termpty_text_scroll_test(ty);
              cells = &(TERMPTY_SCREEN(ty, 0, ty->cursor_state.cy));
              wrapped = EINA_TRUE;
           }

@@ -331,7 +331,7 @@ _handle_cursor_control(Termpty *ty, const Eina_Unicode *cc)
          if (ty->termstate.crlf)
            _cursor_to_start_of_line(ty);
          ty->cursor_state.cy++;
-         termpty_text_scroll_test(ty, EINA_TRUE);
+         termpty_text_scroll_test(ty);
          return;
       case 0x0d: // CR  '\r' (carriage ret)
          DBG("->CR");
@@ -6561,20 +6561,20 @@ _handle_esc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
         DBG("move to prev line");
         ty->cursor_state.wrapnext = 0;
         ty->cursor_state.cy--;
-        termpty_text_scroll_rev_test(ty, EINA_TRUE);
+        termpty_text_scroll_rev_test(ty);
         return 1;
       case 'D': // move to next line
         DBG("move to next line");
         ty->cursor_state.wrapnext = 0;
         ty->cursor_state.cy++;
-        termpty_text_scroll_test(ty, EINA_TRUE);
+        termpty_text_scroll_test(ty);
         return 1;
       case 'E': // NEL
         DBG("NEL");
         ty->cursor_state.wrapnext = 0;
         _cursor_to_start_of_line(ty);
         ty->cursor_state.cy++;
-        termpty_text_scroll_test(ty, EINA_TRUE);
+        termpty_text_scroll_test(ty);
         return 1;
       case 'Z': // same a 'ESC [ Pn c'
         _term_txt_write(ty, "\033[?1;2C");
