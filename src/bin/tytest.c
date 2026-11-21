@@ -42,6 +42,7 @@ static struct {
        { "backlog_append_fail", tytest_backlog_append_fail},
        { "backlog_clear_ids", tytest_backlog_clear_ids},
        { "backlog_view_head_only", tytest_backlog_view_head_only},
+       { "backlog_view_bottom_head_only", tytest_backlog_view_bottom_head_only},
        { "backlog_wide_entry_rows", tytest_backlog_wide_entry_rows},
        { "backlog_wide_entry_edges", tytest_backlog_wide_entry_edges},
        { "backlog_external", tytest_backlog_external},

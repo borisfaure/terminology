@@ -540,11 +540,17 @@ _anchor_index(const BacklogView *view)
 }
 
 static Eina_Bool
+_window_head_only(const BacklogView *view)
+{
+   return view->ty->backlog_head_only || !view->viewport_scrolled;
+}
+
+static Eina_Bool
 _page_kept(const BacklogView *view, const BacklogViewPage *page)
 {
    if (_page_is_head(view, page))
      return EINA_TRUE;
-   if (view->ty->backlog_head_only)
+   if (_window_head_only(view))
      return EINA_FALSE;
    return backlog_window_keeps((int)(page - view->pages), _anchor_index(view));
 }
@@ -598,7 +604,7 @@ _pages_request_next(BacklogView *view)
    if (_page_wanted(&view->pages[view->pages_count - 1]))
      page = &view->pages[view->pages_count - 1];
    for (d = 0; d <= BACKLOG_KEEP_BEHIND && !page &&
-        !view->ty->backlog_head_only; d++)
+        !_window_head_only(view); d++)
      {
         i = anchor - d;
         if (i >= 0 && _page_wanted(&view->pages[i]))
@@ -630,7 +636,7 @@ _window_update(BacklogView *view)
      return;
    if (view->released && view->release_anchor_id >= view->pages[0].id)
      release_index = (int)(view->release_anchor_id - view->pages[0].id);
-   if (view->ty->backlog_head_only ||
+   if (_window_head_only(view) ||
        backlog_window_needs_pass(_anchor_index(view), release_index))
      _release_pass_schedule(view);
    _pages_request_next(view);
@@ -1774,6 +1780,8 @@ tytest_backlog_view_page_refused(void)
    BacklogView *view = _test_view_new(ty, &src);
 
    src.connected = EINA_TRUE;
+   /* scrolled back, for the pages behind the head to be wanted */
+   view->viewport_scrolled = EINA_TRUE;
    _pages_range_set(view, 0, 2);
    assert(_test_sent(&src.page_requests) == 1);
    assert(src.page_request_id == 1);

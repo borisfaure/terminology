@@ -12,6 +12,7 @@ int tytest_backlog_long_wrap(void);
 int tytest_backlog_append_fail(void);
 int tytest_backlog_clear_ids(void);
 int tytest_backlog_view_head_only(void);
+int tytest_backlog_view_bottom_head_only(void);
 int tytest_backlog_wide_entry_rows(void);
 int tytest_backlog_wide_entry_edges(void);
 int tytest_backlog_external(void);

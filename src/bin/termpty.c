@@ -12,6 +12,7 @@
 #include "termsrv.h"
 #include "backlog_store.h"
 #include "backlog_view.h"
+#include "backlog_window.h"
 #include "utf8.h"
 #include "simd/simd.h"
 #include "keyin.h"
@@ -5272,6 +5273,7 @@ _ty_lines_get(Termpty *ty, Ty_Line *lines, int max)
           {
              const Termsave *ts = BACKLOG_ROW_GET(ty, -y);
 
+             backlog_view_entry_map(ty->backlog_view, ts);
              cells = ts->cells;
              w = ts->w;
           }
@@ -5982,7 +5984,7 @@ tytest_backlog_view_local_compressed_read(void)
    assert(backlog_store_count(ty.backlog_store) == 10);
    assert(!backlog_store_page_ready(ty.backlog_store, first));
    assert(!backlog_store_page_ready(ty.backlog_store, first + 4));
-   assert(_ty_store_compressed_count(&ty) == 10 - 3);
+   assert(_ty_store_compressed_count(&ty) == 10 - 1);
    _ty_backlog_ring_readable(&ty);
 
    assert(!strcmp(_ty_backlog_text(&ty, len), "1"));
@@ -6003,7 +6005,7 @@ tytest_backlog_view_local_compressed_read(void)
    assert(backlog_store_page_ready(ty.backlog_store, first));
    _ty_backlog_settle(&ty);
    assert(!backlog_store_page_ready(ty.backlog_store, first));
-   assert(_ty_store_compressed_count(&ty) == 10 - 3);
+   assert(_ty_store_compressed_count(&ty) == 10 - 1);
    _ty_backlog_ring_readable(&ty);
 
    _ty_test_shutdown(&ty);
@@ -6441,11 +6443,14 @@ tytest_backlog_view_head_only(void)
    _ty_test_init(&ty, 80, 24);
    termpty_backlog_size_set(&ty, 0);
    termpty_backlog_size_set(&ty, 2000);
-   /* the window around the bottom, for a pty that is rendered */
+   /* the window around a scrolled back viewport */
    _ty_padded_feed(&ty, 1, 128 * 6, 0);
    termpty_backlog_follow(&ty);
    _ty_loop_run(0.01);
    assert(ty.backlog_view->pages_count > 3);
+   termpty_backlog_viewport_set(&ty, 1);
+   for (i = 0; i < 500 && ty.backlog_view->page_pending; i++)
+     _ty_loop_run(0.01);
    assert(_ty_view_mapped_count(&ty) > 1);
 
    ty.backlog_head_only = 1;
@@ -6475,6 +6480,50 @@ tytest_backlog_view_head_only(void)
    assert(cells && (w == 100) && (cells[99].codepoint == 'w'));
    cells = termpty_cellrow_get(&ty, -2, &w);
    assert(cells && (cells[0].codepoint != 'w'));
+   _ty_loop_run(0.01);
+   assert(_ty_view_mapped_count(&ty) == 1);
+   _ty_backlog_rows_check(&ty);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: a view at the bottom keeps only the head mapped, the window behind
+ * it comes back as soon as it is scrolled back, and goes again at the
+ * bottom. */
+int
+tytest_backlog_view_bottom_head_only(void)
+{
+   BacklogView *view;
+   Termpty ty;
+   int i, len;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   termpty_backlog_size_set(&ty, 2000);
+   _ty_padded_feed(&ty, 1, 128 * 6, 0);
+   termpty_backlog_follow(&ty);
+   _ty_loop_run(0.01);
+   view = ty.backlog_view;
+   assert(view->pages_count > 3);
+   /* at the bottom, only the head */
+   assert(_ty_view_mapped_count(&ty) == 1);
+   assert(view->pages[view->pages_count - 1].mapped);
+
+   /* one row back: the window behind the head comes back */
+   termpty_backlog_viewport_set(&ty, 1);
+   for (i = 0; i < 500 && view->page_pending; i++)
+     _ty_loop_run(0.01);
+   assert(_ty_view_mapped_count(&ty) == 1 + BACKLOG_KEEP_BEHIND);
+
+   /* back at the bottom after moving less than the hysteresis */
+   termpty_backlog_viewport_set(&ty, 0);
+   _ty_loop_run(0.01);
+   assert(_ty_view_mapped_count(&ty) == 1);
+
+   /* a read beyond the head is served, then let go of */
+   len = termpty_backlog_length(&ty);
+   assert(_ty_backlog_number(&ty, len) == 1);
+   assert(_ty_view_mapped_count(&ty) == 2);
    _ty_loop_run(0.01);
    assert(_ty_view_mapped_count(&ty) == 1);
    _ty_backlog_rows_check(&ty);
