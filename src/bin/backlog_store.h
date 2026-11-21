@@ -69,11 +69,13 @@ typedef enum
  * starts a new one: it does when backlog_store_pop() emptied the head.
  * refs tells whether the cells may hold hyperlink ids or blocks, which the
  * store then counts: without, they are not looked at, and must hold none.
- * What was done is told in *saved, unless it is NULL. Appending to a
- * compressed head starts its restore: if its thread cannot start, the
- * restore ends at once, and the prefetch callback and the waiters of
- * backlog_store_page_fd_async() are called from within this call, as they
- * may be from page_get, newest_get, page_prefetch and page_fd_async.
+ * What was done is told in *saved, unless it is NULL. Appending to a head
+ * being compressed never waits for the compression, whose result is then
+ * dropped. Appending to a compressed head starts its restore: if its
+ * thread cannot start, the restore ends at once, and the prefetch callback
+ * and the waiters of backlog_store_page_fd_async() are called from within
+ * this call, as they may be from page_get, newest_get, page_prefetch and
+ * page_fd_async.
  * Returns EINA_FALSE if the row could not be stored. */
 Eina_Bool backlog_store_append(BacklogStore *bs, const Termcell *cells,
                                ssize_t w, BacklogStoreJoin join,
@@ -115,7 +117,8 @@ const Termcell *backlog_store_head_tail_get(const BacklogStore *bs,
 
 /* Tell the store that cells of page_id were written to, through a mapping
  * that backlog_store_page_get() returned: a compressed copy of the page is
- * stale, and is dropped. A head being restored is waited for. */
+ * stale, and is dropped. A head being compressed or restored is waited
+ * for. */
 void backlog_store_page_dirty(BacklogStore *bs, uint32_t page_id);
 
 /* The bytes that the store's pages use: the cells and headers of the raw
