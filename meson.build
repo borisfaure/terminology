@@ -96,18 +96,14 @@ if cc.has_function('evas_object_textgrid_ligatures_set', dependencies: evas_dep)
   config_data.set('HAVE_TEXTGRID_LIGATURES', 1)
 endif
 
-if get_option('simd-avx2')
-  if host_machine.cpu_family() != 'x86_64'
-    error('simd-avx2 is only supported on x86_64')
-  endif
-  # Eina gained EINA_CPU_AVX2 after 1.28.1, and git builds of that period
-  # report the same version, so the symbol is probed rather than the version.
-  if not cc.has_header_symbol('Eina.h', 'EINA_CPU_AVX2',
-                              dependencies: eina_dep)
-    error('simd-avx2 needs an Eina that provides EINA_CPU_AVX2 ' +
-          '(EFL newer than 1.28.1)')
-  endif
-  add_project_arguments('-DTERMINOLOGY_ENABLE_AVX2', language: 'c')
+# The AVX2 kernels are always built on x86_64, each one compiled for AVX2 by a
+# target attribute so that the rest of the binary stays baseline x86-64, and
+# chosen at run time. Eina gained EINA_CPU_AVX2 after 1.28.1, and git builds
+# of that period report the same version, so the symbol is probed rather than
+# the version; without it the compiler's own CPU probe is used.
+if host_machine.cpu_family() == 'x86_64' and cc.has_header_symbol(
+     'Eina.h', 'EINA_CPU_AVX2', dependencies: eina_dep)
+  add_project_arguments('-DTERMINOLOGY_HAVE_EINA_CPU_AVX2', language: 'c')
 endif
 
 if cc.has_function('mkstemps')

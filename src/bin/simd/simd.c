@@ -13,6 +13,19 @@ static Eina_Bool _use_simd = EINA_FALSE;
 static Eina_Bool _use_avx2 = EINA_FALSE;
 #endif
 
+#if defined(TERMINOLOGY_HAVE_AVX2)
+Eina_Bool
+simd_avx2_supported(void)
+{
+#if defined(TERMINOLOGY_HAVE_EINA_CPU_AVX2)
+   return (eina_cpu_features_get() & EINA_CPU_AVX2) ? EINA_TRUE : EINA_FALSE;
+#else
+   __builtin_cpu_init();
+   return __builtin_cpu_supports("avx2") ? EINA_TRUE : EINA_FALSE;
+#endif
+}
+#endif
+
 void
 simd_init(void)
 {
@@ -24,8 +37,7 @@ simd_init(void)
      _use_simd = EINA_FALSE;
 #endif
 #if defined(TERMINOLOGY_HAVE_AVX2)
-   _use_avx2 = (_use_simd && (eina_cpu_features_get() & EINA_CPU_AVX2))
-      ? EINA_TRUE : EINA_FALSE;
+   _use_avx2 = (_use_simd && simd_avx2_supported()) ? EINA_TRUE : EINA_FALSE;
 #endif
 }
 
@@ -495,7 +507,7 @@ _test_ref_widen(void)
 
 typedef struct tag_SimdVector
 {
-   Eina_Cpu_Features required;
+   Eina_Bool (*supported)(void); /* NULL: always */
    size_t (*scan)(const unsigned char *buf, size_t len);
    size_t (*scan_u32)(const Eina_Unicode *buf, size_t len);
    size_t (*rscan)(const unsigned char *buf, size_t len);
@@ -506,7 +518,7 @@ typedef struct tag_SimdVector
 
 static const SimdVector _vectors[] = {
 #if defined(TERMINOLOGY_HAVE_NEON)
-   { 0,
+   { NULL,
      simd_scan_plain_ascii_neon,
      simd_scan_plain_ascii_u32_neon,
      simd_rscan_nonzero_neon,
@@ -514,7 +526,7 @@ static const SimdVector _vectors[] = {
      simd_widen_ascii_neon },
 #endif
 #if defined(TERMINOLOGY_HAVE_SSE2)
-   { 0,
+   { NULL,
      simd_scan_plain_ascii_sse2,
      simd_scan_plain_ascii_u32_sse2,
      simd_rscan_nonzero_sse2,
@@ -522,7 +534,7 @@ static const SimdVector _vectors[] = {
      simd_widen_ascii_sse2 },
 #endif
 #if defined(TERMINOLOGY_HAVE_AVX2)
-   { EINA_CPU_AVX2,
+   { simd_avx2_supported,
      simd_scan_plain_ascii_avx2,
      simd_scan_plain_ascii_u32_avx2,
      simd_rscan_nonzero_avx2,
@@ -777,7 +789,7 @@ tytest_simd_parity(void)
 
            /* Calls the kernels directly, so a kernel set the CPU lacks must
             * be skipped here whatever TERMINOLOGY_SIMD_DISABLE says. */
-           if ((eina_cpu_features_get() & set->required) != set->required)
+           if (set->supported && !set->supported())
              continue;
            _test_scan(set);
            _test_scan_u32(set);

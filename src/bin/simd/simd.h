@@ -15,10 +15,15 @@
 #endif
 #if defined(__x86_64__)
 # define TERMINOLOGY_HAVE_SSE2 1
-/* AVX2 is optional (-Dsimd-avx2=true) and probed at runtime by simd_init(). */
-# if defined(TERMINOLOGY_ENABLE_AVX2)
-#  define TERMINOLOGY_HAVE_AVX2 1
-# endif
+/* AVX2 is not baseline: its kernels are built with a target attribute, and
+ * used when simd_avx2_supported() says the CPU has it. */
+# define TERMINOLOGY_HAVE_AVX2 1
+#endif
+
+#if defined(TERMINOLOGY_HAVE_AVX2)
+/* Whether the CPU runs the AVX2 kernels, whatever TERMINOLOGY_SIMD_DISABLE
+ * says. */
+Eina_Bool simd_avx2_supported(void);
 #endif
 
 /* Index of the first byte that is not plain printable ASCII (0x20..0x7e),
