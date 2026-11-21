@@ -345,11 +345,23 @@ _append_ascii_run(Termpty *ty, Termcell *cells, const Eina_Unicode *cp, int n,
                   int max_right)
 {
    Termatt att = ty->termstate.att;
+   uint64_t att_lo;
+   uint32_t att_hi;
    int cx = ty->cursor_state.cx;
    int k;
 
+   _Static_assert(sizeof(Termatt) == sizeof(att_lo) + sizeof(att_hi),
+                  "Termatt is copied as a 64 and a 32 bit word");
+
    /* Nothing in 0x20..0x7e is ever double width. */
    att.dblwidth = 0;
+   /* Copied through two words held in registers: the compiler otherwise
+    * clears the bit in att, on the stack, once per cell, and reads att back
+    * as wider words in the same iteration. The CPU cannot forward a byte
+    * store to a wider load, which then waits for it to reach the cache. */
+   memcpy(&att_lo, &att, sizeof(att_lo));
+   memcpy(&att_hi, (const unsigned char *)&att + sizeof(att_lo),
+          sizeof(att_hi));
 
    for (k = 0; k < n; k++)
      {
@@ -359,7 +371,9 @@ _append_ascii_run(Termpty *ty, Termcell *cells, const Eina_Unicode *cp, int n,
         if (EINA_UNLIKELY(dst->att.link_id))
           term_link_refcount_dec(ty, dst->att.link_id, 1);
         dst->codepoint = cp[k];
-        dst->att = att;
+        memcpy(&dst->att, &att_lo, sizeof(att_lo));
+        memcpy((unsigned char *)&dst->att + sizeof(att_lo), &att_hi,
+               sizeof(att_hi));
      }
 
    /* Recorded before the cursor moves, as the per-character path does. */
