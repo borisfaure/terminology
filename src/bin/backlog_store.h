@@ -7,6 +7,10 @@
  * to. Include termpty.h and termsrv.h first. */
 typedef struct tag_BacklogStore BacklogStore;
 
+/* A head that nobody holds is compressed once nothing was appended to it
+ * for this long. */
+#define BACKLOG_QUIET_SECONDS 10.0
+
 typedef enum
 {
    /* pages in anonymous memory, for a store read in-process: it holds no
@@ -87,13 +91,22 @@ const BacklogStoreGeometry *backlog_store_geometry(const BacklogStore *bs);
 void backlog_store_scrollback_set(BacklogStore *bs, uint32_t scrollback);
 
 /* The cells of the newest entry, in the head page, its width in *w and the
- * id of the head in *page_id. The cells may move when backlog_store_append()
+ * id of the head in *page_id. A compressed head is restored first, which
+ * waits for zlib. The cells may move when backlog_store_append()
  * grows the head's mapping, which backlog_store_moved_cb_set() reports.
  * Returns NULL if the head holds no entry, as when it is new or
  * backlog_store_pop() emptied it: backlog_store_append() always leaves one
  * there. */
 Termcell *backlog_store_newest_get(BacklogStore *bs, uint32_t *w,
                                    uint32_t *page_id);
+
+/* The cells of the newest entry and its width in *w, whatever state the
+ * head is in: a compressed head keeps them aside. Valid until the next call
+ * that may restore the head (append, pop, page_get, page_fd, page_fd_async,
+ * page_dirty, newest_get), free, or a return to the main loop. Returns
+ * NULL, and 0 in *w, if there is no entry. */
+const Termcell *backlog_store_head_tail_get(const BacklogStore *bs,
+                                            uint32_t *w);
 
 /* Tell the store that cells of page_id were written to, through a mapping
  * that backlog_store_page_get() returned: a compressed copy of the page is
@@ -168,7 +181,8 @@ Eina_Bool backlog_store_page_fd_async(BacklogStore *bs, uint32_t page_id,
                                       void *data);
 
 /* The mapping of page_id. A compressed page is rebuilt first, into
- * anonymous memory or into the memfd that backlog_store_page_fd() returns.
+ * anonymous memory or into the memfd that backlog_store_page_fd() returns;
+ * a compressed head is restored as the head itself, never as a copy.
  * Hold the page to keep the mapping valid: it then stays valid, even once
  * the page is evicted, until the last backlog_store_release() of the page
  * or backlog_store_free(). The exception is the head, whose mapping may be
@@ -216,7 +230,10 @@ void backlog_store_release(BacklogStore *bs, uint32_t page_id);
 
 /* To be called about once a second, with the ecore_time_get() clock.
  * Compresses, on up to two threads, the sealed pages that no client holds
- * and that were idle for 5 seconds, unless they hardly shrink. A page that
+ * and that were idle for 5 seconds, unless they hardly shrink, and the head
+ * too once no call saw an append to it for BACKLOG_QUIET_SECONDS, but for
+ * its newest entry, which backlog_store_head_tail_get() still reads: what
+ * needs the compressed head restores it on the main loop. A page that
  * a client asks for while it is compressed stays as it is. Drops the
  * rebuilt pages that were not used for 60 seconds. While the MEMFD stores
  * hold more memfds than backlog_store_fd_budget_set() allows, it first
