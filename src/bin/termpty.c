@@ -6940,6 +6940,36 @@ tytest_backlog_view_daemon_short_head(void)
    return 0;
 }
 
+/* Test: the focus of a terminal reaches its backlog view, and the views
+ * made later: by a clear of the scrollback, a change of its size, or once
+ * a pty that had none gets one. */
+int
+tytest_backlog_focus_kept(void)
+{
+   Termpty ty;
+
+   _ty_test_init(&ty, 80, 24);
+   termpty_backlog_size_set(&ty, 0);
+   assert(!ty.backlog_view);
+   termpty_backlog_focus_set(&ty, EINA_TRUE);
+
+   termpty_backlog_size_set(&ty, 2000);
+   assert(ty.backlog_view && ty.backlog_view->focused);
+   _ty_padded_feed(&ty, 1, 100, 0);
+   termpty_backlog_follow(&ty);
+   termpty_clear_backlog(&ty);
+   assert(ty.backlog_view && ty.backlog_view->focused);
+   termpty_backlog_size_set(&ty, 4000);
+   assert(ty.backlog_view && ty.backlog_view->focused);
+
+   termpty_backlog_focus_set(&ty, EINA_FALSE);
+   assert(!ty.backlog_view->focused);
+   termpty_clear_backlog(&ty);
+   assert(ty.backlog_view && !ty.backlog_view->focused);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
 /* Test: a window that reaches compressed pages has them rebuilt on a
  * thread, rather than on the next read. */
 int

@@ -85,6 +85,16 @@ termpty_backlog_viewport_set(Termpty *ty, int scroll)
 }
 
 void
+termpty_backlog_focus_set(Termpty *ty, Eina_Bool focus)
+{
+   if (!ty)
+     return;
+   ty->backlog_focused = !!focus;
+   if (ty->backlog_view)
+     backlog_view_focus_set(ty->backlog_view, focus);
+}
+
+void
 termpty_backlog_follow(Termpty *ty)
 {
    backlog_view_local_follow(ty->backlog_view);
@@ -263,6 +273,8 @@ _ring_view_new(Termpty *ty, size_t backsize)
    if (!ty->backlog_view)
      return EINA_FALSE;
    backlog_view_local_sync(ty->backlog_view);
+   if (ty->backlog_focused)
+     backlog_view_focus_set(ty->backlog_view, EINA_TRUE);
    return EINA_TRUE;
 }
 

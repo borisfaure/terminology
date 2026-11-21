@@ -15,6 +15,7 @@
 #include "media.h"
 #include "termio.h"
 #include "termptystatus.h"
+#include "backlog.h"
 #include "theme.h"
 #include "sel.h"
 #include "controls.h"
@@ -824,6 +825,18 @@ _solo_unfocus(Term_Container *tc, Term_Container *relative)
         elm_layout_signal_emit(term->bg, "focus,out", "terminology");
         elm_layout_signal_emit(term->core, "focus,out", "terminology");
      }
+}
+
+/* A solo taken out of its container, as for a drag, loses the focus without
+ * _solo_unfocus(): only its backlog is told, the program running in it is
+ * not, as a drag that is dropped or cancelled focuses it again. */
+static void
+_solo_detached_unfocus(Term_Container *tc)
+{
+   Solo *solo = (Solo*) tc;
+
+   tc->is_focused = EINA_FALSE;
+   termpty_backlog_focus_set(termio_pty_get(solo->term->termio), EINA_FALSE);
 }
 
 /* Title shown in a tab or window for term: its own title, prefixed with
@@ -3227,7 +3240,7 @@ _split_detach(Term_Container *tc, Term_Container *solo_child)
    assert (solo_child->type == TERM_CONTAINER_TYPE_SOLO);
 
    _split_close(tc, solo_child);
-   solo_child->is_focused = EINA_FALSE;
+   _solo_detached_unfocus(solo_child);
 
    o = solo_child->get_evas_object(solo_child);
    evas_object_hide(o);
@@ -5763,7 +5776,7 @@ _tabs_detach(Term_Container *tc, Term_Container *solo_child)
    assert (solo_child->type == TERM_CONTAINER_TYPE_SOLO);
 
    _tabs_close(tc, solo_child);
-   solo_child->is_focused = EINA_FALSE;
+   _solo_detached_unfocus(solo_child);
 
    o = solo_child->get_evas_object(solo_child);
    evas_object_hide(o);

@@ -51,6 +51,7 @@ static struct {
        { "backlog_view_busy_unread", tytest_backlog_view_busy_unread},
        { "backlog_view_focus_in_restores", tytest_backlog_view_focus_in_restores},
        { "backlog_view_daemon_short_head", tytest_backlog_view_daemon_short_head},
+       { "backlog_focus_kept", tytest_backlog_focus_kept},
        { "backlog_wide_entry_rows", tytest_backlog_wide_entry_rows},
        { "backlog_wide_entry_edges", tytest_backlog_wide_entry_edges},
        { "backlog_external", tytest_backlog_external},
@@ -341,6 +342,7 @@ static const struct {
        { "tymux_live_page_async", tytest_tymux_live_page_async},
        { "tymux_live_paste", tytest_tymux_live_paste},
        { "tymux_live_pages_read_only", tytest_tymux_live_pages_read_only},
+       { "tymux_live_focus_restores", tytest_tymux_live_focus_restores},
 #endif
        { NULL, NULL},
 };

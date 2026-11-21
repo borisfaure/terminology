@@ -52,6 +52,13 @@ termpty_backlog_follow(Termpty *ty);
 void
 termpty_backlog_viewport_set(Termpty *ty, int scroll);
 
+/* Whether the terminal of ty has the focus: while it does, its backlog
+ * keeps the newest page mapped, and gets it back at once if it was
+ * compressed (see backlog_view_focus_set()). Kept for the views made
+ * later, when the scrollback is cleared or resized. */
+void
+termpty_backlog_focus_set(Termpty *ty, Eina_Bool focus);
+
 /* Point a new newest entry at w cells, of page_id of the store. */
 void
 termpty_backlog_push(Termpty *ty, Termcell *cells, ssize_t w,

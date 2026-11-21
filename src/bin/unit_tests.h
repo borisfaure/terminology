@@ -21,6 +21,7 @@ int tytest_backlog_view_quiet_head_sealed(void);
 int tytest_backlog_view_busy_unread(void);
 int tytest_backlog_view_focus_in_restores(void);
 int tytest_backlog_view_daemon_short_head(void);
+int tytest_backlog_focus_kept(void);
 int tytest_backlog_wide_entry_rows(void);
 int tytest_backlog_wide_entry_edges(void);
 int tytest_backlog_external(void);

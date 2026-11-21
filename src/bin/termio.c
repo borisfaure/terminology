@@ -3015,6 +3015,7 @@ termio_focus_in(Evas_Object *termio)
    sd->cursor.last_key = ecore_loop_time_get();
    _cursor_focus_signals_emit(sd, EINA_TRUE);
    _cursor_blink_timer_update(sd);
+   termpty_backlog_focus_set(sd->pty, EINA_TRUE);
    if (!sd->win) return;
    termpty_focus_report(sd->pty, EINA_TRUE);
 }
@@ -3027,6 +3028,7 @@ termio_focus_out(Evas_Object *termio)
 
    _cursor_blink_unfocus(sd);
    _cursor_focus_signals_emit(sd, EINA_FALSE);
+   termpty_backlog_focus_set(sd->pty, EINA_FALSE);
    if (!sd->win) return;
    sd->pty->selection.last_click = 0;
    if (!sd->ctxpopup)
@@ -5075,6 +5077,8 @@ _termio_pty_cb_wire(Evas_Object *obj, Termio *sd)
    sd->pty->cb.progress.data = obj;
    sd->pty->cb.program_status.func = _smart_pty_program_status;
    sd->pty->cb.program_status.data = obj;
+   /* a pty taking over a focused terminal, from or to a tymux session */
+   termpty_backlog_focus_set(sd->pty, term_is_focused(sd->term));
 }
 
 static void

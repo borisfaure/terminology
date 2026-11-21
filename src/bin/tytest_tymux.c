@@ -247,9 +247,10 @@ _client_find(Termpty *ty)
    return ty->write_hook.data;
 }
 
-Eina_Bool
-tytest_tymux_start(const char *name, int cols, int rows,
-                   TermTymux **ts, Termpty **ty)
+/* A client of a terminal without the focus */
+static Eina_Bool
+_tymux_attach(const char *name, int cols, int rows,
+              TermTymux **ts, Termpty **ty)
 {
    if (!_config)
      {
@@ -258,10 +259,17 @@ tytest_tymux_start(const char *name, int cols, int rows,
         _config->scrollback = DAEMON_SCROLLBACK;
      }
    *ts = termtymux_new(name, cols, rows, _config, TSRV_ATTACH_HIJACK, ty);
-   if (!*ts)
+   return *ts != NULL;
+}
+
+Eina_Bool
+tytest_tymux_start(const char *name, int cols, int rows,
+                   TermTymux **ts, Termpty **ty)
+{
+   if (!_tymux_attach(name, cols, rows, ts, ty))
      return EINA_FALSE;
    /* the terminal the user works in, whose view holds the head */
-   backlog_view_focus_set((*ts)->view, EINA_TRUE);
+   termpty_backlog_focus_set(*ty, EINA_TRUE);
    return EINA_TRUE;
 }
 
@@ -2293,4 +2301,110 @@ int
 tytest_tymux_live_pages_read_only(void)
 {
    return tytest_tymux_live_run(_live_pages_read_only_body);
+}
+
+/* Pages of the session hold 1024 entries: with these lines the head is
+ * about half full, so that what is printed once focused lands in it. */
+#define QUIET_LINES 2500
+#define QUIET_MARKER "quiet-done"
+#define FOCUS_MARKER "focus-done"
+/* how long the client's view waits for more output before it lets go of
+ * the head; the daemon's view and store still wait BACKLOG_QUIET_SECONDS */
+#define CLIENT_QUIET_SECONDS 0.5
+
+static Eina_Bool
+_quiet_marker_done(void *data)
+{
+   return _backlog_find(data, QUIET_MARKER) != 0;
+}
+
+/* The client maps no page, and the daemon compressed every page, the head
+ * included: only raw pages are in memfds. */
+static Eina_Bool
+_head_compressed_done(void *data)
+{
+   TermTymux *ts = data;
+
+   return !_client_pages_mapped(ts) &&
+      tytest_tymux_daemon_memfds(ts, "ty-backlog-") == 0;
+}
+
+/* An unfocused client of a session that printed QUIET_LINES lines, once
+ * the daemon compressed the head that nobody holds any more. */
+static void
+_quiet_session_start(TermTymux **ts, Termpty **ty)
+{
+   char cmd[64];
+
+   backlog_view_test_quiet_seconds_set(CLIENT_QUIET_SECONDS);
+   assert(_tymux_attach(SESSION, 80, 24, ts, ty));
+   termtymux_resize(*ts, 80, SCREEN_ROWS);
+   assert(tytest_tymux_wait(_screen_rows_done, *ty, 5.0));
+   assert(tytest_tymux_wait(_prompt_done, *ty, 5.0));
+   snprintf(cmd, sizeof(cmd), "seq 1 %d; echo %s; seq 1 30\n",
+            QUIET_LINES, QUIET_MARKER);
+   assert(tytest_tymux_type(*ts, *ty, cmd));
+   assert(tytest_tymux_wait(_quiet_marker_done, *ty, 30.0));
+   assert(!(*ts)->view->focused);
+   termpty_backlog_viewport_set((*ts)->shadow_pty, 0);
+   assert(tytest_tymux_wait(_head_compressed_done, *ts,
+                            3 * BACKLOG_QUIET_SECONDS));
+   assert(_client_page_mappings() == 0);
+   assert((*ts)->view->pages_count > 1);
+}
+
+static Eina_Bool
+_quiet_lines_done(void *data)
+{
+   return _backlog_run(data, QUIET_LINES) >= QUIET_LINES / 10;
+}
+
+static Eina_Bool
+_focus_marker_done(void *data)
+{
+   return _backlog_find(data, FOCUS_MARKER) != 0;
+}
+
+/* A session whose only client does not have the focus compresses its head
+ * once quiet. Focusing the client gets it the head back, restored
+ * in place by the daemon rather than exported: what the shell prints next
+ * is read through the client's mapping of it. */
+static int
+_focus_restores_body(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   const BacklogViewPage *head;
+   const Termsave *save;
+   uint32_t head_id;
+   int y;
+
+   _quiet_session_start(&ts, &ty);
+   head_id = ts->view->pages[ts->view->pages_count - 1].id;
+
+   termpty_backlog_focus_set(ty, EINA_TRUE);
+   assert(tytest_tymux_wait(_head_mapped_done, ts, 10.0));
+   assert(tytest_tymux_daemon_memfds(ts, "ty-backlog-") == 1);
+   assert(tytest_tymux_daemon_memfds(ts, "ty-export-") == 0);
+   assert(tytest_tymux_wait(_quiet_lines_done, ty, 10.0));
+   termpty_backlog_viewport_set(ts->shadow_pty, 0);
+
+   assert(tytest_tymux_type(ts, ty, "echo " FOCUS_MARKER "; seq 1 30\n"));
+   assert(tytest_tymux_wait(_focus_marker_done, ty, 10.0));
+   head = &ts->view->pages[ts->view->pages_count - 1];
+   assert(head->id == head_id);
+   y = _backlog_find(ty, FOCUS_MARKER);
+   save = _backlog_row(ty, y);
+   assert((const char *)save->cells > (const char *)head->mapped);
+   assert((const char *)save->cells <
+          (const char *)head->mapped + head->mapped_size);
+
+   tytest_tymux_stop(ts);
+   return 0;
+}
+
+int
+tytest_tymux_live_focus_restores(void)
+{
+   return tytest_tymux_live_run(_focus_restores_body);
 }

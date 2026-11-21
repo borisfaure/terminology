@@ -357,6 +357,9 @@ struct tag_Termpty
    /* Nothing renders the pty, as in tymuxd: its view keeps only the head
     * mapped, with no window around a viewport. */
    unsigned int backlog_head_only : 1;
+   /* the terminal has the focus: its backlog views are told, those made
+    * later included */
+   unsigned int backlog_focused : 1;
    /* how far the scan of the incomplete sequence at the head of buf went */
    unsigned int seq_scanned;
    /* sequences that set decoding_error; a diagnostic, kept across resets */

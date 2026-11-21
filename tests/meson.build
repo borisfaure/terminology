@@ -118,6 +118,13 @@ if tests
                 'tymux_live_pages_read_only'],
          depends: [tymuxd],
          timeout: 120)
+    # Waits for the daemon to find its session quiet: apart, so that it
+    # runs alongside the other live tests.
+    test('tymux-live-quiet',
+         tytest,
+         args: ['tymux_live_focus_restores'],
+         depends: [tymuxd],
+         timeout: 120)
   endif
 endif
 

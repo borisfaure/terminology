@@ -58,5 +58,6 @@ int tytest_tymux_live_fd_starved(void);
 int tytest_tymux_live_page_async(void);
 int tytest_tymux_live_paste(void);
 int tytest_tymux_live_pages_read_only(void);
+int tytest_tymux_live_focus_restores(void);
 
 #endif
