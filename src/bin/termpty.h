@@ -243,6 +243,9 @@ struct tag_Termpty
     * coordinates that maps to a line in the backlog */
    Backlog_Beacon backlog_beacon;
    int w, h;
+   /* size of one character cell in pixels, 0 until termio reports it */
+   int cell_w, cell_h;
+   Eina_Bool winsize_pending;
    int fd, slavefd;
    struct ty_sb write_buffer;
    struct {
@@ -401,7 +404,8 @@ void       termpty_init(void);
 void       termpty_shutdown(void);
 
 Termpty   *termpty_new(const char *cmd, Eina_Bool login_shell, const char *cd,
-                       int w, int h, Config *config, const char *title,
+                       int w, int h, int cell_w, int cell_h,
+                       Config *config, const char *title,
                        Ecore_Window window_id);
 void       termpty_free(Termpty *ty);
 void       termpty_sync_output_reset(Termpty *ty);
@@ -421,6 +425,8 @@ ssize_t         termpty_row_length(Termpty *ty, int y);
 void       termpty_write(Termpty *ty, const char *input, int len);
 
 void       termpty_resize(Termpty *ty, int new_w, int new_h);
+/* store the cell size in pixels; the winsize follows on the next resize */
+void       termpty_cell_size_set(Termpty *ty, int cell_w, int cell_h);
 void       termpty_resize_tabs(Termpty *ty, int old_w, int new_w);
 void       termpty_backscroll_adjust(Termpty *ty, int *scroll);
 

@@ -785,6 +785,8 @@ termio_config_update(Evas_Object *obj)
    if (h < 1) h = 1;
    sd->font.chw = w;
    sd->font.chh = h;
+   if (sd->pty)
+     termpty_cell_size_set(sd->pty, w, h);
 
    evas_object_geometry_get(obj, NULL, NULL, &ow, &oh);
    termio_set_cursor_shape(obj, sd->config->cursor_shape);
@@ -834,6 +836,9 @@ termio_config_set(Evas_Object *obj, Config *config)
    if (h < 1) h = 1;
    sd->font.chw = w;
    sd->font.chh = h;
+   /* NULL while termio_add() is still building the pty */
+   if (sd->pty)
+     termpty_cell_size_set(sd->pty, w, h);
 
    sd->cursor.force = EINA_TRUE;
    termio_set_cursor_shape(obj, sd->cursor.shape);
@@ -4775,7 +4780,8 @@ termio_add(Evas_Object *win, Config *config,
                        _smart_cb_drop, obj);
 
    window_id = elm_win_window_id_get(win);
-   sd->pty = termpty_new(cmd, login_shell, cd, w, h, config, title,
+   sd->pty = termpty_new(cmd, login_shell, cd, w, h,
+                         sd->font.chw, sd->font.chh, config, title,
                          window_id);
    if (!sd->pty)
      {

@@ -28,6 +28,8 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <limits.h>
+#include <stdint.h>
 #include <termios.h>
 #if defined (__sun) || defined (__sun__)
 # include <stropts.h>
@@ -235,15 +237,26 @@ termpty_handle_buf(Termpty *ty, const Eina_Unicode *codepoints, int len)
      }
 }
 
+/* text area in pixels (grid * cell size), 0 when out of ushort range */
+static void
+_pty_winsize_fill(const Termpty *ty, struct winsize *sz)
+{
+   int64_t xp = (int64_t)ty->w * ty->cell_w;
+   int64_t yp = (int64_t)ty->h * ty->cell_h;
+
+   sz->ws_col = ty->w;
+   sz->ws_row = ty->h;
+   sz->ws_xpixel = ((xp >= 0) && (xp <= USHRT_MAX)) ? xp : 0;
+   sz->ws_ypixel = ((yp >= 0) && (yp <= USHRT_MAX)) ? yp : 0;
+}
+
 static void
 _pty_size(Termpty *ty)
 {
    struct winsize sz;
 
-   sz.ws_col = ty->w;
-   sz.ws_row = ty->h;
-   sz.ws_xpixel = 0;
-   sz.ws_ypixel = 0;
+   _pty_winsize_fill(ty, &sz);
+   ty->winsize_pending = EINA_FALSE;
    if (ty->fd >= 0)
      if (ioctl(ty->fd, TIOCSWINSZ, &sz) < 0)
        ERR(_("Size set ioctl failed: %s"), strerror(errno));
@@ -534,7 +547,8 @@ _is_shell_valid(const char *cmd)
 
 Termpty *
 termpty_new(const char *cmd, Eina_Bool login_shell, const char *cd,
-            int w, int h, Config *config, const char *title,
+            int w, int h, int cell_w, int cell_h,
+            Config *config, const char *title,
             Ecore_Window window_id)
 {
    Termpty *ty;
@@ -551,6 +565,9 @@ termpty_new(const char *cmd, Eina_Bool login_shell, const char *cd,
    ty->config = config;
    ty->w = w;
    ty->h = h;
+   /* before the fork, so the first TIOCSWINSZ already carries it */
+   ty->cell_w = cell_w;
+   ty->cell_h = cell_h;
    ty->backsize = config->scrollback;
 
    ty->screen = calloc(1, sizeof(Termcell) * ty->w * ty->h);
@@ -1509,6 +1526,17 @@ _backlog_remove_latest_nolock(Termpty *ty)
 }
 
 void
+termpty_cell_size_set(Termpty *ty, int cell_w, int cell_h)
+{
+   if ((ty->cell_w == cell_w) && (ty->cell_h == cell_h))
+     return;
+   ty->cell_w = cell_w;
+   ty->cell_h = cell_h;
+   /* the winsize follows with the next termpty_resize() */
+   ty->winsize_pending = EINA_TRUE;
+}
+
+void
 termpty_resize(Termpty *ty, int new_w, int new_h)
 {
    Termcell *new_screen = NULL,
@@ -1519,7 +1547,13 @@ termpty_resize(Termpty *ty, int new_w, int new_h)
        effective_old_h;
    int altbuf = 0;
    struct screen_info new_si = {.screen = NULL};
-   if ((ty->w == new_w) && (ty->h == new_h)) return;
+   if ((ty->w == new_w) && (ty->h == new_h))
+     {
+        /* same grid, but a new cell size still changes the pixel fields */
+        if (ty->winsize_pending)
+          _pty_size(ty);
+        return;
+     }
 
    /* A resize invalidates any in-flight sync window; the app will re-bracket. */
    if (ty->sync_output.active)
@@ -2154,6 +2188,8 @@ _ty_test_init(Termpty *ty, int w, int h)
    memset(ty, 0, sizeof(*ty));
    ty->w = w;
    ty->h = h;
+   ty->cell_w = TY_CH_W;
+   ty->cell_h = TY_CH_H;
    ty->fd = -1;
    ty->slavefd = -1;
    ty->pid = -1;
@@ -3409,6 +3445,56 @@ tytest_decarm(void)
    /* RIS sets DECARM back */
    _ty_feed(&ty, "\x1b[?8l\x1b" "c");
    assert(termpty_can_handle_key(&ty, &khdl, &ev, KEYIN_ACTION_REPEAT));
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+int
+tytest_pty_winsize(void)
+{
+   Termpty ty;
+   struct winsize sz;
+
+   _ty_test_init(&ty, 80, 24);
+
+   /* a new cell size waits for the next resize, even on the same grid */
+   termpty_cell_size_set(&ty, 9, 18);
+   assert(ty.winsize_pending);
+   termpty_resize(&ty, ty.w, ty.h);
+   assert(!ty.winsize_pending);
+   /* 80x24 grid, 9x18 cells */
+   _pty_winsize_fill(&ty, &sz);
+   assert(sz.ws_col == 80);
+   assert(sz.ws_row == 24);
+   assert(sz.ws_xpixel == 720);
+   assert(sz.ws_ypixel == 432);
+
+   /* the test cell size, 7x15 */
+   termpty_cell_size_set(&ty, TY_CH_W, TY_CH_H);
+   _pty_winsize_fill(&ty, &sz);
+   assert(sz.ws_xpixel == 560);
+   assert(sz.ws_ypixel == 360);
+
+   /* the fill follows the grid */
+   termpty_resize(&ty, 100, 30);
+   _pty_winsize_fill(&ty, &sz);
+   assert(sz.ws_xpixel == 700);
+   assert(sz.ws_ypixel == 450);
+
+   /* cell size not known yet: 0, as before */
+   termpty_cell_size_set(&ty, 0, 0);
+   _pty_winsize_fill(&ty, &sz);
+   assert(sz.ws_xpixel == 0);
+   assert(sz.ws_ypixel == 0);
+
+   /* a product that does not fit an unsigned short: 0, not truncated */
+   termpty_cell_size_set(&ty, 200, 200);
+   ty.w = 400;
+   ty.h = 400;
+   _pty_winsize_fill(&ty, &sz);
+   assert(sz.ws_xpixel == 0);
+   assert(sz.ws_ypixel == 0);
 
    _ty_test_shutdown(&ty);
    return 0;
