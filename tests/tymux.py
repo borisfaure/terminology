@@ -317,10 +317,14 @@ def main():
     check(stuck.expect("$ "), "stuck: attached")
     os.kill(stuck.pid, signal.SIGSTOP)
     stopped.append(stuck)
-    a.send("i=0; while [ $i -lt 3000 ]; do printf '\\033]2;%0500d\\007' $i;"
+    a.send("i=0; while [ $i -lt 6000 ]; do printf '\\033]2;%0500d\\007' $i;"
            " i=$((i+1)); done; echo flood-$((9*9))\r")
     check(a.expect("flood-81", timeout=30),
           "a stopped client does not block the others")
+    # the daemon drops the stopped client once its queue has been past the
+    # soft limit for the grace period without any progress: wait that out
+    # before reviving it, or it drains and is never dropped
+    time.sleep(4)
     os.kill(stuck.pid, signal.SIGCONT)
     stopped.remove(stuck)
     check(stuck.wait(10) is not None, "the stopped client was dropped")
@@ -351,6 +355,49 @@ def main():
     attached.close()
     a.send("exit\r")
     check(a.wait() == 0, "exit after the stuck client test")
+
+    # input the shell never drains is capped: the client that pushes the
+    # pty's write buffer past 1 MiB is detached instead of growing it
+    a = Client(["new", NAME])
+    check(a.expect("$ "), "new for the input cap test")
+    # raw mode: in canonical mode the line discipline eats the flood, the
+    # pty write never blocks and the daemon's buffer never grows
+    a.send("stty raw -echo; sleep 30\r")
+    a.idle(0.5)
+    path = os.path.join(XDG, "terminology", "tymux", NAME + ".sock")
+    flooder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    flooder.connect(path)
+    flooder.send(struct.pack("=IIB", 1, 1, 1))  # ATTACH, shared
+    _, fds, _, _ = socket.recv_fds(flooder, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    flooder.setblocking(False)
+    hdr = struct.pack("=II", 4, 65536)  # INPUT, 64 KiB
+    chunk = b"x" * 65536
+    detached = False
+    for _ in range(40):  # 2.5 MiB in all, past the 1 MiB cap
+        try:
+            flooder.send(hdr + chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            detached = True
+            break
+        except BlockingIOError:
+            pass
+        if select.select([flooder], [], [], 0.2)[0]:
+            try:
+                if flooder.recv(65536) == b"":
+                    detached = True
+                    break
+            except ConnectionResetError:
+                detached = True
+                break
+    check(detached, "a client flooding input the shell never reads"
+          " is detached")
+    flooder.close()
+    check(len(daemons()) == 1, "tymuxd is still alive after the flood")
+    result = tymux("kill", NAME)
+    check(result.returncode == 0, "kill after the input cap test")
+    check(a.wait(10) is not None, "the primary leaves on kill")
 
     # clients hanging up together are seen by tymuxd in one loop iteration.
     # Reading a freed ecore fd handler only crashes once the memory is

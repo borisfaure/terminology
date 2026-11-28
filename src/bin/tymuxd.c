@@ -41,52 +41,6 @@ _cb_signal_exit(void *data EINA_UNUSED, int type EINA_UNUSED,
    return ECORE_CALLBACK_DONE;
 }
 
-/* Bind the listening socket at sa, unless a daemon is already serving it.
- * Returns the socket, or -1. */
-static int
-_listen_socket_new(const struct sockaddr_un *sa, const char *name)
-{
-   int fd;
-
-   fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-   if (fd < 0)
-     {
-        ERR("socket: %s", strerror(errno));
-        return -1;
-     }
-   if (connect(fd, (const struct sockaddr *)sa, sizeof(*sa)) == 0)
-     {
-        fprintf(stderr, "tymuxd: '%s' is already running\n", name);
-        close(fd);
-        return -1;
-     }
-   /* left behind by a daemon that did not exit cleanly */
-   if (errno == ECONNREFUSED)
-     unlink(sa->sun_path);
-   close(fd);
-
-   fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-   if (fd < 0)
-     {
-        ERR("socket: %s", strerror(errno));
-        return -1;
-     }
-   if (bind(fd, (const struct sockaddr *)sa, sizeof(*sa)) < 0)
-     {
-        ERR("bind '%s': %s", sa->sun_path, strerror(errno));
-        close(fd);
-        return -1;
-     }
-   if (listen(fd, 8) < 0)
-     {
-        ERR("listen: %s", strerror(errno));
-        unlink(sa->sun_path);
-        close(fd);
-        return -1;
-     }
-   return fd;
-}
-
 int
 main(int argc, char **argv)
 {
@@ -121,14 +75,15 @@ main(int argc, char **argv)
         ERR("could not create the tymux directory: %s", strerror(errno));
         goto end;
      }
-   if (termsrv_socket_path(name, sa.sun_path, sizeof(sa.sun_path)) < 0)
+   _listen_fd = termsrv_listen_socket_new(name, &sa);
+   if (_listen_fd < 0)
      {
-        ERR("socket path too long for '%s'", name);
+        if (errno == EEXIST)
+          fprintf(stderr, "tymuxd: '%s' is already running\n", name);
+        else
+          ERR("could not listen on '%s': %s", sa.sun_path, strerror(errno));
         goto end;
      }
-   _listen_fd = _listen_socket_new(&sa, name);
-   if (_listen_fd < 0)
-     goto end;
 
    setenv("TYMUX_NAME", name, 1);
    _tymux = termd_tymux_new(name, NULL);

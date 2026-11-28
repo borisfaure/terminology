@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include <sys/un.h>
 #include <Eina.h>
 
 #define TERMSRV_SHM_MAGIC        0x544D5348u /* "TMSH" */
@@ -204,6 +205,14 @@ int termsrv_ensure_tymux_dir(void);
 /* Connect to the tymux called name. A socket nobody listens on anymore is
  * removed. Returns the connected socket, or -1 with errno set. */
 int termsrv_connect(const char *name);
+
+/* Create the listening socket of the tymux called name and fill sa with
+ * its final address, for unlink() on shutdown. The socket file appears at
+ * its final path only once listen() has been called, atomically, so a peer
+ * connecting to it never sees it bound but not listening and mistakes it
+ * for a stale socket to unlink. Returns the socket, or -1 with errno set:
+ * EEXIST when a daemon already listens on the name. */
+int termsrv_listen_socket_new(const char *name, struct sockaddr_un *sa);
 
 /* Ask the tymuxd listening on sock, a socket termsrv_connect() returned,
  * to end its session by sending it SIGTERM. Returns 0 on success, -1 on

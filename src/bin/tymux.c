@@ -56,6 +56,66 @@ static bool _raw_mode = false;
  * handler only wakes the main loop through this self-pipe */
 static int _winch_pipe_write_fd = -1;
 
+/* Output for the outer terminal is queued and written without blocking:
+ * a slow terminal must not stall the main loop, which also has to read the
+ * session's socket, or the daemon sees this client stop keeping up and
+ * drops it. */
+static Eina_Strbuf *_out_queue = NULL;
+static Ecore_Fd_Handler *_out_fdh = NULL;
+static Proxy *_proxy = NULL;
+/* past this the outer terminal is not consuming anything at all */
+#define OUT_QUEUE_MAX (8 << 20)
+
+static void _out_pump(void);
+
+static Eina_Bool
+_cb_out_writable(void *data EINA_UNUSED, Ecore_Fd_Handler *fdh EINA_UNUSED)
+{
+   _out_pump();
+   return ECORE_CALLBACK_RENEW;
+}
+
+static void
+_out_pump(void)
+{
+   size_t len = eina_strbuf_length_get(_out_queue);
+
+   if (len > 0)
+     {
+        ssize_t n = write(STDOUT_FILENO,
+                          eina_strbuf_string_get(_out_queue), len);
+
+        if (n < 0)
+          {
+             if (errno == EINTR)
+               return;
+             if (errno != EAGAIN && errno != EWOULDBLOCK)
+               {
+                  /* the outer terminal is gone */
+                  if (_proxy)
+                    _proxy->running = false;
+                  return;
+               }
+             n = 0;
+          }
+        eina_strbuf_remove(_out_queue, 0, n);
+        len -= n;
+     }
+   if (len > 0)
+     {
+        if (!_out_fdh)
+          _out_fdh = ecore_main_fd_handler_add(STDOUT_FILENO,
+                                                ECORE_FD_WRITE,
+                                                _cb_out_writable, NULL,
+                                                NULL, NULL);
+     }
+   else if (_out_fdh)
+     {
+        ecore_main_fd_handler_del(_out_fdh);
+        _out_fdh = NULL;
+     }
+}
+
 static void
 _raw_mode_enter(void)
 {
@@ -91,19 +151,10 @@ _cb_sigwinch(int sig __attribute__((unused)))
 static void
 _write_all(const char *buf, size_t len)
 {
-   while (len > 0)
-     {
-        ssize_t n = write(STDOUT_FILENO, buf, len);
-
-        if (n < 0)
-          {
-             if (errno == EINTR)
-               continue;
-             return;
-          }
-        buf += n;
-        len -= (size_t)n;
-     }
+   eina_strbuf_append_length(_out_queue, buf, len);
+   if (eina_strbuf_length_get(_out_queue) > OUT_QUEUE_MAX && _proxy)
+     _proxy->running = false;
+   _out_pump();
 }
 
 static void
@@ -570,15 +621,21 @@ _proxy_run(int sock)
    Proxy proxy = { .sock = sock, .running = true };
    TermSrvMsgAttached attached;
    void *shm;
-   int shm_fd;
+   int shm_fd, out_flags;
    struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
+
+   _out_queue = eina_strbuf_new();
+   _proxy = &proxy;
+   out_flags = fcntl(STDOUT_FILENO, F_GETFL, 0);
+   if (out_flags >= 0)
+     fcntl(STDOUT_FILENO, F_SETFL, out_flags | O_NONBLOCK);
 
    /* do not hang on a daemon that does not answer */
    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
    if (termsrv_recv_attached(sock, &shm_fd, &attached) < 0)
      {
         fprintf(stderr, "tymux: no valid answer from tymuxd\n");
-        return 1;
+        goto err_early;
      }
    timeout.tv_sec = 0;
    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -587,7 +644,7 @@ _proxy_run(int sock)
    if (shm == MAP_FAILED)
      {
         perror("tymux: mmap");
-        return 1;
+        goto err_early;
      }
    proxy.shm = shm;
    if (proxy.shm->magic != TERMSRV_SHM_MAGIC ||
@@ -595,7 +652,7 @@ _proxy_run(int sock)
      {
         fprintf(stderr, "tymux: tymuxd speaks another protocol version\n");
         munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
-        return 1;
+        goto err_early;
      }
 
    if (pipe2(proxy.winch_pipe, O_CLOEXEC | O_NONBLOCK) < 0)
@@ -604,7 +661,7 @@ _proxy_run(int sock)
         free(proxy.cur);
         free(proxy.prev);
         munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
-        return 1;
+        goto err_early;
      }
    _winch_pipe_write_fd = proxy.winch_pipe[1];
 
@@ -634,11 +691,16 @@ _proxy_run(int sock)
      ecore_main_loop_begin();
 
    _raw_mode_leave();
+   /* blocking again for the final write, so it cannot be cut short */
+   if (out_flags >= 0)
+     fcntl(STDOUT_FILENO, F_SETFL, out_flags);
    _winch_handler_set(SIG_DFL);
    _winch_pipe_write_fd = -1;
    if (proxy.fdh_stdin) ecore_main_fd_handler_del(proxy.fdh_stdin);
    if (proxy.fdh_sock) ecore_main_fd_handler_del(proxy.fdh_sock);
    if (proxy.fdh_winch) ecore_main_fd_handler_del(proxy.fdh_winch);
+   if (_out_fdh) ecore_main_fd_handler_del(_out_fdh);
+   _out_fdh = NULL;
    if (proxy.eh_exit) ecore_event_handler_del(proxy.eh_exit);
    if (proxy.eh_hup) ecore_event_handler_del(proxy.eh_hup);
    close(proxy.winch_pipe[0]);
@@ -648,7 +710,18 @@ _proxy_run(int sock)
    free(proxy.prev);
    termsrv_reader_clear(&proxy.reader);
    munmap(shm, TERMSRV_SHM_TOTAL_SIZE);
+   eina_strbuf_free(_out_queue);
+   _out_queue = NULL;
+   _proxy = NULL;
    return proxy.exit_code;
+
+err_early:
+   if (out_flags >= 0)
+     fcntl(STDOUT_FILENO, F_SETFL, out_flags);
+   eina_strbuf_free(_out_queue);
+   _out_queue = NULL;
+   _proxy = NULL;
+   return 1;
 }
 
 static int

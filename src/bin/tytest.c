@@ -159,6 +159,7 @@ static struct {
        { "termsrv_socket_path", tytest_termsrv_socket_path},
        { "termsrv_tymux_dir_ensure", tytest_termsrv_tymux_dir_ensure},
        { "termsrv_daemon_kill", tytest_termsrv_daemon_kill},
+       { "termsrv_listen_socket", tytest_termsrv_listen_socket},
        { "termsrv_attach_mode", tytest_termsrv_attach_mode},
        { "termsrv_msg_round_trip", tytest_termsrv_msg_round_trip},
        { "termsrv_msg_invalid", tytest_termsrv_msg_invalid},
@@ -166,6 +167,7 @@ static struct {
        { "termsrv_msg_send_full", tytest_termsrv_msg_send_full},
        { "termsrv_shm_seqlock", tytest_termsrv_shm_seqlock},
        { "termsrv_attached", tytest_termsrv_attached},
+       { "termsrv_attached_extra_fds", tytest_termsrv_attached_extra_fds},
        { "termsrv_cell_layout", tytest_termsrv_cell_layout},
 #endif
        { NULL, NULL},

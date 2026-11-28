@@ -48,6 +48,14 @@ termio_textgrid_get(const Evas_Object *obj EINA_UNUSED)
    return NULL;
 }
 
+/* No window in a headless daemon: CSI 14;2 t reports 0x0. */
+void
+termio_window_size_get(const Evas_Object *obj EINA_UNUSED, int *w, int *h)
+{
+   if (w) *w = 0;
+   if (h) *h = 0;
+}
+
 /* The parser only hands these to edje_object_color_class_get() and
  * edje_object_color_class_set(), which the build of tymuxd renames to the
  * functions below: any non-NULL pointer does. */

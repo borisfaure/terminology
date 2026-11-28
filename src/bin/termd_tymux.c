@@ -27,8 +27,18 @@ typedef enum
 
 /* What may wait in the output queue of a client that does not keep up
  * before it is dropped: it must not stall the shell and the other
- * clients. */
+ * clients. Past CLIENT_OUT_MAX a client that has sent nothing for
+ * CLIENT_OUT_GRACE seconds is dropped; past CLIENT_OUT_HARD_MAX it is
+ * dropped at once, so even a burst can never grow the queue without
+ * bound. A client that is merely slow keeps flushing and is never
+ * dropped for a burst. */
 #define CLIENT_OUT_MAX (1 << 20)
+#define CLIENT_OUT_HARD_MAX (8 << 20)
+#define CLIENT_OUT_GRACE 2.0
+/* Same bound on the input side: what a client sent that the shell has
+ * not read yet waits in the pty's write buffer, and one that floods it
+ * is detached rather than allowed to grow it without limit. */
+#define CLIENT_IN_MAX (1 << 20)
 
 typedef struct
 {
@@ -39,6 +49,7 @@ typedef struct
    /* messages the socket did not take yet */
    Eina_Binbuf      *out;
    TermSrvReader     reader;
+   double            last_progress; /* last time the socket took bytes */
    Eina_Bool         dispatching : 1;
    Eina_Bool         dead : 1;
 } Client;
@@ -53,6 +64,7 @@ struct tag_TermDTymux
    /* clients paused by a hijack, most recent first */
    Eina_List        *paused;
    Ecore_Animator   *notify_anim;
+   Ecore_Timer      *queue_timer;
    Eina_Bool         dirty : 1;
 };
 
@@ -114,6 +126,8 @@ _client_flush(Client *client)
           }
         eina_binbuf_remove(client->out, 0, n);
         len -= n;
+        if (n > 0)
+          client->last_progress = ecore_loop_time_get();
      }
    ecore_main_fd_handler_active_set(client->handler,
                                     ECORE_FD_READ | (len ? ECORE_FD_WRITE : 0));
@@ -128,7 +142,7 @@ _client_send(Client *client, TermSrvMsgType type,
    TermSrvMsgHdr hdr = { .type = type, .size = size };
 
    if (eina_binbuf_length_get(client->out) + sizeof(hdr) + size >
-       CLIENT_OUT_MAX)
+       CLIENT_OUT_HARD_MAX)
      {
         WRN("client %d does not keep up", client->fd);
         return EINA_FALSE;
@@ -314,7 +328,16 @@ _client_msg_handle(Client *client, int type, void *payload, uint32_t size)
      {
       case TSRV_MSG_INPUT:
          if (client->role == CLIENT_PRIMARY || client->role == CLIENT_SHARED)
-           termpty_write(client->td->pty, payload, size);
+           {
+              if (termpty_write_buffer_len(client->td->pty) + size >
+                  CLIENT_IN_MAX)
+                {
+                   WRN("client %d floods input the shell does not read",
+                       client->fd);
+                   return EINA_FALSE;
+                }
+              termpty_write(client->td->pty, payload, size);
+           }
          break;
       case TSRV_MSG_RESIZE:
          if (size == sizeof(TermSrvMsgResize))
@@ -405,6 +428,30 @@ _client_del(Client *client)
      _client_free(client);
 }
 
+/* Drop the clients whose output queue is past the soft limit while they
+ * made no progress for the grace period: a stopped client frees its
+ * memory, a slow one that keeps reading is left alone. Runs on a timer
+ * so a client is dropped even when no more messages arrive. */
+static Eina_Bool
+_cb_queue_check(void *data)
+{
+   TermDTymux *td = data;
+   Eina_List *l, *l_next;
+   Client *client;
+   double now = ecore_loop_time_get();
+
+   EINA_LIST_FOREACH_SAFE(td->clients, l, l_next, client)
+     {
+        if (eina_binbuf_length_get(client->out) > CLIENT_OUT_MAX &&
+            now - client->last_progress > CLIENT_OUT_GRACE)
+          {
+             WRN("client %d does not keep up", client->fd);
+             _client_del(client);
+          }
+     }
+   return ECORE_CALLBACK_RENEW;
+}
+
 void
 termd_tymux_client_add(TermDTymux *td, int cfd)
 {
@@ -419,6 +466,7 @@ termd_tymux_client_add(TermDTymux *td, int cfd)
    client->fd = cfd;
    client->td = td;
    client->role = CLIENT_PENDING;
+   client->last_progress = ecore_loop_time_get();
    client->out = eina_binbuf_new();
    client->handler = ecore_main_fd_handler_add(cfd, ECORE_FD_READ,
                                                _cb_client_data, client,
@@ -475,7 +523,9 @@ termd_tymux_new(const char *name, const char *cmd)
    td->shm->magic = TERMSRV_SHM_MAGIC;
    td->shm->version = TERMSRV_SHM_VERSION;
 
-   td->pty = termpty_new(cmd, EINA_FALSE, NULL, 80, 24, td->config, name, 0);
+   /* no font in a headless daemon: the pixel size of the winsize stays 0 */
+   td->pty = termpty_new(cmd, EINA_FALSE, NULL, 80, 24, 0, 0,
+                         td->config, name, 0);
    if (!td->pty)
      goto err;
    td->pty->cb.change.func = _cb_pty_change;
@@ -486,6 +536,8 @@ termd_tymux_new(const char *name, const char *cmd)
    td->pty->cb.bell.data = td;
    td->pty->cb.exited.func = _cb_pty_exited;
    td->pty->cb.exited.data = td;
+
+   td->queue_timer = ecore_timer_add(1.0, _cb_queue_check, td);
 
    _screen_flush(td);
    return td;
@@ -504,6 +556,8 @@ termd_tymux_free(TermDTymux *td)
      return;
    if (td->notify_anim)
      ecore_animator_del(td->notify_anim);
+   if (td->queue_timer)
+     ecore_timer_del(td->queue_timer);
    EINA_LIST_FREE(td->clients, client)
      {
         struct timeval timeout = { .tv_sec = 0, .tv_usec = 200 * 1000 };

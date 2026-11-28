@@ -184,6 +184,76 @@ termsrv_connect(const char *name)
    return fd;
 }
 
+int
+termsrv_listen_socket_new(const char *name, struct sockaddr_un *sa)
+{
+   char tmp[sizeof(sa->sun_path)];
+   struct sockaddr_un sa_tmp = { .sun_family = AF_UNIX };
+   int fd, probe, n, err;
+
+   if (termsrv_socket_path(name, sa->sun_path, sizeof(sa->sun_path)) < 0)
+     {
+        errno = EINVAL;
+        return -1;
+     }
+   /* the temporary name carries our pid: a file left behind by a dead
+    * daemon with the same name cannot be ours */
+   n = snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", sa->sun_path, (long)getpid());
+   if (n < 0 || (size_t)n >= sizeof(tmp))
+     {
+        errno = ENAMETOOLONG;
+        return -1;
+     }
+   memcpy(sa_tmp.sun_path, tmp, (size_t)n + 1);
+
+   unlink(tmp);
+   fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+   if (fd < 0)
+     return -1;
+   if (bind(fd, (struct sockaddr *)&sa_tmp, sizeof(sa_tmp)) < 0)
+     goto err;
+   if (listen(fd, 8) < 0)
+     goto err;
+   /* link() fails with EEXIST when the final path is taken, atomically:
+    * it lands only once the socket accepts, never between bind() and
+    * listen(), the window in which a peer would unlink it as stale */
+   for (;;)
+     {
+        if (link(tmp, sa->sun_path) == 0)
+          break;
+        if (errno != EEXIST)
+          goto err;
+        probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (probe < 0)
+          goto err;
+        if (connect(probe, (struct sockaddr *)sa, sizeof(*sa)) == 0)
+          {
+             close(probe);
+             errno = EEXIST;
+             goto err;
+          }
+        err = errno;
+        close(probe);
+        if (err == ECONNREFUSED)
+          {
+             /* left behind by a daemon that did not exit cleanly */
+             unlink(sa->sun_path);
+             continue;
+          }
+        errno = err;
+        goto err;
+     }
+   unlink(tmp);
+   return fd;
+
+err:
+   err = errno;
+   unlink(tmp);
+   close(fd);
+   errno = err;
+   return -1;
+}
+
 /* SO_PEERPIDFD and pidfd_send_signal() are Linux 6.5 and 5.1 additions that
  * only the headers of a recent enough libc define, and whose numbers differ
  * between architectures. */
@@ -581,12 +651,37 @@ termsrv_recv_attached(int fd, int *shm_fd_out,
    if (n <= 0)
      return -1;
 
-   cm = CMSG_FIRSTHDR(&msg);
-   if (cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
-       cm->cmsg_len == CMSG_LEN(sizeof(int)))
-     memcpy(&shm_fd, CMSG_DATA(cm), sizeof(int));
-   if (shm_fd < 0 || (msg.msg_flags & MSG_CTRUNC))
-     goto err;
+   {
+      int n_fds = 0;
+
+      for (cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm))
+        {
+           unsigned char *data;
+           size_t len;
+
+           if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
+             continue;
+           /* the protocol passes exactly one fd: keep the first, close
+            * the rest whatever becomes of the message */
+           data = CMSG_DATA(cm);
+           len = cm->cmsg_len - CMSG_LEN(0);
+           while (len >= sizeof(int))
+             {
+                int fd;
+
+                memcpy(&fd, data, sizeof(int));
+                data += sizeof(int);
+                len -= sizeof(int);
+                if (shm_fd < 0)
+                  shm_fd = fd;
+                else
+                  close(fd);
+                n_fds++;
+             }
+        }
+      if (shm_fd < 0 || n_fds != 1 || (msg.msg_flags & MSG_CTRUNC))
+        goto err;
+   }
 
    if ((size_t)n < sizeof(msg_buf) &&
        _recv_all(fd, (char *)&msg_buf + n, sizeof(msg_buf) - (size_t)n) < 0)
@@ -607,6 +702,7 @@ err:
 
 #if defined(BINARY_TYTEST)
 #include <assert.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -786,6 +882,61 @@ tytest_termsrv_daemon_kill(void)
         assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
         assert(unlink(sa.sun_path) == 0);
      }
+
+   assert(termsrv_tymux_dir(dir, sizeof(dir)) == 0);
+   snprintf(parent, sizeof(parent), "%s/terminology", base);
+   assert(rmdir(dir) == 0);
+   assert(rmdir(parent) == 0);
+   assert(rmdir(base) == 0);
+   if (saved_runtime)
+     setenv("XDG_RUNTIME_DIR", saved_runtime, 1);
+   else
+     unsetenv("XDG_RUNTIME_DIR");
+   free(saved_runtime);
+   return 0;
+}
+
+/* The listening socket's file appears at its final path only once it
+ * accepts, so a peer connecting right after never sees it as stale; a
+ * second listener on the same name is refused, a stale file is replaced. */
+int
+tytest_termsrv_listen_socket(void)
+{
+   char base[] = "/tmp/tytest-termsrv-listen-XXXXXX";
+   char dir[4096], parent[4096];
+   struct sockaddr_un sa = { .sun_family = AF_UNIX };
+   char *old_runtime = getenv("XDG_RUNTIME_DIR");
+   char *saved_runtime = old_runtime ? strdup(old_runtime) : NULL;
+   int fd, c, stale;
+
+   assert(mkdtemp(base));
+   setenv("XDG_RUNTIME_DIR", base, 1);
+   assert(termsrv_ensure_tymux_dir() == 0);
+
+   fd = termsrv_listen_socket_new("work", &sa);
+   assert(fd >= 0);
+   assert(!access(sa.sun_path, F_OK));
+   c = termsrv_connect("work");
+   assert(c >= 0);
+   close(c);
+
+   errno = 0;
+   assert(termsrv_listen_socket_new("work", &sa) < 0 && errno == EEXIST);
+
+   /* a socket file nobody listens on is stale and gets replaced */
+   close(fd);
+   unlink(sa.sun_path);
+   stale = socket(AF_UNIX, SOCK_STREAM, 0);
+   assert(stale >= 0);
+   assert(bind(stale, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+   close(stale);
+   fd = termsrv_listen_socket_new("work", &sa);
+   assert(fd >= 0);
+   c = termsrv_connect("work");
+   assert(c >= 0);
+   close(c);
+   close(fd);
+   unlink(sa.sun_path);
 
    assert(termsrv_tymux_dir(dir, sizeof(dir)) == 0);
    snprintf(parent, sizeof(parent), "%s/terminology", base);
@@ -1051,6 +1202,72 @@ tytest_termsrv_attached(void)
    close(sv[0]);
    assert(termsrv_recv_attached(sv[1], &shm_fd, &attached) < 0);
 
+   close(sv[1]);
+   close(pipefd[0]);
+   close(pipefd[1]);
+   return 0;
+}
+
+static int
+_fd_count(void)
+{
+   DIR *d = opendir("/proc/self/fd");
+   struct dirent *de;
+   int n = 0;
+
+   assert(d);
+   while ((de = readdir(d)))
+     n++;
+   closedir(d);
+   return n - 2; /* "." and ".." */
+}
+
+/* ATTACHED carrying more than the one fd the protocol passes: the
+ * message is refused and every fd it carried is closed, not left open
+ * until the process exits. */
+int
+tytest_termsrv_attached_extra_fds(void)
+{
+   TermSrvMsgHdr hdr = {
+        .type = TSRV_MSG_ATTACHED,
+        .size = sizeof(TermSrvMsgAttached),
+   };
+   TermSrvMsgAttached attached = { .cols = 80, .rows = 24, .shell_pid = -1 };
+   struct iovec iov[2] = {
+        { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+        { .iov_base = &attached, .iov_len = sizeof(attached) },
+   };
+   union {
+      char buf[CMSG_SPACE(sizeof(int) * 2)];
+      struct cmsghdr align;
+   } control;
+   struct msghdr msg = {
+        .msg_iov = iov,
+        .msg_iovlen = 2,
+        .msg_control = control.buf,
+        .msg_controllen = sizeof(control.buf),
+   };
+   struct cmsghdr *cm;
+   int sv[2], pipefd[2], shm_fd = -1, before;
+   TermSrvMsgAttached out;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   assert(pipe(pipefd) == 0);
+   memset(&control, 0, sizeof(control));
+   cm = CMSG_FIRSTHDR(&msg);
+   cm->cmsg_level = SOL_SOCKET;
+   cm->cmsg_type = SCM_RIGHTS;
+   cm->cmsg_len = CMSG_LEN(sizeof(int) * 2);
+   memcpy(CMSG_DATA(cm), pipefd, sizeof(int) * 2);
+   assert(sendmsg(sv[0], &msg, 0) ==
+          (ssize_t)(sizeof(hdr) + sizeof(attached)));
+
+   before = _fd_count();
+   assert(termsrv_recv_attached(sv[1], &shm_fd, &out) < 0);
+   assert(shm_fd == -1);
+   assert(_fd_count() == before);
+
+   close(sv[0]);
    close(sv[1]);
    close(pipefd[0]);
    close(pipefd[1]);

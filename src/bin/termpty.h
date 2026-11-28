@@ -423,6 +423,12 @@ ssize_t         termpty_row_length(Termpty *ty, int y);
 #define TERMPTY_WRITE_STR(S_) \
    termpty_write(ty, S_, strlen(S_))
 void       termpty_write(Termpty *ty, const char *input, int len);
+/* Bytes queued for the pty that the child has not read yet. */
+static inline size_t
+termpty_write_buffer_len(const Termpty *ty)
+{
+   return ty->write_buffer.len;
+}
 
 void       termpty_resize(Termpty *ty, int new_w, int new_h);
 /* store the cell size in pixels; the winsize follows on the next resize */
