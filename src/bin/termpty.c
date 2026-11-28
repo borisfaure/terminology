@@ -3523,6 +3523,20 @@ tytest_xtwinops_report(void)
    _ty_feed(&ty, "\x1b[11t\x1b[13t\x1b[15t\x1b[19t\x1b[20t\x1b[21t");
    assert(ty.write_buffer.len == 0);
 
+   /* a private marker gets no reply and no title-stack action */
+   _ty_feed(&ty, "\x1b]2;foo\007\x1b[>14t\x1b[>22;2t");
+   assert(ty.write_buffer.len == 0);
+   assert(!ty.title_icon_stack);
+   /* a marker after the first parameter is private too */
+   _ty_feed(&ty, "\x1b[14>2t\x1b[22>2t");
+   assert(ty.write_buffer.len == 0);
+   assert(!ty.title_icon_stack);
+   /* without the marker the stack still works */
+   _ty_feed(&ty, "\x1b[22;2t");
+   assert(ty.title_icon_stack);
+   _ty_feed(&ty, "\x1b[23;2t");
+   assert(!ty.title_icon_stack);
+
    /* cell size not known yet: 14 and 16 answer 0 */
    termpty_cell_size_set(&ty, 0, 0);
    _ty_feed(&ty, "\x1b[14t\x1b[16t");

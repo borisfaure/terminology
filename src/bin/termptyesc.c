@@ -3655,7 +3655,18 @@ static void
 _handle_window_manipulation(Termpty *ty, Eina_Unicode **ptr)
 {
    Eina_Unicode *b = *ptr;
-   int arg = _csi_arg_get(ty, &b);
+   Eina_Unicode *p;
+   int arg;
+
+   /* XTWINOPS is plain CSI Ps ; Ps ; Ps t only (ECMA-48 5.4.1) */
+   for (p = b; *p; p++)
+     if ((*p == '>') || (*p == '?') || (*p == '=') || (*p == '<'))
+       {
+          WRN("unhandled window manipulation with a private marker");
+          ty->decoding_error = EINA_TRUE;
+          return;
+       }
+   arg = _csi_arg_get(ty, &b);
 
    if (arg == -ESC_ARG_ERROR)
      return;
