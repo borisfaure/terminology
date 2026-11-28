@@ -361,6 +361,15 @@ termio_character_size_get(const Evas_Object *obj, int *w, int *h)
    if (h) *h = sd->font.chh;
 }
 
+void
+termio_window_size_get(const Evas_Object *obj, int *w, int *h)
+{
+   const Termio *sd = evas_object_smart_data_get(obj);
+
+   EINA_SAFETY_ON_NULL_RETURN(sd);
+   evas_object_geometry_get(sd->win, NULL, NULL, w, h);
+}
+
 int
 termio_scroll_get(const Evas_Object *obj)
 {

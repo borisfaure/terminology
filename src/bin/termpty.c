@@ -3501,6 +3501,51 @@ tytest_pty_winsize(void)
 }
 
 int
+tytest_xtwinops_report(void)
+{
+   Termpty ty;
+
+   _ty_test_init(&ty, 80, 24);
+
+   _ty_feed(&ty, "\x1b[18t");
+   _ty_reply_is(&ty, "\x1b[8;24;80t");
+   _ty_feed(&ty, "\x1b[16t");
+   _ty_reply_is(&ty, "\x1b[6;15;7t");
+   _ty_feed(&ty, "\x1b[14t\x1b[14;0t");
+   _ty_reply_is(&ty, "\x1b[4;360;560t\x1b[4;360;560t");
+   _ty_feed(&ty, "\x1b[14;2t");
+   _ty_reply_is(&ty, "\x1b[4;362;562t");
+
+   /* unknown second parameter: no reply */
+   _ty_feed(&ty, "\x1b[14;1t");
+   assert(ty.write_buffer.len == 0);
+   /* 11, 13, 15, 19, 20, 21 stay unanswered */
+   _ty_feed(&ty, "\x1b[11t\x1b[13t\x1b[15t\x1b[19t\x1b[20t\x1b[21t");
+   assert(ty.write_buffer.len == 0);
+
+   /* cell size not known yet: 14 and 16 answer 0 */
+   termpty_cell_size_set(&ty, 0, 0);
+   _ty_feed(&ty, "\x1b[14t\x1b[16t");
+   _ty_reply_is(&ty, "\x1b[4;0;0t\x1b[6;0;0t");
+   termpty_cell_size_set(&ty, TY_CH_W, TY_CH_H);
+
+   /* the reports follow a resize */
+   termpty_resize(&ty, 100, 30);
+   _ty_feed(&ty, "\x1b[18t\x1b[14t");
+   _ty_reply_is(&ty, "\x1b[8;30;100t\x1b[4;450;700t");
+
+   /* a pixel product that overflows int is clamped, not wrapped */
+   ty.w = 100000;
+   ty.h = 100000;
+   termpty_cell_size_set(&ty, 100000, 100000);
+   _ty_feed(&ty, "\x1b[14t");
+   _ty_reply_is(&ty, "\x1b[4;2147483647;2147483647t");
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+int
 tytest_color_scheme_notify(void)
 {
    Termpty ty;

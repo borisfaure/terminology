@@ -73,6 +73,7 @@ int tytest_decrqm(void);
 int tytest_kam(void);
 int tytest_decarm(void);
 int tytest_pty_winsize(void);
+int tytest_xtwinops_report(void);
 int tytest_color_scheme_notify(void);
 int tytest_kitty_kbd_query(void);
 int tytest_kitty_kbd_stack(void);

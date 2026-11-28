@@ -260,6 +260,15 @@ termio_size_get(const Evas_Object *obj EINA_UNUSED,
    if (h) *h = _sd.grid.h;
 }
 
+/* text area plus a one-pixel frame per side, distinct from the 14;0 reply */
+void
+termio_window_size_get(const Evas_Object *obj EINA_UNUSED,
+                       int *w, int *h)
+{
+   if (w) *w = 2 * TY_OFFSET_X + _sd.grid.w * _sd.font.chw;
+   if (h) *h = 2 * TY_OFFSET_Y + _sd.grid.h * _sd.font.chh;
+}
+
 Termpty *
 termio_pty_get(const Evas_Object *obj EINA_UNUSED)
 {

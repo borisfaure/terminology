@@ -100,6 +100,7 @@ static struct {
        { "kam", tytest_kam},
        { "decarm", tytest_decarm},
        { "pty_winsize", tytest_pty_winsize},
+       { "xtwinops_report", tytest_xtwinops_report},
        { "color_scheme_notify", tytest_color_scheme_notify},
        { "kitty_kbd_query", tytest_kitty_kbd_query},
        { "kitty_kbd_stack", tytest_kitty_kbd_stack},

@@ -3608,6 +3608,49 @@ _title_icon_stack_pop(Termpty *ty, Eina_Unicode **p)
    _title_icon_elem_free(elem);
 }
 
+/* XTWINOPS CSI 14 t: reply CSI 4 ; height ; width t, Ps=2 for the window */
+static void
+_report_text_area_pixels(Termpty *ty, Eina_Unicode **ptr)
+{
+   char bf[64];
+   int what = _csi_arg_get(ty, ptr);
+   int w = 0, h = 0, len;
+
+   if ((what == -ESC_ARG_NO_VALUE) || (what == 0))
+     {
+        int64_t wp = (int64_t)ty->w * ty->cell_w;
+        int64_t hp = (int64_t)ty->h * ty->cell_h;
+        w = (int)MAX(0, MIN(wp, INT32_MAX));
+        h = (int)MAX(0, MIN(hp, INT32_MAX));
+     }
+   else if (what == 2)
+     termio_window_size_get(ty->obj, &w, &h);
+   else
+     return;
+   len = snprintf(bf, sizeof(bf), "\033[4;%d;%dt", h, w);
+   termpty_write(ty, bf, len);
+}
+
+/* XTWINOPS CSI 16 t: reply CSI 6 ; height ; width t */
+static void
+_report_cell_pixels(Termpty *ty)
+{
+   char bf[64];
+   int len = snprintf(bf, sizeof(bf), "\033[6;%d;%dt", ty->cell_h, ty->cell_w);
+
+   termpty_write(ty, bf, len);
+}
+
+/* XTWINOPS CSI 18 t: reply CSI 8 ; height ; width t */
+static void
+_report_text_area_chars(Termpty *ty)
+{
+   char bf[64];
+   int len = snprintf(bf, sizeof(bf), "\033[8;%d;%dt", ty->h, ty->w);
+
+   termpty_write(ty, bf, len);
+}
+
 static void
 _handle_window_manipulation(Termpty *ty, Eina_Unicode **ptr)
 {
@@ -3621,6 +3664,15 @@ _handle_window_manipulation(Termpty *ty, Eina_Unicode **ptr)
      {
       case 8:
          _handle_resize_by_chars(ty, &b);
+         break;
+      case 14:
+         _report_text_area_pixels(ty, &b);
+         break;
+      case 16:
+         _report_cell_pixels(ty);
+         break;
+      case 18:
+         _report_text_area_chars(ty);
          break;
       case 22:
         _title_icon_stack_push(ty, &b);
