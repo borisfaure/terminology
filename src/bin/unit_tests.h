@@ -39,6 +39,7 @@ int tytest_block_region_scrolls(void);
 int tytest_sb_add(void);
 int tytest_sb_prepend(void);
 int tytest_sb_skip(void);
+int tytest_sb_lskip_reuse(void);
 int tytest_sb_trim(void);
 int tytest_sb_gap(void);
 int tytest_sb_steal(void);

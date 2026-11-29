@@ -69,6 +69,7 @@ static struct {
        { "sb_add", tytest_sb_add},
        { "sb_prepend", tytest_sb_prepend},
        { "sb_skip", tytest_sb_skip},
+       { "sb_lskip_reuse", tytest_sb_lskip_reuse},
        { "sb_trim", tytest_sb_trim},
        { "sb_gap", tytest_sb_gap},
        { "sb_steal", tytest_sb_steal},

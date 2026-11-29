@@ -16,6 +16,16 @@ ty_sb_add(struct ty_sb *sb, const char *s, size_t len)
 {
    size_t new_len = sb->len + len;
 
+   /* reclaim the room lskip() left in front: a buffer that never empties
+    * would otherwise grow by every byte that passed through it. Moving
+    * only once the gap is as large as the data keeps the cost of a move
+    * proportional to the bytes that went through since the last one. */
+   if (sb->buf && sb->gap >= sb->len && new_len + sb->gap >= sb->alloc)
+     {
+        sb->buf -= sb->gap;
+        memmove(sb->buf, sb->buf + sb->gap, sb->len + 1);
+        sb->gap = 0;
+     }
    if ((new_len + sb->gap >= sb->alloc) || !sb->buf)
      {
         size_t new_alloc = ((new_len + sb->gap + 1 + 15) / 16) * 24;
@@ -212,6 +222,27 @@ tytest_sb_prepend(void)
    assert(sb.buf[0] == '\0');
    ty_sb_free(&sb);
 
+   return 0;
+}
+
+int
+tytest_sb_lskip_reuse(void)
+{
+   struct ty_sb sb = {};
+   char block[1000];
+   size_t i;
+
+   memset(block, 'x', sizeof(block));
+   assert(ty_sb_add(&sb, block, sizeof(block)) == 0);
+   for (i = 0; i < 10000; i++)
+     {
+        assert(ty_sb_add(&sb, block, sizeof(block)) == 0);
+        ty_sb_lskip(&sb, sizeof(block));
+     }
+   assert(sb.len == sizeof(block));
+   assert(sb.alloc < 8 * sizeof(block));
+   assert(sb.buf[sb.len] == '\0');
+   ty_sb_free(&sb);
    return 0;
 }
 
