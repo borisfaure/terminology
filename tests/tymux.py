@@ -434,8 +434,9 @@ def main():
     a.send("exit\r")
     check(a.wait() == 0, "exit after the stuck client test")
 
-    # input the shell never drains is capped: the client that pushes the
-    # pty's write buffer past 1 MiB is detached instead of growing it
+    # input the shell never drains is bounded: tymuxd stops reading the
+    # client once the pty's write buffer passes 1 MiB, and detaches it if
+    # the shell took nothing for the grace period
     a = Client(["new", NAME])
     check(a.expect("$ "), "new for the input cap test")
     # raw mode: in canonical mode the line discipline eats the flood, the
@@ -453,7 +454,8 @@ def main():
     hdr = struct.pack("=II", 4, 65536)  # INPUT, 64 KiB
     chunk = b"x" * 65536
     detached = False
-    for _ in range(40):  # 2.5 MiB in all, past the 1 MiB cap
+    deadline = time.time() + 15
+    while not detached and time.time() < deadline:
         try:
             flooder.send(hdr + chunk)
         except (BrokenPipeError, ConnectionResetError):
@@ -476,6 +478,76 @@ def main():
     result = tymux("kill", NAME)
     check(result.returncode == 0, "kill after the input cap test")
     check(a.wait(10) is not None, "the primary leaves on kill")
+
+    # a shell that does read the flood keeps its client: tymuxd reads the
+    # socket faster than the pty drains, and must not detach for that
+    a = Client(["new", NAME])
+    check(a.expect("$ "), "new for the input backpressure test")
+    total = 40 * 65536  # 2.5 MiB
+    a.send("stty raw -echo; head -c $((40*65536)) | wc -c |"
+           " sed s/^/got=/; stty sane\r")
+    a.idle(0.5)
+    flooder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    flooder.connect(path)
+    flooder.send(struct.pack("=IIB", 1, 1, 1))  # ATTACH, shared
+    _, fds, _, _ = socket.recv_fds(flooder, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    detached = False
+    flooder.settimeout(30)
+    try:
+        for _ in range(40):
+            flooder.sendall(hdr + chunk)
+    except (BrokenPipeError, ConnectionResetError, socket.timeout):
+        detached = True
+    check(not detached, "a client feeding a shell that reads is not detached")
+    check(a.expect("got=%d" % total), "the shell read all of the flood")
+    flooder.close()
+    check(len(daemons()) == 1, "tymuxd is still alive after the paste")
+    result = tymux("kill", NAME)
+    check(result.returncode == 0, "kill after the input backpressure test")
+    check(a.wait(10) is not None, "the primary leaves on kill (paste)")
+
+    # a long paste through a shell that reads must not grow tymuxd: what
+    # the shell took leaves its input buffer for good
+    a = Client(["new", NAME])
+    check(a.expect("$ "), "new for the paste memory test")
+    megs = 32
+    a.send("stty raw -echo; head -c $((%d*1024*1024)) | wc -c |"
+           " sed s/^/got=/; stty sane\r" % megs)
+    a.idle(0.5)
+    pid = int(daemons()[0])
+
+    def rss_kb():
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+
+    before = rss_kb()
+    paster = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    paster.connect(path)
+    paster.send(struct.pack("=IIB", 1, 1, 1))  # ATTACH, shared
+    _, fds, _, _ = socket.recv_fds(paster, 20, 1)
+    for fd in fds:
+        os.close(fd)
+    paster.settimeout(60)
+    sent_ok = True
+    try:
+        for _ in range(megs * 16):
+            paster.sendall(hdr + chunk)
+    except (OSError, socket.timeout):
+        sent_ok = False
+    check(sent_ok, "the long paste is accepted")
+    check(a.expect("got=%d" % (megs << 20), timeout=60),
+          "the shell read all of the long paste")
+    growth = rss_kb() - before
+    check(growth < 16 * 1024, "tymuxd stays small during a long paste"
+          " (grew %d kB)" % growth)
+    paster.close()
+    result = tymux("kill", NAME)
+    check(result.returncode == 0, "kill after the paste memory test")
+    check(a.wait(10) is not None, "the primary leaves on kill (memory)")
 
     # clients hanging up together are seen by tymuxd in one loop iteration.
     # Reading a freed ecore fd handler only crashes once the memory is

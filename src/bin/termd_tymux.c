@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -38,10 +39,21 @@ typedef enum
 #define CLIENT_OUT_MAX (1 << 20)
 #define CLIENT_OUT_HARD_MAX (8 << 20)
 #define CLIENT_OUT_GRACE 2.0
-/* Same bound on the input side: what a client sent that the shell has
- * not read yet waits in the pty's write buffer, and one that floods it
- * is detached rather than allowed to grow it without limit. */
+/* The input side: what a client sent that the shell has not read yet waits
+ * in the pty's write buffer. Past CLIENT_IN_MAX tymuxd stops reading the
+ * sockets of the clients that may send input, so that the rest waits in
+ * the kernel socket buffer, and reads again once the buffer is down to
+ * CLIENT_IN_RESUME. A shell that keeps reading is never a reason to drop a
+ * client: if the shell took nothing for CLIENT_IN_GRACE seconds, only the
+ * clients that still have input waiting are dropped.
+ * The pause holds back every message of those clients (RESIZE, page
+ * requests, DETACH), not only INPUT. It is not instant: each client can
+ * still have a socket read (READER_FILL_MAX) pending. CLIENT_IN_HARD_MAX bounds the buffer
+ * regardless. */
 #define CLIENT_IN_MAX (1 << 20)
+#define CLIENT_IN_RESUME (CLIENT_IN_MAX / 2)
+#define CLIENT_IN_HARD_MAX (4 << 20)
+#define CLIENT_IN_GRACE 2.0
 
 typedef struct
 {
@@ -67,6 +79,7 @@ typedef struct
    Eina_Binbuf      *out;
    TermSrvReader     reader;
    double            last_progress; /* last time the socket took bytes */
+   double            attached_at;   /* when the client chose its mode */
    Eina_Bool         dispatching : 1;
    Eina_Bool         dead : 1;
    Eina_Bool         page_waiting : 1; /* the store has page_reqs' oldest */
@@ -93,7 +106,9 @@ struct tag_TermDTymux
    Ecore_Animator   *notify_anim;
    Ecore_Timer      *queue_timer;
    Ecore_Timer      *backlog_timer;
+   double            input_progress; /* last time the shell took input */
    Eina_Bool         dirty : 1;
+   Eina_Bool         input_paused : 1; /* input clients are not read */
 };
 
 static uint64_t
@@ -174,6 +189,71 @@ _client_out_send(Client *client, size_t bytes_max, QueuedFd *queued)
    return n;
 }
 
+static Eina_Bool
+_client_may_send_input(const Client *client)
+{
+   return client->role == CLIENT_PRIMARY || client->role == CLIENT_SHARED;
+}
+
+/* Whether the client sent input that tymuxd has not read yet */
+static Eina_Bool
+_client_has_input_waiting(const Client *client)
+{
+   int queued = 0;
+
+   if (client->reader.buf &&
+       eina_binbuf_length_get(client->reader.buf) > client->reader.start)
+     return EINA_TRUE;
+   return ioctl(client->fd, FIONREAD, &queued) == 0 && queued > 0;
+}
+
+/* The events the client's socket is watched for: it is read, unless it may
+ * send input and input is paused, and written to while output is queued. */
+static void
+_client_watch(Client *client)
+{
+   int active = 0;
+
+   if (!(client->td->input_paused && _client_may_send_input(client)))
+     active |= ECORE_FD_READ;
+   if (eina_binbuf_length_get(client->out) > 0)
+     active |= ECORE_FD_WRITE;
+   ecore_main_fd_handler_active_set(client->handler, active);
+}
+
+static void
+_input_watch_all(TermDTymux *td)
+{
+   Eina_List *l;
+   Client *client;
+
+   EINA_LIST_FOREACH(td->clients, l, client)
+     _client_watch(client);
+}
+
+static void
+_input_pause(TermDTymux *td)
+{
+   td->input_paused = EINA_TRUE;
+   td->input_progress = ecore_loop_time_get();
+   _input_watch_all(td);
+}
+
+static void
+_cb_pty_write_progress(void *data)
+{
+   TermDTymux *td = data;
+
+   if (!td->input_paused)
+     return;
+   td->input_progress = ecore_loop_time_get();
+   if (termpty_write_buffer_len(td->pty) <= CLIENT_IN_RESUME)
+     {
+        td->input_paused = EINA_FALSE;
+        _input_watch_all(td);
+     }
+}
+
 /* Send what the socket takes without blocking, watching for it to take
  * more if needed. Returns EINA_FALSE if the client is gone. */
 static Eina_Bool
@@ -215,8 +295,7 @@ _client_flush(Client *client)
         EINA_LIST_FOREACH(client->queued_fds, l, head)
           head->offset -= n;
      }
-   ecore_main_fd_handler_active_set(client->handler,
-                                    ECORE_FD_READ | (len ? ECORE_FD_WRITE : 0));
+   _client_watch(client);
 
    return EINA_TRUE;
 }
@@ -400,6 +479,8 @@ _client_attach(Client *client, TermSrvAttachMode mode)
          client->role = CLIENT_READONLY;
          break;
      }
+   client->attached_at = ecore_loop_time_get();
+   _client_watch(client);
 }
 
 static void
@@ -697,16 +778,20 @@ _client_msg_handle(Client *client, int type, void *payload, uint32_t size)
    switch (type)
      {
       case TSRV_MSG_INPUT:
-         if (client->role == CLIENT_PRIMARY || client->role == CLIENT_SHARED)
+         if (_client_may_send_input(client))
            {
-              if (termpty_write_buffer_len(client->td->pty) + size >
-                  CLIENT_IN_MAX)
+              TermDTymux *td = client->td;
+
+              if (termpty_write_buffer_len(td->pty) + size >
+                  CLIENT_IN_HARD_MAX)
                 {
-                   WRN("client %d floods input the shell does not read",
-                       client->fd);
+                   WRN("client %d overran the input buffer", client->fd);
                    return EINA_FALSE;
                 }
-              termpty_write(client->td->pty, payload, size);
+              termpty_write(td->pty, payload, size);
+              if (!td->input_paused &&
+                  termpty_write_buffer_len(td->pty) > CLIENT_IN_MAX)
+                _input_pause(td);
            }
          break;
       case TSRV_MSG_RESIZE:
@@ -819,6 +904,7 @@ _client_del(Client *client)
 
         td->paused = eina_list_remove_list(td->paused, td->paused);
         resumed->role = CLIENT_PRIMARY;
+        _client_watch(resumed);
         if (!_client_send(resumed, TSRV_MSG_RESUME, NULL, 0))
           _client_hang_up(resumed);
      }
@@ -828,8 +914,9 @@ _client_del(Client *client)
 
 /* Drop the clients whose output queue is past the soft limit while they
  * made no progress for the grace period: a stopped client frees its
- * memory, a slow one that keeps reading is left alone. Runs on a timer
- * so a client is dropped even when no more messages arrive. */
+ * memory, a slow one that keeps reading is left alone. The same goes for
+ * the clients with input waiting for a shell that stopped reading. Runs on
+ * a timer so a client is dropped even when no more messages arrive. */
 static Eina_Bool
 _cb_queue_check(void *data)
 {
@@ -844,6 +931,20 @@ _cb_queue_check(void *data)
             now - client->last_progress > CLIENT_OUT_GRACE)
           {
              WRN("client %d does not keep up", client->fd);
+             _client_del(client);
+          }
+     }
+   if (td->input_paused && now - td->input_progress > CLIENT_IN_GRACE)
+     {
+        EINA_LIST_FOREACH_SAFE(td->clients, l, l_next, client)
+          {
+             if (!_client_may_send_input(client) ||
+                 now - MAX(td->input_progress, client->attached_at) <=
+                 CLIENT_IN_GRACE ||
+                 !_client_has_input_waiting(client))
+               continue;
+             WRN("client %d has input the shell does not read",
+                 client->fd);
              _client_del(client);
           }
      }
@@ -959,6 +1060,8 @@ termd_tymux_new(const char *name, const char *cmd)
    td->pty->cb.bell.data = td;
    td->pty->cb.exited.func = _cb_pty_exited;
    td->pty->cb.exited.data = td;
+   td->pty->cb.write_progress.func = _cb_pty_write_progress;
+   td->pty->cb.write_progress.data = td;
    /* termpty_new() made no store for the scrollback of 0 it was given:
     * the session's is in memfds, for the clients to map */
    termpty_backlog_store_backing_set(td->pty, BACKLOG_STORE_MEMFD);

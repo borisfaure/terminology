@@ -395,6 +395,8 @@ _handle_write(Termpty *ty)
         return ECORE_CALLBACK_CANCEL;
      }
    ty_sb_lskip(sb, len);
+   if (len > 0 && ty->cb.write_progress.func)
+     ty->cb.write_progress.func(ty->cb.write_progress.data);
 
    if (!sb->len && ty->hand_fd)
      ecore_main_fd_handler_active_set(ty->hand_fd,

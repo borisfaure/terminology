@@ -204,7 +204,8 @@ struct tag_Termpty
          void (*func) (void *data);
          void *data;
       } change, set_title, set_icon, cancel_sel, exited, bell, command,
-        progress, program_status, set_pointer;
+        progress, program_status, set_pointer,
+        write_progress; /* the shell read some of write_buffer */
    } cb;
    struct {
       Ecore_Timer *watchdog;
