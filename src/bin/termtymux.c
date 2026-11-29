@@ -53,8 +53,13 @@ termtymux_frame_apply(Termpty *ty, const TermSrvFrame *frame,
 
    memcpy(ty->screen, cells,
          (size_t)(frame->cols * frame->rows) * sizeof(Termcell));
+   /* The daemon keeps the cursor in range, but do not trust a peer: every
+    * reader of the shadow pty assumes cx <= w and cy < h. cx may reach w
+    * (wrap pending), cy may not. */
    ty->cursor_state.cx = (int)frame->cursor_x;
    ty->cursor_state.cy = (int)frame->cursor_y;
+   TERMPTY_RESTRICT_FIELD(ty->cursor_state.cx, 0, ty->w + 1);
+   TERMPTY_RESTRICT_FIELD(ty->cursor_state.cy, 0, ty->h);
    ty->termstate.hide_cursor = frame->cursor_visible ? 0 : 1;
    /* the daemon always writes cells in display order */
    ty->circular_offset = 0;
@@ -778,6 +783,35 @@ tytest_termtymux_attach_escape_parse(void)
    /* a bare numeric alpha value, e.g. from a future extension */
    assert(!termtymux_attach_escape_parse("128", &name, &mode));
 
+   return 0;
+}
+
+/* Test: a frame with an out-of-range cursor is clamped to the screen:
+ * cx may reach w (wrap pending), cy stays below h. */
+int
+tytest_termtymux_frame_apply_cursor_clamp(void)
+{
+   Termpty *ty = _tt_test_pty_new(4, 2);
+   TermSrvCell cells[8];
+   TermSrvFrame frame = { .cols = 4, .rows = 2,
+                          .cursor_x = 9999, .cursor_y = 9999,
+                          .cursor_visible = 1 };
+
+   assert(ty);
+   memset(cells, 0, sizeof(cells));
+
+   assert(termtymux_frame_apply(ty, &frame, cells));
+   assert(ty->cursor_state.cx == 4);
+   assert(ty->cursor_state.cy == 1);
+
+   /* values that turn negative when cast to int clamp to 0 */
+   frame.cursor_x = 0xFFFFFFFFu;
+   frame.cursor_y = 0xFFFFFFFFu;
+   assert(termtymux_frame_apply(ty, &frame, cells));
+   assert(ty->cursor_state.cx == 0);
+   assert(ty->cursor_state.cy == 0);
+
+   termpty_free(ty);
    return 0;
 }
 

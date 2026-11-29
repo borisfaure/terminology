@@ -178,6 +178,7 @@ static struct {
        { "termtymux_modes_apply", tytest_termtymux_modes_apply},
        { "termtymux_input_chunks_send", tytest_termtymux_input_chunks_send},
        { "termtymux_attach_escape_parse", tytest_termtymux_attach_escape_parse},
+       { "termtymux_frame_apply_cursor_clamp", tytest_termtymux_frame_apply_cursor_clamp},
 #endif
        { NULL, NULL},
 };
