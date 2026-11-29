@@ -2169,9 +2169,10 @@ termio_internal_mouse_wheel(Termio *sd,
      {
         if (sd->pty->altbuf && sd->pty->termstate.alternate_scroll)
           {
-             /* Emulate cursors */
+             /* Emulate cursors: SS3 A/B in application cursor mode,
+              * CSI A/B otherwise, as in xterm (scrollbar.c) and ghostty */
              buf[0] = 0x1b;
-             buf[1] = 'O';
+             buf[1] = sd->pty->termstate.appcursor ? 'O' : '[';
              buf[2] = (ev->z < 0) ? 'A' : 'B';
              buf[3] = 0;
              termpty_write(sd->pty, buf, strlen(buf));
