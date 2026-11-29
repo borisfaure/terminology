@@ -2167,7 +2167,7 @@ termio_internal_mouse_wheel(Termio *sd,
 
    if (sd->pty->mouse_mode == MOUSE_OFF)
      {
-        if (sd->pty->altbuf)
+        if (sd->pty->altbuf && sd->pty->termstate.alternate_scroll)
           {
              /* Emulate cursors */
              buf[0] = 0x1b;

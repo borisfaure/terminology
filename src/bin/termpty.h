@@ -158,6 +158,7 @@ typedef struct tag_Term_State {
     unsigned int  numlock_mode : 1;
     unsigned int  insert : 1;
     unsigned int  appcursor : 1;
+    unsigned int  alternate_scroll : 1;
     unsigned int  wrap : 1;
     unsigned int  crlf : 1;
     unsigned int  send_bs : 1;

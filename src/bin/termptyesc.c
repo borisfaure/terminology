@@ -677,6 +677,12 @@ _handle_esc_csi_reset_mode(Termpty *ty, Eina_Unicode cc, Eina_Unicode *b,
                    else ty->mouse_ext = MOUSE_EXT_NONE;
                    DBG("set mouse (xterm sgr style) %i", mode);
                    break;
+                case 1007: /* alternate scroll: on the alternate screen with
+                            * no mouse reporting, the wheel sends cursor
+                            * keys instead of scrolling the history */
+                   DBG("alternate scroll mode %i", mode);
+                   ty->termstate.alternate_scroll = mode;
+                   break;
                 case 1010: // ignore
                    WRN("TODO: set home on tty output %i", mode);
                    ty->decoding_error = EINA_TRUE;
@@ -897,6 +903,8 @@ _dec_private_mode_status(const Termpty *ty, int mode)
          return _decrpm_from_bool(ty->mouse_ext == MOUSE_EXT_UTF8);
       case 1006:
          return _decrpm_from_bool(ty->mouse_ext == MOUSE_EXT_SGR);
+      case 1007: /* alternate scroll */
+         return _decrpm_from_bool(ty->termstate.alternate_scroll);
       case 1015:
          return _decrpm_from_bool(ty->mouse_ext == MOUSE_EXT_URXVT);
       case 1016: /* SGR with pixel coordinates, not implemented */

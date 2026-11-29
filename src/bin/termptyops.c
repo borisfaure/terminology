@@ -854,6 +854,9 @@ void
 termpty_reset_state(Termpty *ty)
 {
    termpty_soft_reset_state(ty);
+   /* RIS restores the built-in default: alternate scroll on, as it has
+    * always been. DECSTR (soft reset) leaves the application's setting. */
+   ty->termstate.alternate_scroll = 1;
    ty->color_scheme_reporting = 0;
    ty->cursor_state.cx = 0;
    ty->cursor_state.cy = 0;
