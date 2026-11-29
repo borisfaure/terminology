@@ -737,6 +737,12 @@ _handle_esc_csi_reset_mode(Termpty *ty, Eina_Unicode cc, Eina_Unicode *b,
                    else
                      _sync_output_end(ty);
                    break;
+                case 2027: /* grapheme cluster processing (Contour's
+                           * terminal-unicode-core): not implemented, cells
+                           * hold one codepoint each. DECRQM reports 4. */
+                   DBG("grapheme cluster mode %i ignored: not supported",
+                       mode);
+                   break;
                 case 2031: /* colour scheme change reporting */
                    ty->color_scheme_reporting = mode;
                    break;
