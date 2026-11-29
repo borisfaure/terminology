@@ -29,6 +29,7 @@ struct _TermTymux
    pid_t             shell_pid;   /* daemon-side shell pid, -1 if unknown */
    Eina_Bool         paused;      /* another client hijacked the session */
    Eina_Bool         dead;        /* a send failed: the stream is out of step */
+   int               cols, rows;  /* last size told to the session, re-sent on RESUME */
 };
 
 /* Resize ty's screen buffers to frame->cols x frame->rows if they differ,
@@ -71,7 +72,9 @@ TermTymux *termtymux_new(const char *name, int cols, int rows, Config *config,
 /* Detaches, unmaps the screen, frees the shadow pty and ts itself. */
 void termtymux_free(TermTymux *ts);
 
-/* Tells the session its terminal was resized. */
+/* Tells the session its terminal was resized. The size is remembered and
+ * sent again when the session hands control back after a hijack, since the
+ * client that held it may have left it at another size. */
 void termtymux_resize(TermTymux *ts, int cols, int rows);
 
 /* The daemon-side shell's pid (for /proc/<pid>/cwd), or -1 if unknown.

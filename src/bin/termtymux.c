@@ -173,6 +173,8 @@ _shadow_pty_new(int cols, int rows, Config *config)
 
 /* ── wire protocol client ───────────────────────────────────────────── */
 
+static void _resize_send(TermTymux *ts, int cols, int rows);
+
 /* A send on the non-blocking socket failed, possibly after a partial write:
  * the stream is then out of step and must be closed (see termsrv_msg_send()).
  * Half-close the socket so the daemon reads end of file, drops us and closes
@@ -260,6 +262,10 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
         break;
       case TSRV_MSG_RESUME:
         ts->paused = EINA_FALSE;
+        /* The client that held the session may have left it at another
+         * size: tell the daemon ours again, as tymux.c does. */
+        if (!ts->dead && ts->cols > 0 && ts->rows > 0)
+          _resize_send(ts, ts->cols, ts->rows);
         break;
       default:
         break;
@@ -413,6 +419,8 @@ termtymux_new(const char *name, int cols, int rows, Config *config,
    ts->shm = shm;
    ts->shadow_pty = ty;
    ts->shell_pid = (attached.shell_pid > 0) ? (pid_t)attached.shell_pid : -1;
+   ts->cols = ty->w;
+   ts->rows = ty->h;
 
    termpty_write_hook_set(ty, _write_hook, ts);
 
@@ -492,19 +500,27 @@ termtymux_attach_escape_parse(const char *arg, const char **name,
    return EINA_TRUE;
 }
 
-void
-termtymux_resize(TermTymux *ts, int cols, int rows)
+static void
+_resize_send(TermTymux *ts, int cols, int rows)
 {
    TermSrvMsgResize resize;
-
-   EINA_SAFETY_ON_NULL_RETURN(ts);
-   if (ts->sock_fd < 0 || ts->dead) return;
 
    resize.cols = (uint32_t)cols;
    resize.rows = (uint32_t)rows;
    if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_RESIZE,
                         &resize, sizeof(resize)) < 0)
      _send_failed(ts);
+}
+
+void
+termtymux_resize(TermTymux *ts, int cols, int rows)
+{
+   EINA_SAFETY_ON_NULL_RETURN(ts);
+   if (ts->sock_fd < 0 || ts->dead) return;
+
+   ts->cols = cols;
+   ts->rows = rows;
+   _resize_send(ts, cols, rows);
 }
 
 #if defined(BINARY_TYTEST)
@@ -901,6 +917,60 @@ tytest_termtymux_send_failure_marks_dead(void)
    assert(_tt_drain(sv[1]) == 0);
 
    free(big);
+   termpty_free(ty);
+   close(sv[0]);
+   close(sv[1]);
+   return 0;
+}
+
+/* Test: termtymux_resize() sends RESIZE and remembers the size, and a RESUME
+ * message re-sends it, since the hijacker that held the session may have
+ * left it at another size. */
+int
+tytest_termtymux_resize_resume(void)
+{
+   int sv[2];
+   TermTymux ts;
+   Termpty *ty;
+   TermSrvReader r;
+   void *payload;
+   uint32_t size;
+   TermSrvMsgResize *rz;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   memset(&ts, 0, sizeof(ts));
+   ts.sock_fd = sv[0];
+   ty = _tt_test_pty_new(80, 24);
+   assert(ty);
+   ts.shadow_pty = ty;
+   ts.cols = 80; /* as termtymux_new() sets them */
+   ts.rows = 24;
+
+   termtymux_resize(&ts, 100, 30);
+   assert(ts.cols == 100 && ts.rows == 30);
+
+   memset(&r, 0, sizeof(r));
+   assert(termsrv_reader_fill(&r, sv[1]) == 0);
+   assert(termsrv_reader_next(&r, &payload, &size) == TSRV_MSG_RESIZE);
+   assert(size == sizeof(TermSrvMsgResize));
+   rz = payload;
+   assert(rz->cols == 100 && rz->rows == 30);
+   free(payload);
+   termsrv_reader_clear(&r);
+
+   ts.paused = EINA_TRUE;
+   assert(_msg_handle(&ts, TSRV_MSG_RESUME, NULL, 0) == EINA_FALSE);
+   assert(!ts.paused);
+
+   memset(&r, 0, sizeof(r));
+   assert(termsrv_reader_fill(&r, sv[1]) == 0);
+   assert(termsrv_reader_next(&r, &payload, &size) == TSRV_MSG_RESIZE);
+   assert(size == sizeof(TermSrvMsgResize));
+   rz = payload;
+   assert(rz->cols == 100 && rz->rows == 30);
+   free(payload);
+   termsrv_reader_clear(&r);
+
    termpty_free(ty);
    close(sv[0]);
    close(sv[1]);

@@ -138,6 +138,7 @@ int tytest_termtymux_input_chunks_send(void);
 int tytest_termtymux_attach_escape_parse(void);
 int tytest_termtymux_frame_apply_cursor_clamp(void);
 int tytest_termtymux_send_failure_marks_dead(void);
+int tytest_termtymux_resize_resume(void);
 #endif
 
 #endif
