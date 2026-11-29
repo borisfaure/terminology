@@ -28,6 +28,7 @@ struct _TermTymux
    size_t            frame_cells_cap; /* cells frame_cells holds */
    pid_t             shell_pid;   /* daemon-side shell pid, -1 if unknown */
    Eina_Bool         paused;      /* another client hijacked the session */
+   Eina_Bool         dead;        /* a send failed: the stream is out of step */
 };
 
 /* Resize ty's screen buffers to frame->cols x frame->rows if they differ,

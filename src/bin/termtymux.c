@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "termtymux.h"
@@ -172,6 +173,17 @@ _shadow_pty_new(int cols, int rows, Config *config)
 
 /* ── wire protocol client ───────────────────────────────────────────── */
 
+/* A send on the non-blocking socket failed, possibly after a partial write:
+ * the stream is then out of step and must be closed (see termsrv_msg_send()).
+ * Half-close the socket so the daemon reads end of file, drops us and closes
+ * its end; the fd handler then takes the exit path on the eof. */
+static void
+_send_failed(TermTymux *ts)
+{
+   ts->dead = EINA_TRUE;
+   shutdown(ts->sock_fd, SHUT_WR);
+}
+
 static Eina_Bool
 _write_chunk_send(void *data, const char *buf, int len)
 {
@@ -189,10 +201,12 @@ _write_hook(void *data, Termpty *ty EINA_UNUSED, const char *input, int len)
 
    /* Another client hijacked the session: drop input instead of queueing
     * it, as tymux.c does while paused; the frames the daemon still sends
-    * keep being shown. */
-   if (ts->paused) return EINA_TRUE;
+    * keep being shown. A dead client drops input too: its stream is out of
+    * step and it is on its way out. */
+   if (ts->paused || ts->dead) return EINA_TRUE;
 
-   termtymux_input_chunks_send(input, len, _write_chunk_send, ts);
+   if (!termtymux_input_chunks_send(input, len, _write_chunk_send, ts))
+     _send_failed(ts);
    return EINA_TRUE;
 }
 
@@ -281,6 +295,14 @@ _cb_fd(void *data, Ecore_Fd_Handler *handler EINA_UNUSED)
    uint32_t size;
    int type;
 
+   /* a send failed earlier and half-closed the socket: go straight to the
+    * exit path instead of reading what is left of a stream we broke */
+   if (ts->dead)
+     {
+        ts->shadow_pty->pid = -1;
+        _fire_exited(ts);
+        return ECORE_CALLBACK_CANCEL;
+     }
    if (termsrv_reader_fill(&ts->reader, ts->sock_fd) < 0)
      {
         ts->shadow_pty->pid = -1;
@@ -476,13 +498,13 @@ termtymux_resize(TermTymux *ts, int cols, int rows)
    TermSrvMsgResize resize;
 
    EINA_SAFETY_ON_NULL_RETURN(ts);
-   if (ts->sock_fd < 0) return;
+   if (ts->sock_fd < 0 || ts->dead) return;
 
    resize.cols = (uint32_t)cols;
    resize.rows = (uint32_t)rows;
    if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_RESIZE,
                         &resize, sizeof(resize)) < 0)
-     ERR("termtymux: send RESIZE: %s", strerror(errno));
+     _send_failed(ts);
 }
 
 #if defined(BINARY_TYTEST)
@@ -812,6 +834,76 @@ tytest_termtymux_frame_apply_cursor_clamp(void)
    assert(ty->cursor_state.cy == 0);
 
    termpty_free(ty);
+   return 0;
+}
+
+static size_t
+_tt_drain(int fd)
+{
+   char buf[65536];
+   size_t total = 0;
+   ssize_t n;
+
+   while ((n = read(fd, buf, sizeof(buf))) > 0)
+     total += (size_t)n;
+   return total;
+}
+
+/* Test: when a chunk send fails on the non-blocking socket (input bigger
+ * than the send buffer), the client marks itself dead and half-closes the
+ * socket instead of dropping input into an out-of-step stream, and once
+ * dead it sends nothing more. */
+int
+tytest_termtymux_send_failure_marks_dead(void)
+{
+   int sv[2];
+   TermTymux ts;
+   Termpty *ty;
+   char *big;
+   int big_len = (int)TERMSRV_MAX_MSG_PAYLOAD * 4;
+   int flags, sndbuf = 4096;
+   size_t before, after;
+   char buf[16];
+   int i;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   memset(&ts, 0, sizeof(ts));
+   ts.sock_fd = sv[0];
+   ty = _tt_test_pty_new(4, 2);
+   assert(ty);
+   ts.shadow_pty = ty;
+
+   flags = fcntl(sv[0], F_GETFL, 0);
+   assert(flags >= 0 && fcntl(sv[0], F_SETFL, flags | O_NONBLOCK) == 0);
+   assert(setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF,
+                     &sndbuf, sizeof(sndbuf)) == 0);
+   flags = fcntl(sv[1], F_GETFL, 0);
+   assert(flags >= 0 && fcntl(sv[1], F_SETFL, flags | O_NONBLOCK) == 0);
+
+   big = malloc(big_len);
+   assert(big);
+   for (i = 0; i < big_len; i++) big[i] = 'x';
+
+   assert(_write_hook(&ts, ty, big, big_len));
+   assert(ts.dead);
+   /* the write side was half-closed: once drained, the peer reads eof */
+   _tt_drain(sv[1]);
+   assert(read(sv[1], buf, sizeof(buf)) == 0);
+
+   /* once dead, input is dropped without sending anything more */
+   before = _tt_drain(sv[1]);
+   assert(_write_hook(&ts, ty, "x", 1));
+   after = _tt_drain(sv[1]);
+   assert(after == before);
+
+   /* a resize on a dead client sends nothing either */
+   termtymux_resize(&ts, 10, 10);
+   assert(_tt_drain(sv[1]) == 0);
+
+   free(big);
+   termpty_free(ty);
+   close(sv[0]);
+   close(sv[1]);
    return 0;
 }
 
