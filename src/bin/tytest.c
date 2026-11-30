@@ -183,6 +183,7 @@ static struct {
        { "termtymux_attach_escape_parse", tytest_termtymux_attach_escape_parse},
        { "termtymux_backlog_apply", tytest_termtymux_backlog_apply},
        { "termtymux_write_hook_shutdown", tytest_termtymux_write_hook_shutdown},
+       { "termtymux_resume_resends_size", tytest_termtymux_resume_resends_size},
        { "backlog_flush_reentrant", tytest_backlog_flush_reentrant},
 #endif
        { NULL, NULL},

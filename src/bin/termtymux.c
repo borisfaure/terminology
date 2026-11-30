@@ -301,6 +301,9 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
         break;
       case TSRV_MSG_RESUME:
         ts->paused = EINA_FALSE;
+        /* the client that took over may have left the session at another
+         * size: give ours back, as the inline proxy does on RESUME */
+        termtymux_resize(ts, ty->w, ty->h);
         break;
       default:
         break;
@@ -983,6 +986,53 @@ tytest_termtymux_write_hook_shutdown(void)
    assert(n == 0);
 
    close(sv[1]);
+   termsrv_reader_clear(&ts->reader);
+   termpty_free(ty);
+   free(ts);
+   return 0;
+}
+
+/* Test: on RESUME the client tells the session its size again, so a
+ * hijacker that left the session at another size does not stick, as the
+ * inline proxy already does. */
+int
+tytest_termtymux_resume_resends_size(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   int sv[2];
+   TermSrvReader reader;
+   void *payload;
+   uint32_t size;
+   int type;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   ty = _tt_test_pty_new(80, 24);
+   assert(ty);
+   ts = calloc(1, sizeof(*ts));
+   assert(ts);
+   ts->sock_fd = sv[0];
+   ts->shadow_pty = ty;
+   ts->paused = EINA_TRUE;
+
+   /* the daemon sends RESUME on the client's socket */
+   assert(termsrv_msg_send(sv[1], TSRV_MSG_RESUME, NULL, 0) == 0);
+   assert(_cb_fd(ts, NULL) == ECORE_CALLBACK_RENEW);
+   assert(ts->paused == EINA_FALSE);
+
+   /* and the client answered with a RESIZE of its own size */
+   memset(&reader, 0, sizeof(reader));
+   assert(termsrv_reader_fill(&reader, sv[1]) == 0);
+   type = termsrv_reader_next(&reader, &payload, &size);
+   assert(type == TSRV_MSG_RESIZE);
+   assert(size == sizeof(TermSrvMsgResize));
+   assert(((TermSrvMsgResize *)payload)->cols == 80);
+   assert(((TermSrvMsgResize *)payload)->rows == 24);
+   free(payload);
+   termsrv_reader_clear(&reader);
+
+   close(sv[1]);
+   termsrv_reader_clear(&ts->reader);
    termpty_free(ty);
    free(ts);
    return 0;
