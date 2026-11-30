@@ -80,6 +80,9 @@ struct tag_TermDTymux
    /* lines that entered the backlog since the last TSRV_MSG_BACKLOG
     * broadcast, packed with termsrv_backlog_line_append() */
    Eina_Binbuf      *backlog_pending;
+   /* the client whose RESIZE is being applied: the rows the resize spills
+    * off the screen are not streamed to it, it saves them locally */
+   Client           *backlog_skip;
    Eina_Bool         dirty : 1;
 };
 
@@ -233,6 +236,8 @@ _broadcast_backlog(TermDTymux *td, const void *payload, uint32_t size)
         if (client->role == CLIENT_PENDING)
           continue;
         if (client->backlog_out_of_sync)
+          continue;
+        if (client == td->backlog_skip)
           continue;
         if (eina_binbuf_length_get(client->out) > CLIENT_BACKLOG_HIGH)
           {
@@ -625,10 +630,22 @@ _client_resize(Client *client, const TermSrvMsgResize *resize)
    if (resize->cols == 0 || resize->rows == 0 ||
        resize->cols > TERMSRV_MAX_COLS || resize->rows > TERMSRV_MAX_ROWS)
      return;
+   /* Lines that scrolled off before the resize go to everyone, the resizer
+    * included. The rows the resize itself spills off the screen enter the
+    * backlog through the hook while termpty_resize() runs: the resizer
+    * spills the same rows off its own shadow screen when it resizes
+    * locally, so streaming them to it as well would duplicate them in its
+    * scrollback. */
+   _backlog_pending_flush(td);
+   td->backlog_skip = client;
    termpty_resize(td->pty, resize->cols, resize->rows);
    /* termpty_resize() ends any synchronized update without calling the
-    * change callback: flush now so that clients get the new size. */
+    * change callback: flush now so that clients get the new size. The skip
+    * stays set through this flush: that is where the spilled rows are
+    * broadcast (or flushed earlier by the hook if they overflow one
+    * message). */
    _flush_and_notify(td);
+   td->backlog_skip = NULL;
 }
 
 /* Returns EINA_FALSE if the client must go */

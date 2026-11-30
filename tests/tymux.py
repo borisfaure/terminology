@@ -443,11 +443,11 @@ def main():
     tymux("kill", NAME4)
     check(b.wait() is not None, "backlog: killing the session detaches it")
 
-    def attach_raw(name):
-        """attach read-only, returns (socket, bytes received so far)"""
+    def attach_raw(name, mode=2):
+        """attach with the given TermSrvAttachMode, returns the socket"""
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(os.path.join(XDG, "terminology", "tymux", name + ".sock"))
-        sock.send(struct.pack("=IIB", 1, 1, 2))
+        sock.send(struct.pack("=IIB", 1, 1, mode))
         msg, fds, _, _ = socket.recv_fds(sock, 20, 1)
         for fd in fds:
             os.close(fd)
@@ -714,6 +714,55 @@ def main():
           " (last seen: %d)" % (tail_numbers[-1] if tail_numbers else 0))
     raw3.close()
     tymux("kill", NAME6)
+
+    # a resize spills rows off the daemon's screen into its backlog. Those
+    # rows are streamed to the other clients, but not to the client that
+    # asked for the resize: a native client spills the same rows off its own
+    # shadow screen when it resizes locally, and receiving them again would
+    # duplicate them in its scrollback.
+    NAME11 = "r%d" % os.getpid()
+    r = Client(["new", NAME11])
+    check(r.expect("$ "), "resize: new session shell prompt shown")
+    r.send("seq 1 40\r")
+    check(r.expect("40"), "resize: seq output is drawn")
+    r.idle(1)
+
+    ro = attach_raw(NAME11, 2)    # read-only watcher
+    pri = attach_raw(NAME11, 0)   # hijack: becomes the primary
+
+    def drain(sock, buf, quiet=0.5):
+        """read until no whole message arrives for quiet seconds"""
+        while recv_msg(sock, buf, timeout=quiet) is not None:
+            pass
+
+    ro_buf = bytearray()
+    pri_buf = bytearray()
+    drain(ro, ro_buf)   # the attach snapshots
+    drain(pri, pri_buf)
+
+    # shrink the session from the primary: 24 rows to 10 spills the top
+    # rows of the screen into the backlog
+    pri.send(struct.pack("=IIII", 5, 8, 80, 10))  # RESIZE, cols=80 rows=10
+
+    ro_spill = []
+    pri_spill = []
+    end = time.time() + 3
+    while time.time() < end:
+        got = recv_msg(ro, ro_buf, timeout=max(0.1, end - time.time()))
+        if got and got[0] == 12:  # BACKLOG
+            ro_spill += backlog_lines(got[1])
+        got = recv_msg(pri, pri_buf, timeout=0.1)
+        if got and got[0] == 12:
+            pri_spill += backlog_lines(got[1])
+    check(bool(ro_spill), "resize: the other clients receive the spilled rows"
+          " (%s)" % (ro_spill[:3],))
+    check(not pri_spill,
+          "resize: the resizing client does not receive them again (%s)"
+          % (pri_spill[:3],))
+    ro.close()
+    pri.close()
+    tymux("kill", NAME11)
+    r.wait()
 
     # a client stalling in the middle of a message costs tymuxd nothing
     path = os.path.join(XDG, "terminology", "tymux", NAME + ".sock")
