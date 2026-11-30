@@ -252,17 +252,26 @@ _broadcast_backlog(TermDTymux *td, const void *payload, uint32_t size)
 static void
 _backlog_pending_flush(TermDTymux *td)
 {
+   Eina_Binbuf *pending = td->backlog_pending;
    size_t len;
 
-   if (!td->backlog_pending)
+   if (!pending)
      return;
-   len = eina_binbuf_length_get(td->backlog_pending);
+   len = eina_binbuf_length_get(pending);
    if (len == 0)
-     return;
-   _broadcast_backlog(td, eina_binbuf_string_get(td->backlog_pending),
-                      (uint32_t)len);
-   eina_binbuf_free(td->backlog_pending);
+     {
+        eina_binbuf_free(pending);
+        td->backlog_pending = NULL;
+        return;
+     }
+   /* Take the buffer out before broadcasting: the broadcast can re-enter
+    * this function (a failed send deletes a client, resuming a paused one
+    * whose backlog resync flushes again), and the re-entrant call must see
+    * an empty pending -- not resend these lines, nor free them a second
+    * time -- while the payload broadcast below must stay valid. */
    td->backlog_pending = NULL;
+   _broadcast_backlog(td, eina_binbuf_string_get(pending), (uint32_t)len);
+   eina_binbuf_free(pending);
 }
 
 static void
@@ -902,3 +911,186 @@ termd_tymux_free(TermDTymux *td)
    free(td->config);
    free(td);
 }
+
+#if defined(BINARY_TYTEST)
+
+#include <assert.h>
+
+/* A client on one end of a socketpair, as termd_tymux_client_add() builds
+ * one, without the accept path. */
+static Client *
+_td_test_client_new(TermDTymux *td, int *peer_fd_out)
+{
+   int sv[2];
+   Client *client;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   client = calloc(1, sizeof(*client));
+   assert(client);
+   client->fd = sv[0];
+   client->td = td;
+   client->role = CLIENT_PRIMARY;
+   client->last_progress = ecore_loop_time_get();
+   client->out = eina_binbuf_new();
+   client->handler = ecore_main_fd_handler_add(sv[0], ECORE_FD_READ,
+                                                _cb_client_data, client,
+                                                NULL, NULL);
+   assert(client->out && client->handler);
+   td->clients = eina_list_append(td->clients, client);
+   *peer_fd_out = sv[1];
+   return client;
+}
+
+static Termpty *
+_td_test_pty_new(void)
+{
+   Termpty *ty = calloc(1, sizeof(*ty));
+
+   assert(ty);
+   ty->w = 10;
+   ty->h = 5;
+   ty->fd = -1;
+   ty->slavefd = -1;
+   ty->pid = -1;
+   ty->screen = calloc(1, sizeof(Termcell) * 50);
+   ty->screen2 = calloc(1, sizeof(Termcell) * 50);
+   assert(ty->screen && ty->screen2);
+   termpty_backlog_size_set(ty, 100);
+   return ty;
+}
+
+static void
+_td_test_client_free(Client *client)
+{
+   if (client->handler)
+     ecore_main_fd_handler_del(client->handler);
+   close(client->fd);
+   eina_binbuf_free(client->out);
+   termsrv_reader_clear(&client->reader);
+   free(client);
+}
+
+/* Drain the peer end of a client's socket and count the messages per type;
+ * every TSRV_MSG_BACKLOG payload must be the one expected. */
+static void
+_td_test_drain_msgs(int peer_fd, int counts[TSRV_MSG_LAST + 1],
+                    uint32_t cols, const TermSrvCell *cell)
+{
+   TermSrvReader reader;
+   void *payload;
+   uint32_t size;
+   int type;
+
+   memset(&reader, 0, sizeof(reader));
+   for (;;)
+     {
+        int progress = 0;
+
+        if (termsrv_reader_fill(&reader, peer_fd) < 0)
+          break;
+        while ((type = termsrv_reader_next(&reader, &payload, &size)) > 0)
+          {
+             progress = 1;
+             assert(type <= TSRV_MSG_LAST);
+             counts[type]++;
+             if (type == TSRV_MSG_BACKLOG)
+               {
+                  assert(size == sizeof(cols) + sizeof(*cell));
+                  assert(!memcmp(payload, &cols, sizeof(cols)));
+                  assert(!memcmp((const char *)payload + sizeof(cols),
+                                 cell, sizeof(*cell)));
+               }
+             free(payload);
+          }
+        if (!progress)
+          break;
+     }
+   termsrv_reader_clear(&reader);
+}
+
+/* Test: flushing the pending backlog lines stays correct when the broadcast
+ * re-enters the flush. The first client's peer is gone, so its send fails
+ * and it is deleted; it was the primary, so the paused client is resumed,
+ * and the resumed client was out of sync with a drained queue, so its resync
+ * calls _backlog_pending_flush() again, in the middle of the outer
+ * broadcast. The lines must go to each remaining client exactly once (a
+ * second delivery would come from the re-entrant flush reading the buffer
+ * the outer one is about to free), and the pending buffer must be empty
+ * afterwards. */
+int
+tytest_backlog_flush_reentrant(void)
+{
+   TermDTymux *td = calloc(1, sizeof(*td));
+   Client *other, *paused_client;
+   int peer_stuck, peer_other, peer_paused;
+   Eina_Binbuf *pending;
+   uint32_t cols = 1;
+   TermSrvCell cell;
+
+   eina_init();
+   ecore_init();
+
+   assert(td);
+   td->pty = _td_test_pty_new();
+
+   _td_test_client_new(td, &peer_stuck); /* deleted by the flush below */
+   other = _td_test_client_new(td, &peer_other);
+   other->role = CLIENT_SHARED;
+   paused_client = _td_test_client_new(td, &peer_paused);
+   paused_client->role = CLIENT_PAUSED;
+   td->paused = eina_list_append(td->paused, paused_client);
+   paused_client->backlog_out_of_sync = EINA_TRUE;
+   /* the stuck client's peer is gone: its send() fails with EPIPE, so the
+    * broadcast deletes it */
+   close(peer_stuck);
+   peer_stuck = -1;
+
+   pending = eina_binbuf_new();
+   assert(pending);
+   memset(&cell, 0, sizeof(cell));
+   cell.codepoint = 'a';
+   eina_binbuf_append_length(pending, (const unsigned char *)&cols,
+                             sizeof(cols));
+   eina_binbuf_append_length(pending, (const unsigned char *)&cell,
+                             sizeof(cell));
+   td->backlog_pending = pending;
+
+   _backlog_pending_flush(td);
+
+   assert(td->backlog_pending == NULL);
+   assert(eina_list_count(td->clients) == 2);
+   assert(td->paused == NULL);
+   assert(paused_client->role == CLIENT_PRIMARY);
+   assert(paused_client->backlog_out_of_sync == EINA_FALSE);
+   /* each remaining client got the pending line exactly once; the resumed
+    * one was told first: RESUME, then RESET for its stale shadow backlog */
+   {
+      int other_counts[TSRV_MSG_LAST + 1] = {0};
+      int paused_counts[TSRV_MSG_LAST + 1] = {0};
+
+      _td_test_drain_msgs(peer_other, other_counts, cols, &cell);
+      _td_test_drain_msgs(peer_paused, paused_counts, cols, &cell);
+      assert(other_counts[TSRV_MSG_BACKLOG] == 1);
+      assert(paused_counts[TSRV_MSG_BACKLOG] == 1);
+      assert(paused_counts[TSRV_MSG_RESUME] == 1);
+      assert(paused_counts[TSRV_MSG_BACKLOG_RESET] == 1);
+   }
+
+   if (peer_stuck >= 0) close(peer_stuck);
+   close(peer_other);
+   close(peer_paused);
+   _td_test_client_free(other);
+   _td_test_client_free(paused_client);
+   eina_list_free(td->clients);
+   termpty_backlog_free(td->pty);
+   free(td->pty->screen);
+   free(td->pty->screen2);
+   free(td->pty);
+   free(td);
+
+   ecore_shutdown();
+   eina_shutdown();
+   return 0;
+}
+
+#endif /* BINARY_TYTEST */

@@ -182,6 +182,7 @@ static struct {
        { "termtymux_input_chunks_send", tytest_termtymux_input_chunks_send},
        { "termtymux_attach_escape_parse", tytest_termtymux_attach_escape_parse},
        { "termtymux_backlog_apply", tytest_termtymux_backlog_apply},
+       { "backlog_flush_reentrant", tytest_backlog_flush_reentrant},
 #endif
        { NULL, NULL},
 };
