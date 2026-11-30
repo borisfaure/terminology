@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "termtymux.h"
@@ -227,7 +228,16 @@ _write_hook(void *data, Termpty *ty EINA_UNUSED, const char *input, int len)
     * keep being shown. */
    if (ts->paused) return EINA_TRUE;
 
-   termtymux_input_chunks_send(input, len, _write_chunk_send, ts);
+   if (!termtymux_input_chunks_send(input, len, _write_chunk_send, ts))
+     {
+        /* The socket is non-blocking and the send failed, possibly after
+         * writing part of the message, so the stream is out of step (see
+         * termsrv_msg_send()). Hang up instead of dropping the input: the
+         * fd handler then reads the end of file and fires cb.exited, and
+         * the terminal detaches. */
+        WRN("termtymux: send INPUT: %s", strerror(errno));
+        shutdown(ts->sock_fd, SHUT_RDWR);
+     }
    return EINA_TRUE;
 }
 
@@ -527,7 +537,13 @@ termtymux_resize(TermTymux *ts, int cols, int rows)
    resize.rows = (uint32_t)rows;
    if (termsrv_msg_send(ts->sock_fd, TSRV_MSG_RESIZE,
                         &resize, sizeof(resize)) < 0)
-     ERR("termtymux: send RESIZE: %s", strerror(errno));
+     {
+        /* same as in the write hook: the failed send may have written part
+         * of the message, so hang up rather than leave the stream out of
+         * step */
+        ERR("termtymux: send RESIZE: %s", strerror(errno));
+        shutdown(ts->sock_fd, SHUT_RDWR);
+     }
 }
 
 #if defined(BINARY_TYTEST)
@@ -920,6 +936,55 @@ tytest_termtymux_backlog_apply(void)
    assert(!termtymux_backlog_apply(ty, payload, off));
 
    termpty_free(ty);
+   return 0;
+}
+
+/* Test: when the non-blocking socket cannot take an INPUT message, the
+ * write hook shuts the socket down instead of dropping the input. A failed
+ * send may have written part of the message, so the stream is out of step
+ * (see termsrv_msg_send()); hanging up lets the fd handler read the end of
+ * file and fire cb.exited, so the terminal detaches instead of silently
+ * losing keystrokes. */
+int
+tytest_termtymux_write_hook_shutdown(void)
+{
+   TermTymux *ts;
+   Termpty *ty;
+   int sv[2];
+   char buf[65536], rbuf[4096];
+   ssize_t n;
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   ty = _tt_test_pty_new(80, 24);
+   assert(ty);
+   ts = calloc(1, sizeof(*ts));
+   assert(ts);
+   ts->sock_fd = sv[0];
+   ts->shadow_pty = ty;
+   termpty_write_hook_set(ty, _write_hook, ts);
+
+   /* fill the socket buffer so the next send fails with EAGAIN */
+   assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+   do
+     n = send(sv[0], buf, sizeof(buf), MSG_NOSIGNAL);
+   while (n > 0);
+   assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+   termpty_write(ty, "x", 1);
+   /* the input was consumed by the hook, not queued for a pty fd */
+   assert(ty->write_buffer.len == 0);
+
+   /* the hook shut the socket down: the peer reads what was buffered,
+    * then end of file */
+   assert(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+   do
+     n = recv(sv[1], rbuf, sizeof(rbuf), 0);
+   while (n > 0);
+   assert(n == 0);
+
+   close(sv[1]);
+   termpty_free(ty);
+   free(ts);
    return 0;
 }
 

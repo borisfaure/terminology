@@ -140,6 +140,7 @@ int tytest_termtymux_modes_apply(void);
 int tytest_termtymux_input_chunks_send(void);
 int tytest_termtymux_attach_escape_parse(void);
 int tytest_termtymux_backlog_apply(void);
+int tytest_termtymux_write_hook_shutdown(void);
 int tytest_backlog_flush_reentrant(void);
 #endif
 
