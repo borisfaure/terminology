@@ -166,7 +166,20 @@ with a burst of new lines is not dropped for falling behind on scrollback
 alone: it stops receiving it for a while, then has it replaced with a
 fresh copy once it catches up, so its scrollback stays consistent at the
 cost of a short gap in what got attached to it in the meantime. The
-inline proxy still has no scrollback of its own.
+inline proxy still has no scrollback of its own: it reads and discards
+the daemon's backlog stream.
+.PP
+Two details of a native client's scrollback are only cosmetic. Around a
+resize, the rows the resize spills off the screen can arrive after rows
+that scrolled off just before it, because the client spills them off its
+own screen before the daemon has answered the resize; the daemon's order
+is the opposite. The next snapshot the client is given (on attach, or
+after it fell behind) rebuilds the scrollback in the daemon's order, so
+this heals by itself. And a client built from a different version than
+the daemon detaches cleanly when the daemon sends it a message type it
+does not know, rather than misreading the stream: upgrading while
+sessions are live can therefore detach old clients from their session;
+they simply attach again.
 .PP
 When proxied (not natively handed off), the attached terminal is also
 only redrawn from the shell's screen, and mouse reporting, bracketed
