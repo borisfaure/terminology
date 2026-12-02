@@ -452,7 +452,10 @@ void       termpty_write_hook_set(Termpty *ty,
  * termpty_text_save_top() (after autowrap marking), not the possibly wider
  * merged Termsave it ends up part of: replaying every call through
  * termpty_text_save_top() again reproduces the same backlog, and each call
- * is at most the screen width wide. A NULL FUNC clears the hook. */
+ * is at most the screen width wide. Also called once with CELLS == NULL
+ * from termpty_clear_backlog(), after the backlog has been emptied: a
+ * listener that replayed the previous calls must drop what it built. A
+ * NULL FUNC clears the hook. */
 void       termpty_backlog_hook_set(Termpty *ty,
                                     void (*func) (void *data, Termpty *ty, const Termcell *cells, ssize_t w),
                                     void *data);

@@ -350,6 +350,45 @@ _td_has_backlog_client(TermDTymux *td)
    return EINA_FALSE;
 }
 
+/* The daemon's own backlog was just cleared (CSI 3 J, RIS): the lines
+ * still waiting in td->backlog_pending were saved before the clear and
+ * are gone from ty->back, so they are dropped instead of broadcast. Every
+ * attached client is told to discard its now-stale shadow backlog and gets
+ * a fresh snapshot of what is left -- empty right after a clear, but sent
+ * anyway so both sides hold exactly what ty->back holds. Without this,
+ * the next row the daemon saves after the clear would start a new entry
+ * there while a client's shadow still had the pre-clear top entry, and a
+ * client merging onto a wrapped one would keep the two backlogs apart
+ * forever. */
+static void
+_backlog_cleared(TermDTymux *td)
+{
+   Eina_List *l, *l_next;
+   Client *client;
+
+   if (td->backlog_pending)
+     {
+        eina_binbuf_free(td->backlog_pending);
+        td->backlog_pending = NULL;
+     }
+   EINA_LIST_FOREACH_SAFE(td->clients, l, l_next, client)
+     {
+        if (client->role == CLIENT_PENDING)
+          continue;
+        if (client->backlog_out_of_sync)
+          {
+             /* already owed a reset plus snapshot: give it exactly that
+              * (and do not send the snapshot twice) */
+             _client_backlog_resync(client);
+             continue;
+          }
+        if (!_client_send(client, TSRV_MSG_BACKLOG_RESET, NULL, 0))
+          _client_del(client);
+        else if (!client->dead)
+          _client_attach_backlog_send(client);
+     }
+}
+
 /* Called synchronously whenever a line permanently enters the daemon's own
  * backlog (termpty_text_save_top()), i.e. potentially many times between
  * two animator ticks under a flood such as `seq 1 1000000`. Pack it
@@ -363,7 +402,8 @@ _td_has_backlog_client(TermDTymux *td)
  * attaching afterwards (see _client_attach_backlog_send()). W is at most
  * ty->w (see termpty_backlog_hook_set()'s contract), itself capped to
  * TERMSRV_MAX_COLS by _client_resize(), so it always fits in one message
- * on its own. */
+ * on its own. A CELLS == NULL call reports that the backlog was just
+ * cleared, see _backlog_cleared(). */
 static void
 _cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
 {
@@ -371,6 +411,11 @@ _cb_pty_backlog(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssiz
    uint32_t off, cols = (uint32_t)w;
    uint64_t need = sizeof(cols) + (uint64_t)cols * sizeof(TermSrvCell);
 
+   if (!cells)
+     {
+        _backlog_cleared(td);
+        return;
+     }
    if (!_td_has_backlog_client(td))
      return;
 

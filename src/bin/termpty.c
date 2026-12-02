@@ -5191,6 +5191,59 @@ tytest_backlog_hook_wrap_replay(void)
    return 0;
 }
 
+static void
+_ty_backlog_hook_clear_capture(void *data, Termpty *ty EINA_UNUSED, const Termcell *cells, ssize_t w)
+{
+   int *counts = data;
+
+   if (cells)
+     counts[0]++;
+   else
+     {
+        assert(w == 0);
+        counts[1]++;
+     }
+}
+
+/* Test: termpty_clear_backlog() reports the clear through the backlog
+ * hook with CELLS == NULL, exactly once per call and never for a saved
+ * row, so a listener replaying the hook's calls can drop everything it
+ * forwarded from the backlog when it hears it. */
+int
+tytest_backlog_hook_clear(void)
+{
+   Termpty ty;
+   Termcell cells[10];
+   int counts[2] = { 0, 0 };
+   int j;
+
+   _ty_test_init(&ty, 10, 5);
+   termpty_backlog_size_set(&ty, 20);
+   memset(cells, 0, sizeof(cells));
+   for (j = 0; j < 10; j++)
+     cells[j].codepoint = 'a';
+
+   termpty_backlog_hook_set(&ty, _ty_backlog_hook_clear_capture, counts);
+   termpty_text_save_top(&ty, cells, 10);
+   assert(counts[0] == 1 && counts[1] == 0);
+   assert(termpty_backlog_length(&ty) == 1);
+
+   termpty_clear_backlog(&ty);
+   assert(counts[0] == 1 && counts[1] == 1);
+   assert(termpty_backlog_length(&ty) == 0);
+
+   /* clearing an already empty backlog still reports it */
+   termpty_clear_backlog(&ty);
+   assert(counts[1] == 2);
+
+   termpty_backlog_hook_set(&ty, NULL, NULL);
+   termpty_clear_backlog(&ty);
+   assert(counts[1] == 2);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
 /* Test: termpty_write() calls the hook when one is set, instead of
  * queuing the data for the real pty fd, and falls through to the real
  * pty write buffer once the hook is cleared. */

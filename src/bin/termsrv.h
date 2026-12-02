@@ -112,11 +112,13 @@ typedef enum
     * right after ATTACHED, and again for every line that scrolls off the
     * screen afterwards. */
    TSRV_MSG_BACKLOG  = 12,
-   /* daemon: this client fell behind on TSRV_MSG_BACKLOG and stopped
-    * receiving it for a while; its shadow backlog is stale and must be
-    * discarded before the fresh snapshot that immediately follows, in one
-    * or more TSRV_MSG_BACKLOG messages, is applied. NOTIFY and screen
-    * updates were not affected and need no such reset. */
+   /* daemon: the client's shadow backlog is stale and must be discarded
+    * before the fresh snapshot that immediately follows, in one or more
+    * TSRV_MSG_BACKLOG messages, is applied. Sent either because this
+    * client fell behind on TSRV_MSG_BACKLOG and stopped receiving it for
+    * a while, or because the daemon's own backlog was cleared (CSI 3 J,
+    * RIS). NOTIFY and screen updates were not affected and need no such
+    * reset. */
    TSRV_MSG_BACKLOG_RESET = 13,
    TSRV_MSG_LAST     = TSRV_MSG_BACKLOG_RESET
 } TermSrvMsgType;

@@ -764,6 +764,85 @@ def main():
     tymux("kill", NAME11)
     r.wait()
 
+    # a backlog clear on the daemon side (CSI 3 J) is reported to the
+    # clients: they get a TSRV_MSG_BACKLOG_RESET, and the first row saved
+    # after the clear starts a fresh entry instead of merging onto the
+    # stale pre-clear top entry when that one looks wrapped
+    NAME12 = "x%d" % os.getpid()
+    cl = Client(["new", NAME12])
+    check(cl.expect("$ "), "clear: new session shell prompt shown")
+    # a wrapped line that ends up in the backlog: 102 chars on an 80
+    # column screen, so the first of its two rows carries the autowrap
+    # flag on its last cell
+    cl.send("printf 'W%0100dX\\n'; seq 1 40; echo done-$((1+2))\r")
+    check(cl.expect("done-3"), "clear: the wrapped line and seq are drawn")
+    cl.idle(1)
+
+    cw = attach_raw(NAME12, 2)
+    cw_buf = bytearray()
+    # the client's shadow backlog, built the way termtymux_backlog_apply()
+    # builds it: a line extends the top entry when that entry's last cell
+    # is autowrapped, otherwise it starts a new one
+    entries = []
+
+    def apply_msgs(sock, buf, duration):
+        saw_reset = False
+        end = time.time() + duration
+        while time.time() < end:
+            got = recv_msg(sock, buf, timeout=max(0.1, end - time.time()))
+            if got is None:
+                break
+            mtype, payload = got
+            if mtype == 13:  # BACKLOG_RESET
+                entries.clear()
+                saw_reset = True
+                continue
+            if mtype != 12:  # BACKLOG
+                continue
+            off = 0
+            while off < len(payload):
+                (cols,) = struct.unpack_from("=I", payload, off)
+                off += 4
+                cells = []
+                for _ in range(cols):
+                    cp = struct.unpack_from("<I", payload, off)[0]
+                    # autowrapped is the first flag of the third word of
+                    # the attributes, after the codepoint
+                    wrapped = payload[off + 12] & 1
+                    cells.append((cp, wrapped))
+                    off += cell_size
+                if entries and entries[-1][-1][1]:
+                    entries[-1].extend(cells)
+                else:
+                    entries.append(cells)
+        return saw_reset
+
+    def entry_texts():
+        return ["".join(chr(c) if c else " " for c, _ in e).rstrip()
+                for e in entries]
+
+    apply_msgs(cw, cw_buf, 3)  # the attach snapshot
+    check(any("W" in t for t in entry_texts()),
+          "clear: the wrapped line is in the attach snapshot (%d entries)"
+          % len(entries))
+    check(any(len(e) > 80 for e in entries),
+          "clear: the wrapped line arrives as one entry wider than a row")
+
+    cl.send("printf '\\033[3J'; seq 41 80; echo cleared-$((2+3))\r")
+    check(cl.expect("cleared-5"), "clear: output after the clear is drawn")
+    saw_reset = apply_msgs(cw, cw_buf, 5)
+    check(saw_reset, "clear: a BACKLOG_RESET is broadcast on CSI 3 J")
+    texts = entry_texts()
+    check(bool(texts) and not any("W" in t for t in texts),
+          "clear: no pre-clear entry survives the RESET in the shadow"
+          " (%s)" % (texts[:3],))
+    check(any(t.strip() == "41" for t in texts),
+          "clear: the first post-clear row is a fresh line of its own"
+          " (%s)" % (texts[:5],))
+    cw.close()
+    tymux("kill", NAME12)
+    cl.wait()
+
     # a client stalling in the middle of a message costs tymuxd nothing
     path = os.path.join(XDG, "terminology", "tymux", NAME + ".sock")
     pending = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

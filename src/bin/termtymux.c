@@ -282,10 +282,14 @@ _msg_handle(TermTymux *ts, int type, void *payload, uint32_t size)
         termtymux_backlog_apply(ty, payload, size);
         break;
       case TSRV_MSG_BACKLOG_RESET:
-        /* The daemon withheld TSRV_MSG_BACKLOG from us for a while because
-         * we fell behind: our backlog is stale relative to the daemon's.
-         * Discard it; a fresh snapshot follows as ordinary TSRV_MSG_BACKLOG
-         * messages, the same ones a client attaching right now would get. */
+        /* Our shadow backlog is stale relative to the daemon's: either the
+         * daemon withheld TSRV_MSG_BACKLOG from us for a while because we
+         * fell behind, or the daemon's own backlog was just cleared (CSI 3
+         * J, RIS). Discard it; a fresh snapshot follows as ordinary
+         * TSRV_MSG_BACKLOG messages, the same ones a client attaching right
+         * now would get. Without this, the next row saved after a daemon
+         * side clear would merge onto our stale top entry when it looks
+         * wrapped, and the two backlogs would stay apart. */
         termpty_clear_backlog(ty);
         break;
       case TSRV_MSG_BELL:
