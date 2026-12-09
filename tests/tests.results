@@ -254,3 +254,4 @@ kitty-kbd-malformed.sh 70f115545d4cda821177c842c2f96a7f
 xtwinops-report.sh 1211fd5f75084a800c8f1b914bd8f423
 ind_nel_blank_line.sh 0824297732e75e03e7c37de4efd225a5
 tymux_attach_escape.sh b40d9c814826baa47436decabd511bb3
+sgr-10.sh 77fd693f7845556823c14ea814323f35

@@ -1384,6 +1384,8 @@ _handle_esc_csi_color_set(Termpty *ty, Eina_Unicode **ptr,
            case 9: // strikethrough
               ty->termstate.att.strike = 1;
               break;
+           case 10: // primary font, the only one there is
+              break;
            case 20: // fraktur!
               ty->termstate.att.fraktur = 1;
               break;
@@ -6888,6 +6890,8 @@ tytest_decoding_errors(void)
       { "\x1b]2;\x1b\\", 0 },
       { "\x1b]0\x07", 0 },
       { "\x1b]8;;\x1b\\", 0 },
+      { "\x1b[0;10m", 0 },
+      { "\x1b[11m", 1 },
       { "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\"
         "\x1b]8;;\x1b\\", 0 },
    };
