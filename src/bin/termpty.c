@@ -250,6 +250,20 @@ _pty_winsize_fill(const Termpty *ty, struct winsize *sz)
    sz->ws_ypixel = ((yp >= 0) && (yp <= USHRT_MAX)) ? yp : 0;
 }
 
+void
+termpty_size_report(Termpty *ty)
+{
+   struct winsize sz;
+   char buf[64];
+   int len;
+
+   _pty_winsize_fill(ty, &sz);
+   len = snprintf(buf, sizeof(buf), "\033[48;%u;%u;%u;%ut",
+                  (unsigned int)sz.ws_row, (unsigned int)sz.ws_col,
+                  (unsigned int)sz.ws_ypixel, (unsigned int)sz.ws_xpixel);
+   termpty_write(ty, buf, len);
+}
+
 static void
 _pty_size(Termpty *ty)
 {
@@ -260,6 +274,8 @@ _pty_size(Termpty *ty)
    if (ty->fd >= 0)
      if (ioctl(ty->fd, TIOCSWINSZ, &sz) < 0)
        ERR(_("Size set ioctl failed: %s"), strerror(errno));
+   if (ty->in_band_resize)
+     termpty_size_report(ty);
 }
 
 static Eina_Bool

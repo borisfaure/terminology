@@ -858,6 +858,7 @@ termpty_reset_state(Termpty *ty)
     * always been. DECSTR (soft reset) leaves the application's setting. */
    ty->termstate.alternate_scroll = 1;
    ty->color_scheme_reporting = 0;
+   ty->in_band_resize = 0;
    ty->cursor_state.cx = 0;
    ty->cursor_state.cy = 0;
    termpty_clear_backlog(ty);

@@ -760,6 +760,11 @@ _handle_esc_csi_reset_mode(Termpty *ty, Eina_Unicode cc, Eina_Unicode *b,
                 case 2031: /* colour scheme change reporting */
                    ty->color_scheme_reporting = mode;
                    break;
+                case 2048: /* in-band resize reports, one at once on set */
+                   ty->in_band_resize = mode;
+                   if (mode)
+                     termpty_size_report(ty);
+                   break;
                 case 7700: // ignore
                    WRN("TODO: ambiguous width reporting %i", mode);
                    ty->decoding_error = EINA_TRUE;
@@ -935,6 +940,8 @@ _dec_private_mode_status(const Termpty *ty, int mode)
          return DECRPM_PERMANENTLY_RESET;
       case 2031:
          return _decrpm_from_bool(ty->color_scheme_reporting);
+      case 2048:
+         return _decrpm_from_bool(ty->in_band_resize);
       case 7727:
          return _decrpm_from_bool(ty->termstate.esc_keycode);
       case 7728:
@@ -6900,6 +6907,8 @@ tytest_decoding_errors(void)
       { "\x1b[0;10m", 0 },
       { "\x1b[11m", 1 },
       { "\x1b[?1016l", 0 },
+      { "\x1b[?2048h", 0 },
+      { "\x1b[?2048l", 0 },
       { "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\"
         "\x1b]8;;\x1b\\", 0 },
    };

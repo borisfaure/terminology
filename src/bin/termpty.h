@@ -325,6 +325,7 @@ struct tag_Termpty
    unsigned int decoding_error : 1;
    unsigned int focus_reporting : 1;
    unsigned int color_scheme_reporting : 1;
+   unsigned int in_band_resize : 1; /* DECSET 2048 */
    unsigned int osc_skip : 1; /* discarding an OSC too long for the buffer */
    unsigned int osc_skip_esc : 1; /* and the last codepoint was ESC */
    unsigned int dcs_skip : 1; /* discarding a DCS too long for the buffer */
@@ -523,6 +524,9 @@ void
 termpty_color_scheme_report(Termpty *ty);
 void
 termpty_color_scheme_notify(Termpty *ty);
+/* CSI 48 ; rows ; cols ; height px ; width px t, the size TIOCSWINSZ gets */
+void
+termpty_size_report(Termpty *ty);
 /* ConEmu progress report, OSC 9;4;<state>[;<progress>]. A negative value
  * keeps the current one where the state allows it; see termpty_progress_set().
  * Fires ty->cb.progress on every well-formed report; the caller compares
