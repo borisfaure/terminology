@@ -5675,7 +5675,7 @@ _handle_esc_osc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
          EINA_FALLTHROUGH;
       case 0:
         // title + icon name
-        if (!p || !*p)
+        if (!p)
           goto err;
         s = eina_unicode_unicode_to_utf8(p, &len);
         eina_stringshare_del(ty->prop.title);
@@ -5698,7 +5698,7 @@ _handle_esc_osc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
         break;
       case 1:
         // icon name
-        if (!p || !*p)
+        if (!p)
           goto err;
         s = eina_unicode_unicode_to_utf8(p, &len);
         eina_stringshare_del(ty->prop.icon);
@@ -5715,7 +5715,7 @@ _handle_esc_osc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
         break;
       case 2:
         // Title
-        if (!p || !*p)
+        if (!p)
           goto err;
         s = eina_unicode_unicode_to_utf8(p, &len);
         eina_stringshare_del(ty->prop.title);
@@ -6889,6 +6889,10 @@ tytest_decoding_errors(void)
       { "\x1b]1337;Capabilities\x1b\\", 1 },
       { "\x1bPzz\x1b\\", 1 },
       { "\x1b\"X", 1 },
+      { "\x1b]0;\x07", 0 },
+      { "\x1b]1;\x1b\\", 0 },
+      { "\x1b]2;\x1b\\", 0 },
+      { "\x1b]0\x07", 0 },
    };
    size_t i;
 

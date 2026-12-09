@@ -423,6 +423,9 @@ termio_title_get(const Evas_Object *obj)
    EINA_SAFETY_ON_NULL_RETURN_VAL(sd, NULL);
    if (sd->pty->prop.user_title)
       return sd->pty->prop.user_title;
+   /* an empty title asks for the default one back */
+   if ((sd->pty->prop.title) && (sd->pty->prop.title[0] == '\0'))
+      return "Terminology";
    return sd->pty->prop.title;
 }
 
@@ -459,6 +462,8 @@ termio_icon_name_get(const Evas_Object *obj)
 {
    Termio *sd = evas_object_smart_data_get(obj);
    EINA_SAFETY_ON_NULL_RETURN_VAL(sd, NULL);
+   if ((sd->pty->prop.icon) && (sd->pty->prop.icon[0] == '\0'))
+     return "terminology";
    return sd->pty->prop.icon;
 }
 

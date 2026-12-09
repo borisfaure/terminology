@@ -18,9 +18,9 @@ cursor-shape-5.sh 4e5a8b515102ee6cafec64940d397fe8
 cursor-shape-6.sh 4e5a8b515102ee6cafec64940d397fe8
 cursor-shape-7.sh c4b6ba0c69db25ecc84aaa860e687bf6
 tabs.sh 08ffb95c74fc9ce323b09f60b125526d
-xterm-osc-0-title-icon.sh 5109e84f8640e64ced6bc9fdfa85d321
-xterm-osc-1-icon.sh 1859eb51e97f2bfdd00a347979694596
-xterm-osc-2-title.sh df4151925c192970873ac03101294ee6
+xterm-osc-0-title-icon.sh deee416a6a15e016e4a44e06785b77b2
+xterm-osc-1-icon.sh 5247e407064fc831221cbeb44cf97a68
+xterm-osc-2-title.sh 5247e407064fc831221cbeb44cf97a68
 xterm-osc-7-cwd.sh cc335e6d5aa3bf74f8549e4fe1a079a7
 dsr-cpr.sh 01e0e1617b520454065d6b5b6a7383cd
 dsr-dir.sh 8fec9b3816ad08c12b228a34c00f006a
@@ -149,7 +149,7 @@ osc-4-query.sh 931d15bee6dffe2631cd127d6528a733
 osc-4-set.sh fc0c231e5ae1fda14d355e22f56099c4
 osc-104.sh 773d4be48c4ef99cb5a34c59fe771e25
 osc-4-reset.sh 76f6b1317c3ced32c16da58c2967efb5
-osc-no-payload.sh 8aa7b12e298dfbeb5a48dcc48ea2f9a8
+osc-no-payload.sh 6ec8f5089e93ffbbfba467b2a3d3f467
 xterm-osc-777.sh 5fa189116a5358ed87aec7460f3785ad
 osc-99-chunks.sh 7b65134890f0cff0c1f06664a45135b2
 osc-99-notify.sh fd9e2e812e2a035c87971e141a0dd4db
