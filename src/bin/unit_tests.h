@@ -114,6 +114,7 @@ int tytest_xterm_parse_color(void);
 int tytest_palette_slots(void);
 int tytest_truecolor_cache_generation(void);
 int tytest_reset(void);
+int tytest_decoding_errors(void);
 int tytest_fuzz_header(void);
 int tytest_fuzz_resize_max(void);
 #if defined(HAVE_TYMUX)

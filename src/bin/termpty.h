@@ -332,6 +332,8 @@ struct tag_Termpty
    unsigned int ty_escape_skip : 1; /* discarding a too long ESC } */
    /* how far the scan of the incomplete sequence at the head of buf went */
    unsigned int seq_scanned;
+   /* sequences that set decoding_error; a diagnostic, kept across resets */
+   unsigned int decoding_errors;
    /* bumped on each palette rewrite (OSC 4); scopes the truecolour cache */
    unsigned int palette_generation;
    struct {

@@ -156,6 +156,7 @@ static struct {
        { "palette_slots", tytest_palette_slots},
        { "truecolor_cache_generation", tytest_truecolor_cache_generation},
        { "reset", tytest_reset},
+       { "decoding_errors", tytest_decoding_errors},
        { "fuzz_header", tytest_fuzz_header},
        { "fuzz_resize_max", tytest_fuzz_resize_max},
 #if defined(HAVE_TYMUX)
@@ -1059,6 +1060,7 @@ _tytest_dump(Termpty *ty)
    printf("cwd=%s\n", ty->prop.cwd ? ty->prop.cwd : "(NULL)");
    printf("progress state=%d value=%d\n",
           (int)ty->progress.state, (int)ty->progress.value);
+   printf("decoding_errors=%u\n", ty->decoding_errors);
    if (ty->program_records)
      {
         const Eina_Inlist *l;

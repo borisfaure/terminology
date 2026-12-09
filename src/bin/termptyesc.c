@@ -17,6 +17,7 @@
 #include "theme.h"
 #if defined(BINARY_TYTEST) || defined(BINARY_TYFUZZ)
 #include "tytest.h"
+#include "tytest_common.h"
 #endif
 #include "utils.h"
 #include "uri_decode.h"
@@ -6848,6 +6849,8 @@ end:
       printf("\n");
      }
 #endif
+   if (ty->decoding_error)
+     ty->decoding_errors++;
    ty->decoding_error = EINA_FALSE;
    /* A zero return means incomplete: nothing was consumed, so leave last_char
     * alone or a REP whose escape straddles a read boundary finds nothing. */
@@ -6857,6 +6860,56 @@ end:
 }
 
 #if defined(BINARY_TYTEST)
+static unsigned int
+_decoding_errors_after(const char *seq, int chunk)
+{
+   int len = strlen(seq);
+   int i;
+
+   tytest_common_reset();
+   for (i = 0; i < len; i += chunk)
+     tytest_common_feed(seq + i, MIN(chunk, len - i));
+   return tytest_termpty_get()->decoding_errors;
+}
+
+/* A sequence counts as a decoding error only when it was not honoured,
+ * whether it comes in one read or one byte at a time. */
+int
+tytest_decoding_errors(void)
+{
+   static const struct {
+      const char *seq;
+      unsigned int errors;
+   } cases[] = {
+      { "\x1b[0m", 0 },
+      { "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\", 0 },
+      { "\x1b[?2026h", 0 },
+      { "\x1b[?1016h", 1 },
+      { "\x1b[?1016h\x1b[?1016h", 2 },
+      { "\x1b]1337;Capabilities\x1b\\", 1 },
+      { "\x1bPzz\x1b\\", 1 },
+   };
+   size_t i;
+
+   /* the synchronized update arms an ecore timer */
+   ecore_init();
+   tytest_common_init();
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(cases); i++)
+     {
+        unsigned int whole = _decoding_errors_after(cases[i].seq, 4096);
+        unsigned int split = _decoding_errors_after(cases[i].seq, 1);
+
+        if (whole != cases[i].errors || split != cases[i].errors)
+          ERR("case %zu: %u errors whole, %u split, %u expected",
+              i, whole, split, cases[i].errors);
+        assert(whole == cases[i].errors);
+        assert(split == cases[i].errors);
+     }
+   tytest_common_shutdown();
+   ecore_shutdown();
+   return 0;
+}
+
 int
 tytest_tcap_table_sorted(void)
 {
