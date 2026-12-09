@@ -6612,7 +6612,7 @@ _handle_esc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
         if (c[1] != 'C')
           {
              ERR("invalid 0x1b 0x22 sequence");
-             ty->decoding_error = 0;
+             ty->decoding_error = EINA_TRUE;
           }
         return 2;
       case '(': // charset 0
@@ -6888,6 +6888,7 @@ tytest_decoding_errors(void)
       { "\x1b[?1016h\x1b[?1016h", 2 },
       { "\x1b]1337;Capabilities\x1b\\", 1 },
       { "\x1bPzz\x1b\\", 1 },
+      { "\x1b\"X", 1 },
    };
    size_t i;
 
