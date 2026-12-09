@@ -697,6 +697,13 @@ _handle_esc_csi_reset_mode(Termpty *ty, Eina_Unicode cc, Eina_Unicode *b,
                    else ty->mouse_ext = MOUSE_EXT_NONE;
                    DBG("set mouse (rxvt-unicode style) %i", mode);
                    break;
+                case 1016: /* SGR-Pixels mouse: never set, so reset is done */
+                   if (mode)
+                     {
+                        WRN("SGR-Pixels mouse (1016) not supported");
+                        ty->decoding_error = EINA_TRUE;
+                     }
+                   break;
                 case 1034: // ignore
                    /* libreadline6 emits it but it shouldn't.
                       See http://bugs.debian.org/cgi-bin/bugreport.cgi?bug=577012
@@ -6892,6 +6899,7 @@ tytest_decoding_errors(void)
       { "\x1b]8;;\x1b\\", 0 },
       { "\x1b[0;10m", 0 },
       { "\x1b[11m", 1 },
+      { "\x1b[?1016l", 0 },
       { "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\"
         "\x1b]8;;\x1b\\", 0 },
    };
