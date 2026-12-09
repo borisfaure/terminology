@@ -4776,12 +4776,6 @@ _handle_hyperlink(Termpty *ty,
               ty->termstate.att.link_id = 0;
               term_link_free_if_unused(ty, old_id);
            }
-         else
-           {
-              ERR("invalid hyperlink escape code: no hyperlink to close"
-                  " (len:%d s:%.*s)", len, len, s);
-              ty->decoding_error = EINA_TRUE;
-           }
          goto end;
       }
 
@@ -6893,6 +6887,9 @@ tytest_decoding_errors(void)
       { "\x1b]1;\x1b\\", 0 },
       { "\x1b]2;\x1b\\", 0 },
       { "\x1b]0\x07", 0 },
+      { "\x1b]8;;\x1b\\", 0 },
+      { "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\"
+        "\x1b]8;;\x1b\\", 0 },
    };
    size_t i;
 
