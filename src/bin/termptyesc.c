@@ -468,6 +468,318 @@ _sync_output_begin(Termpty *ty)
 
 /* --------------------------------------------------------- */
 
+/* Set or reset one DEC private mode (one DECSET/DECRST parameter). */
+static void
+_dec_private_mode_set(Termpty *ty, int arg, Eina_Bool mode)
+{
+   // complete-ish list here:
+   // http://ttssh2.sourceforge.jp/manual/en/about/ctrlseq.html
+   switch (arg)
+     {
+      /* TODO: -ESC_ARG_NO_VALUE */
+      case 1:
+         ty->termstate.appcursor = mode;
+         break;
+      case 2:
+         DBG("DECANM: no VT52 mode, ignored (%i)", mode);
+         break;
+      case 3: // 132 column mode… should we handle this?
+#if defined(SUPPORT_80_132_COLUMNS)
+         if (ty->termstate.att.is_80_132_mode_allowed)
+           {
+              /* ONLY FOR TESTING PURPOSE FTM */
+              Evas_Object *wn;
+              int w, h;
+
+              wn = termio_win_get(ty->obj);
+              elm_win_size_step_get(wn, &w, &h);
+              evas_object_resize(wn,
+                                 4 +
+                                 (mode ? 132 : 80) * w,
+                                 4 + ty->h * h);
+              termpty_resize(ty, mode ? 132 : 80,
+                             ty->h);
+              termpty_reset_state(ty);
+              termpty_clear_screen(ty,
+                                   TERMPTY_CLR_ALL);
+           }
+#endif
+         break;
+      case 4:
+         DBG("scrolling mode (DECSCLM): %i (always fast mode)", mode);
+         break;
+      case 5:
+         ty->termstate.reverse = mode;
+         break;
+      case 6:
+         /* DECOM */
+         if (mode)
+           {
+              /* set, within margins */
+              ty->termstate.restrict_cursor = 1;
+           }
+         else
+           {
+              ty->termstate.restrict_cursor = 0;
+           }
+         _move_cursor_to_origin(ty);
+         DBG("DECOM: mode (%d): cursor is at 0,0"
+             " cursor limited to screen/start point"
+             " for line #'s depends on top margin",
+             mode);
+         break;
+      case 7:
+         DBG("DECAWM: set/reset wrap mode to %i", mode);
+         ty->termstate.wrap = mode;
+         break;
+      case 8:
+         ty->termstate.no_autorepeat = !mode;
+         DBG("DECARM - auto repeat %i", mode);
+         break;
+      case 9:
+         DBG("set mouse (X10) %i", mode);
+         if (mode) ty->mouse_mode = MOUSE_X10;
+         else ty->mouse_mode = MOUSE_OFF;
+         break;
+      case 12: // ignore
+         WRN("TODO: set blinking cursor to (stop?) %i or local echo (ignored)", mode);
+         break;
+      case 19: // never seen this - what to do?
+         WRN("TODO: set print extent to full screen");
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 20: // crfl==1 -> cur moves to col 0 on LF, FF or VT, ==0 -> mode is cr+lf
+         ty->termstate.crlf = mode;
+         break;
+      case 25:
+         ty->termstate.hide_cursor = !mode;
+         DBG("hide cursor: %d", !mode);
+         break;
+      case 30: // ignore
+         WRN("TODO: set scrollbar mapping %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 33: // ignore
+         WRN("TODO: Stop cursor blink %i", mode);
+         break;
+      case 34: // ignore
+         WRN("TODO: Underline cursor mode %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 35: // ignore
+         WRN("TODO: set shift keys %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 38: // ignore
+         WRN("TODO: switch to tek window %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 40:
+         DBG("Allow 80 -> 132 Mode %i", mode);
+#if defined(SUPPORT_80_132_COLUMNS)
+         ty->termstate.att.is_80_132_mode_allowed = mode;
+#endif
+         break;
+      case 45: // ignore
+         WRN("TODO: Reverse-wraparound Mode");
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 47:
+         _switch_to_alternative_screen(ty, mode);
+         break;
+      case 59: // ignore
+         WRN("TODO: kanji terminal mode %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 66:
+         WRN("TODO: app keypad mode %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 67:
+         ty->termstate.send_bs = mode;
+         DBG("backspace send bs not del = %i", mode);
+         break;
+      case 69:
+         ty->termstate.lr_margins = mode;
+         if (!mode)
+           {
+              ty->termstate.left_margin = 0;
+              ty->termstate.right_margin = 0;
+           }
+         break;
+      case 98:
+         DBG("DECARSM Set/Reset Auto Resize Mode: %d", mode);
+         break;
+      case 100:
+         DBG("DECAAM Set/Reset Auto Answerback Mode: %d", mode);
+         break;
+      case 101:
+         DBG("DECCANSM Set/Reset Conceal Answerback Message Mode: %d", mode);
+         break;
+      case 109:
+         DBG("DECCAPSLK Set/Reset Caps Lock Mode: %d", mode);
+         break;
+      case 1000:
+         if (mode) ty->mouse_mode = MOUSE_NORMAL;
+         else ty->mouse_mode = MOUSE_OFF;
+         DBG("set mouse (press+release only) to %i", mode);
+         break;
+      case 1001:
+         WRN("TODO: x11 mouse highlighting %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 1002:
+         if (mode) ty->mouse_mode = MOUSE_NORMAL_BTN_MOVE;
+         else ty->mouse_mode = MOUSE_OFF;
+         DBG("set mouse (press+release+motion while pressed) %i", mode);
+         break;
+      case 1003:
+         if (mode) ty->mouse_mode = MOUSE_NORMAL_ALL_MOVE;
+         else ty->mouse_mode = MOUSE_OFF;
+         DBG("set mouse (press+release+all motion) %i", mode);
+         break;
+      case 1004:
+         DBG("%s focus reporting", mode ? "enable" : "disable");
+         if (mode)
+           {
+              ty->focus_reporting = EINA_TRUE;
+              termpty_focus_report(ty, termio_is_focused(ty->obj));
+           }
+         else
+           {
+              ty->focus_reporting = EINA_FALSE;
+           }
+         break;
+      case 1005:
+         if (mode) ty->mouse_ext = MOUSE_EXT_UTF8;
+         else ty->mouse_ext = MOUSE_EXT_NONE;
+         DBG("set mouse (xterm utf8 style) %i", mode);
+         break;
+      case 1006:
+         if (mode) ty->mouse_ext = MOUSE_EXT_SGR;
+         else ty->mouse_ext = MOUSE_EXT_NONE;
+         DBG("set mouse (xterm sgr style) %i", mode);
+         break;
+      case 1007: /* alternate scroll: on the alternate screen with
+                  * no mouse reporting, the wheel sends cursor
+                  * keys instead of scrolling the history */
+         DBG("alternate scroll mode %i", mode);
+         ty->termstate.alternate_scroll = mode;
+         break;
+      case 1010: // ignore
+         WRN("TODO: set home on tty output %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 1012: // ignore
+         WRN("TODO: set home on tty input %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 1015:
+         if (mode) ty->mouse_ext = MOUSE_EXT_URXVT;
+         else ty->mouse_ext = MOUSE_EXT_NONE;
+         DBG("set mouse (rxvt-unicode style) %i", mode);
+         break;
+      case 1016: /* SGR-Pixels mouse: never set, so reset is done */
+         if (mode)
+           {
+              WRN("SGR-Pixels mouse (1016) not supported");
+              ty->decoding_error = EINA_TRUE;
+           }
+         break;
+      case 1034: // ignore
+         /* libreadline6 emits it but it shouldn't.
+            See http://bugs.debian.org/cgi-bin/bugreport.cgi?bug=577012
+            */
+         WRN("Ignored screen mode %i", arg);
+         break;
+      case 1035:
+         DBG("%s numLock mode", mode ? "enable" : "disable");
+         ty->termstate.numlock_mode = mode;
+         break;
+      case 1047:
+         if (!mode && ty->altbuf)
+           /* clear screen before switching back to normal */
+           termpty_clear_screen(ty, TERMPTY_CLR_ALL);
+         _switch_to_alternative_screen(ty, mode);
+         break;
+      case 1048:
+         termpty_cursor_copy(ty, mode);
+         break;
+      case 1049:
+         if (mode)
+           {
+              // switch to altbuf
+              termpty_cursor_copy(ty, mode);
+              _switch_to_alternative_screen(ty, mode);
+              if (ty->altbuf)
+                /* clear screen before switching back to normal */
+                termpty_clear_screen(ty, TERMPTY_CLR_ALL);
+           }
+         else
+           {
+              if (ty->altbuf)
+                /* clear screen before switching back to normal */
+                termpty_clear_screen(ty, TERMPTY_CLR_ALL);
+              _switch_to_alternative_screen(ty, mode);
+              termpty_cursor_copy(ty, mode);
+           }
+         break;
+      case 2004:
+         ty->bracketed_paste = mode;
+         break;
+      case 2026: /* Synchronized Output (BSU/ESU) */
+         if (mode)
+           _sync_output_begin(ty);
+         else
+           _sync_output_end(ty);
+         break;
+      case 2027: /* grapheme cluster processing (Contour's
+                 * terminal-unicode-core): not implemented, cells
+                 * hold one codepoint each. DECRQM reports 4. */
+         DBG("grapheme cluster mode %i ignored: not supported",
+             mode);
+         break;
+      case 2031: /* colour scheme change reporting */
+         ty->color_scheme_reporting = mode;
+         break;
+      case 2048: /* in-band resize reports, one at once on set */
+         ty->in_band_resize = mode;
+         if (mode)
+           termpty_size_report(ty);
+         break;
+      case 7700: // ignore
+         WRN("TODO: ambiguous width reporting %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 7727:
+         DBG("%s application escape mode", mode ? "enable" : "disable");
+         ty->termstate.esc_keycode = !!mode;
+         break;
+      case 7728:
+         DBG("%s alternate escape", mode ? "enable" : "disable");
+         ty->termstate.alternate_esc = !!mode;
+         break;
+      case 7766: // ignore
+         WRN("TODO: %s scrollbar", mode ? "hide" : "show");
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 7783: // ignore
+         WRN("TODO: shortcut override mode %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      case 7786: // ignore
+         EINA_FALLTHROUGH;
+      case 7787: // ignore
+         WRN("TODO: enable mouse wheel -> cursor key xlation %i", mode);
+         ty->decoding_error = EINA_TRUE;
+         break;
+      default:
+         WRN("Unhandled DEC Private Reset Mode arg %i", arg);
+         ty->decoding_error = EINA_TRUE;
+         break;
+     }
+}
+
 static void
 _handle_esc_csi_reset_mode(Termpty *ty, Eina_Unicode cc, Eina_Unicode *b,
                            const Eina_Unicode * const end)
@@ -483,319 +795,14 @@ _handle_esc_csi_reset_mode(Termpty *ty, Eina_Unicode cc, Eina_Unicode *b,
         priv = EINA_TRUE;
         b++;
      }
-   if (priv) /* DEC Private Mode Reset (DECRST) */
+   if (priv) /* DEC Private Mode Set/Reset (DECSET/DECRST) */
      {
         while (b && b <= end)
           {
              arg = _csi_arg_get(ty, &b);
-             // complete-ish list here:
-             // http://ttssh2.sourceforge.jp/manual/en/about/ctrlseq.html
-             switch (arg)
-               {
-                case -ESC_ARG_ERROR:
-                   return;
-              /* TODO: -ESC_ARG_NO_VALUE */
-                case 1:
-                   ty->termstate.appcursor = mode;
-                   break;
-                case 2:
-                   DBG("DECANM: no VT52 mode, ignored (%i)", mode);
-                   break;
-                case 3: // 132 column mode… should we handle this?
-#if defined(SUPPORT_80_132_COLUMNS)
-                   if (ty->termstate.att.is_80_132_mode_allowed)
-                     {
-                        /* ONLY FOR TESTING PURPOSE FTM */
-                        Evas_Object *wn;
-                        int w, h;
-
-                        wn = termio_win_get(ty->obj);
-                        elm_win_size_step_get(wn, &w, &h);
-                        evas_object_resize(wn,
-                                           4 +
-                                           (mode ? 132 : 80) * w,
-                                           4 + ty->h * h);
-                        termpty_resize(ty, mode ? 132 : 80,
-                                       ty->h);
-                        termpty_reset_state(ty);
-                        termpty_clear_screen(ty,
-                                             TERMPTY_CLR_ALL);
-                     }
-#endif
-                   break;
-                case 4:
-                   DBG("scrolling mode (DECSCLM): %i (always fast mode)", mode);
-                   break;
-                case 5:
-                   ty->termstate.reverse = mode;
-                   break;
-                case 6:
-                   /* DECOM */
-                   if (mode)
-                     {
-                        /* set, within margins */
-                        ty->termstate.restrict_cursor = 1;
-                     }
-                   else
-                     {
-                        ty->termstate.restrict_cursor = 0;
-                     }
-                   _move_cursor_to_origin(ty);
-                   DBG("DECOM: mode (%d): cursor is at 0,0"
-                       " cursor limited to screen/start point"
-                       " for line #'s depends on top margin",
-                       mode);
-                   break;
-                case 7:
-                   DBG("DECAWM: set/reset wrap mode to %i", mode);
-                   ty->termstate.wrap = mode;
-                   break;
-                case 8:
-                   ty->termstate.no_autorepeat = !mode;
-                   DBG("DECARM - auto repeat %i", mode);
-                   break;
-                case 9:
-                   DBG("set mouse (X10) %i", mode);
-                   if (mode) ty->mouse_mode = MOUSE_X10;
-                   else ty->mouse_mode = MOUSE_OFF;
-                   break;
-                case 12: // ignore
-                   WRN("TODO: set blinking cursor to (stop?) %i or local echo (ignored)", mode);
-                   break;
-                case 19: // never seen this - what to do?
-                   WRN("TODO: set print extent to full screen");
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 20: // crfl==1 -> cur moves to col 0 on LF, FF or VT, ==0 -> mode is cr+lf
-                   ty->termstate.crlf = mode;
-                   break;
-                case 25:
-                   ty->termstate.hide_cursor = !mode;
-                   DBG("hide cursor: %d", !mode);
-                   break;
-                case 30: // ignore
-                   WRN("TODO: set scrollbar mapping %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 33: // ignore
-                   WRN("TODO: Stop cursor blink %i", mode);
-                   break;
-                case 34: // ignore
-                   WRN("TODO: Underline cursor mode %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 35: // ignore
-                   WRN("TODO: set shift keys %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 38: // ignore
-                   WRN("TODO: switch to tek window %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 40:
-                   DBG("Allow 80 -> 132 Mode %i", mode);
-#if defined(SUPPORT_80_132_COLUMNS)
-                   ty->termstate.att.is_80_132_mode_allowed = mode;
-#endif
-                   break;
-                case 45: // ignore
-                   WRN("TODO: Reverse-wraparound Mode");
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 47:
-                   _switch_to_alternative_screen(ty, mode);
-                   break;
-                case 59: // ignore
-                   WRN("TODO: kanji terminal mode %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 66:
-                   WRN("TODO: app keypad mode %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 67:
-                   ty->termstate.send_bs = mode;
-                   DBG("backspace send bs not del = %i", mode);
-                   break;
-                case 69:
-                   ty->termstate.lr_margins = mode;
-                   if (!mode)
-                     {
-                        ty->termstate.left_margin = 0;
-                        ty->termstate.right_margin = 0;
-                     }
-                   break;
-                case 98:
-                   DBG("DECARSM Set/Reset Auto Resize Mode: %d", mode);
-                   break;
-                case 100:
-                   DBG("DECAAM Set/Reset Auto Answerback Mode: %d", mode);
-                   break;
-                case 101:
-                   DBG("DECCANSM Set/Reset Conceal Answerback Message Mode: %d", mode);
-                   break;
-                case 109:
-                   DBG("DECCAPSLK Set/Reset Caps Lock Mode: %d", mode);
-                   break;
-                case 1000:
-                   if (mode) ty->mouse_mode = MOUSE_NORMAL;
-                   else ty->mouse_mode = MOUSE_OFF;
-                   DBG("set mouse (press+release only) to %i", mode);
-                   break;
-                case 1001:
-                   WRN("TODO: x11 mouse highlighting %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 1002:
-                   if (mode) ty->mouse_mode = MOUSE_NORMAL_BTN_MOVE;
-                   else ty->mouse_mode = MOUSE_OFF;
-                   DBG("set mouse (press+release+motion while pressed) %i", mode);
-                   break;
-                case 1003:
-                   if (mode) ty->mouse_mode = MOUSE_NORMAL_ALL_MOVE;
-                   else ty->mouse_mode = MOUSE_OFF;
-                   DBG("set mouse (press+release+all motion) %i", mode);
-                   break;
-                case 1004:
-                   DBG("%s focus reporting", mode ? "enable" : "disable");
-                   if (mode)
-                     {
-                        ty->focus_reporting = EINA_TRUE;
-                        termpty_focus_report(ty, termio_is_focused(ty->obj));
-                     }
-                   else
-                     {
-                        ty->focus_reporting = EINA_FALSE;
-                     }
-                   break;
-                case 1005:
-                   if (mode) ty->mouse_ext = MOUSE_EXT_UTF8;
-                   else ty->mouse_ext = MOUSE_EXT_NONE;
-                   DBG("set mouse (xterm utf8 style) %i", mode);
-                   break;
-                case 1006:
-                   if (mode) ty->mouse_ext = MOUSE_EXT_SGR;
-                   else ty->mouse_ext = MOUSE_EXT_NONE;
-                   DBG("set mouse (xterm sgr style) %i", mode);
-                   break;
-                case 1007: /* alternate scroll: on the alternate screen with
-                            * no mouse reporting, the wheel sends cursor
-                            * keys instead of scrolling the history */
-                   DBG("alternate scroll mode %i", mode);
-                   ty->termstate.alternate_scroll = mode;
-                   break;
-                case 1010: // ignore
-                   WRN("TODO: set home on tty output %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 1012: // ignore
-                   WRN("TODO: set home on tty input %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 1015:
-                   if (mode) ty->mouse_ext = MOUSE_EXT_URXVT;
-                   else ty->mouse_ext = MOUSE_EXT_NONE;
-                   DBG("set mouse (rxvt-unicode style) %i", mode);
-                   break;
-                case 1016: /* SGR-Pixels mouse: never set, so reset is done */
-                   if (mode)
-                     {
-                        WRN("SGR-Pixels mouse (1016) not supported");
-                        ty->decoding_error = EINA_TRUE;
-                     }
-                   break;
-                case 1034: // ignore
-                   /* libreadline6 emits it but it shouldn't.
-                      See http://bugs.debian.org/cgi-bin/bugreport.cgi?bug=577012
-                      */
-                   WRN("Ignored screen mode %i", arg);
-                   break;
-                case 1035:
-                   DBG("%s numLock mode", mode ? "enable" : "disable");
-                   ty->termstate.numlock_mode = mode;
-                   break;
-                case 1047:
-                   if (!mode && ty->altbuf)
-                     /* clear screen before switching back to normal */
-                     termpty_clear_screen(ty, TERMPTY_CLR_ALL);
-                   _switch_to_alternative_screen(ty, mode);
-                   break;
-                case 1048:
-                   termpty_cursor_copy(ty, mode);
-                   break;
-                case 1049:
-                   if (mode)
-                     {
-                        // switch to altbuf
-                        termpty_cursor_copy(ty, mode);
-                        _switch_to_alternative_screen(ty, mode);
-                        if (ty->altbuf)
-                          /* clear screen before switching back to normal */
-                          termpty_clear_screen(ty, TERMPTY_CLR_ALL);
-                     }
-                   else
-                     {
-                        if (ty->altbuf)
-                          /* clear screen before switching back to normal */
-                          termpty_clear_screen(ty, TERMPTY_CLR_ALL);
-                        _switch_to_alternative_screen(ty, mode);
-                        termpty_cursor_copy(ty, mode);
-                     }
-                   break;
-                case 2004:
-                   ty->bracketed_paste = mode;
-                   break;
-                case 2026: /* Synchronized Output (BSU/ESU) */
-                   if (mode)
-                     _sync_output_begin(ty);
-                   else
-                     _sync_output_end(ty);
-                   break;
-                case 2027: /* grapheme cluster processing (Contour's
-                           * terminal-unicode-core): not implemented, cells
-                           * hold one codepoint each. DECRQM reports 4. */
-                   DBG("grapheme cluster mode %i ignored: not supported",
-                       mode);
-                   break;
-                case 2031: /* colour scheme change reporting */
-                   ty->color_scheme_reporting = mode;
-                   break;
-                case 2048: /* in-band resize reports, one at once on set */
-                   ty->in_band_resize = mode;
-                   if (mode)
-                     termpty_size_report(ty);
-                   break;
-                case 7700: // ignore
-                   WRN("TODO: ambiguous width reporting %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 7727:
-                   DBG("%s application escape mode", mode ? "enable" : "disable");
-                   ty->termstate.esc_keycode = !!mode;
-                   break;
-                case 7728:
-                   DBG("%s alternate escape", mode ? "enable" : "disable");
-                   ty->termstate.alternate_esc = !!mode;
-                   break;
-                case 7766: // ignore
-                   WRN("TODO: %s scrollbar", mode ? "hide" : "show");
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 7783: // ignore
-                   WRN("TODO: shortcut override mode %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                case 7786: // ignore
-                   EINA_FALLTHROUGH;
-                case 7787: // ignore
-                   WRN("TODO: enable mouse wheel -> cursor key xlation %i", mode);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-                default:
-                   WRN("Unhandled DEC Private Reset Mode arg %i", arg);
-                   ty->decoding_error = EINA_TRUE;
-                   break;
-               }
+             if (arg == -ESC_ARG_ERROR)
+               return;
+             _dec_private_mode_set(ty, arg, mode);
           }
      }
    else /* Reset Mode (RM) */
