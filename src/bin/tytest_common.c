@@ -228,9 +228,25 @@ termio_handle_right_click(Evas_Event_Mouse_Down *ev EINA_UNUSED,
 {
 }
 
+#if defined(BINARY_TYTEST)
+static int _mouse_move_jobs;
+
+int
+tytest_mouse_move_jobs_take(void)
+{
+   int jobs = _mouse_move_jobs;
+
+   _mouse_move_jobs = 0;
+   return jobs;
+}
+#endif
+
 void
 termio_smart_cb_mouse_move_job(void *data EINA_UNUSED)
 {
+#if defined(BINARY_TYTEST)
+   _mouse_move_jobs++;
+#endif
 }
 
 void

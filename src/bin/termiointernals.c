@@ -16,6 +16,7 @@
 #endif
 #if defined(BINARY_TYTEST)
 #include <assert.h>
+#include "tytest_common.h"
 #endif
 
 /* {{{ Selection */
@@ -2379,6 +2380,25 @@ termio_scroll(Evas_Object *obj, int direction,
    _termio_scroll_selection(sd, ty, direction, start_y, end_y);
 }
 
+/* A program redrawing the hovered link gives its cells a new id */
+static void
+_link_hover_follow(Termio *sd)
+{
+   const Termcell *cell;
+
+   if ((!sd->link.id) || (sd->mouse_move_job) || (sd->mouseover_delay))
+     return;
+   /* the menu takes the focus, and refreshing the hover unfocused drops it */
+   if (sd->ctxpopup)
+     return;
+   if ((sd->mouse.cx < 0) || (sd->mouse.cy < 0))
+     return;
+   cell = termpty_cell_get(sd->pty, sd->mouse.cy - sd->scroll, sd->mouse.cx);
+   if ((cell) && (cell->att.link_id == sd->link.id))
+     return;
+   termio_smart_cb_mouse_move_job(sd);
+}
+
 void
 termio_internal_render(Termio *sd,
                        Evas_Coord ox, Evas_Coord oy,
@@ -2400,6 +2420,7 @@ termio_internal_render(Termio *sd,
 
    inv = sd->pty->termstate.reverse;
    termpty_backscroll_adjust(sd->pty, &sd->scroll);
+   _link_hover_follow(sd);
 
    /* Make selection bottom to top */
    sel_start_x = sd->pty->selection.start.x;
@@ -3025,6 +3046,69 @@ tytest_cursor_blink_left(void)
    assert(termio_cursor_blink_left(10, 9.5) == 0.5);
    assert(termio_cursor_blink_left(10, 10.0) == 0.0);
    assert(termio_cursor_blink_left(10, 25.0) == 0.0);
+   return 0;
+}
+
+static void
+_link_feed(const char *str)
+{
+   tytest_common_feed(str, strlen(str));
+}
+
+/* A hovered link redrawn in place, as a program refreshing its screen does,
+ * must move the hover to the new link instead of keeping a stale id. */
+int
+tytest_link_hover_follow(void)
+{
+   Termpty *ty = tytest_termpty_get();
+   const char *link = "\033[H\033]8;;https://example.com\033\\example"
+                      "\033]8;;\033\\";
+   Termio *sd;
+   Termcell *cell;
+   int preedit_x = 0, preedit_y = 0;
+
+   eina_init();
+   ecore_init();
+   tytest_common_init();
+   tytest_termio_resize(ty->w, ty->h);
+   sd = termio_get_from_obj(ty->obj);
+
+   _link_feed("\033[2J");
+   _link_feed(link);
+   cell = termpty_cell_get(ty, 0, 2);
+   assert(cell);
+   assert(cell->att.link_id != 0);
+   sd->mouse.cx = 2;
+   sd->mouse.cy = 0;
+   sd->link.id = cell->att.link_id;
+   tytest_mouse_move_jobs_take();
+
+   termio_internal_render(sd, 0, 0, &preedit_x, &preedit_y);
+   assert(tytest_mouse_move_jobs_take() == 0);
+
+   _link_feed(link);
+   assert(cell->att.link_id != sd->link.id);
+   termio_internal_render(sd, 0, 0, &preedit_x, &preedit_y);
+   assert(tytest_mouse_move_jobs_take() == 1);
+
+   /* not while the link's menu is open: the hover must outlive it */
+   sd->link.id = cell->att.link_id;
+   _link_feed(link);
+   sd->ctxpopup = (Evas_Object *)sd;
+   termio_internal_render(sd, 0, 0, &preedit_x, &preedit_y);
+   assert(tytest_mouse_move_jobs_take() == 0);
+   sd->ctxpopup = NULL;
+   termio_internal_render(sd, 0, 0, &preedit_x, &preedit_y);
+   assert(tytest_mouse_move_jobs_take() == 1);
+
+   /* the link replaced by plain text: the hover must go too */
+   sd->link.id = cell->att.link_id;
+   _link_feed("\033[Hexample");
+   termio_internal_render(sd, 0, 0, &preedit_x, &preedit_y);
+   assert(tytest_mouse_move_jobs_take() == 1);
+
+   sd->link.id = 0;
+   tytest_common_shutdown();
    return 0;
 }
 #endif
