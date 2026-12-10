@@ -3,6 +3,7 @@
 #include "termio.h"
 #include "termpty.h"
 #include "termptydbl.h"
+#include "termptyesc.h"
 #include "termptyops.h"
 #include "termptygfx.h"
 #include "backlog.h"
@@ -863,6 +864,8 @@ termpty_reset_state(Termpty *ty)
    ty->cursor_state.cy = 0;
    termpty_clear_backlog(ty);
    termpty_progress_reset(ty);
+   /* RIS restarts the XTSAVE/XTRESTORE cache at the defaults; DECSTR does not */
+   termpty_xtsave_reset(ty);
 }
 
 void

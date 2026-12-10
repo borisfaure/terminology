@@ -958,6 +958,150 @@ _dec_private_mode_status(const Termpty *ty, int mode)
      }
 }
 
+/* XTSAVE / XTRESTORE cache, one level (CSI ? Pm s / CSI ? Pm r) */
+
+/* one bit per entry of saved_modes; must match _dec_private_mode_status()
+ * answering SET/RESET, minus the slotted modes in _xtsave_mode() below */
+static const int _xtsave_modes[] =
+{
+   1, 5, 6, 7, 8, 20, 25, 67, 69,
+   1004, 1007, 1035,
+   2004, 2026, 2031, 2048,
+   7727, 7728,
+};
+
+_Static_assert(EINA_C_ARRAY_LENGTH(_xtsave_modes) <= 64,
+               "saved_modes is a uint64_t bitmask");
+
+/* DECSET parameter whose set value is this mouse tracking mode */
+static int
+_mouse_mode_arg(unsigned int mouse_mode)
+{
+   switch (mouse_mode)
+     {
+      case MOUSE_X10: return 9;
+      case MOUSE_NORMAL: return 1000;
+      case MOUSE_NORMAL_BTN_MOVE: return 1002;
+      case MOUSE_NORMAL_ALL_MOVE: return 1003;
+      default: return 1000;
+     }
+}
+
+static int
+_mouse_ext_arg(unsigned int mouse_ext)
+{
+   switch (mouse_ext)
+     {
+      case MOUSE_EXT_UTF8: return 1005;
+      case MOUSE_EXT_SGR: return 1006;
+      case MOUSE_EXT_URXVT: return 1015;
+      default: return 1005;
+     }
+}
+
+/* save or restore one parameter; restore goes through the DECSET/DECRST
+ * setter, and only when the saved value differs from the current one */
+static void
+_xtsave_mode(Termpty *ty, int arg, Eina_Bool save)
+{
+   size_t i;
+
+   switch (arg)
+     {
+      case 9: case 1000: case 1002: case 1003:
+         /* one slot for the whole tracking mode: DECRST 1000 clears any */
+         if (save)
+           ty->saved_mouse_mode = ty->mouse_mode;
+         else if (ty->saved_mouse_mode != ty->mouse_mode)
+           _dec_private_mode_set(ty, _mouse_mode_arg(ty->saved_mouse_mode),
+                                 ty->saved_mouse_mode != MOUSE_OFF);
+         return;
+      case 1005: case 1006: case 1015:
+         if (save)
+           ty->saved_mouse_ext = ty->mouse_ext;
+         else if (ty->saved_mouse_ext != ty->mouse_ext)
+           _dec_private_mode_set(ty, _mouse_ext_arg(ty->saved_mouse_ext),
+                                 ty->saved_mouse_ext != MOUSE_EXT_NONE);
+         return;
+      case 47: case 1047: case 1049:
+         /* one slot for the alternate screen; restore switches the buffer
+          * only, without the clear and cursor save of DECSET 1049 */
+         if (save)
+           ty->saved_altbuf = ty->altbuf;
+         else if (ty->saved_altbuf != ty->altbuf)
+           _switch_to_alternative_screen(ty, ty->saved_altbuf);
+         return;
+      case 1048:
+         /* not a state: save and restore the cursor, as SCOSC/SCORC */
+         termpty_cursor_copy(ty, save);
+         return;
+      default:
+         break;
+     }
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(_xtsave_modes); i++)
+     {
+        if (_xtsave_modes[i] != arg)
+          continue;
+        if (save)
+          {
+             if (_dec_private_mode_status(ty, arg) == DECRPM_SET)
+               ty->saved_modes |=  (uint64_t)1 << i;
+             else
+               ty->saved_modes &= ~((uint64_t)1 << i);
+          }
+        else
+          {
+             Eina_Bool saved = (ty->saved_modes & ((uint64_t)1 << i)) != 0;
+             Eina_Bool cur = _dec_private_mode_status(ty, arg) == DECRPM_SET;
+
+             if (saved != cur)
+               _dec_private_mode_set(ty, arg, saved);
+          }
+        return;
+     }
+   /* only a mode DECRQM does not recognize is an error; a handled mode with
+    * a fixed value (permanently set/reset) simply has nothing to save */
+   if (_dec_private_mode_status(ty, arg) == DECRPM_NOT_RECOGNIZED)
+     {
+        WRN("XTSAVE/XTRESTORE: unhandled mode %i", arg);
+        ty->decoding_error = EINA_TRUE;
+     }
+}
+
+static void
+_handle_esc_csi_xtsave(Termpty *ty, Eina_Unicode **ptr,
+                       const Eina_Unicode * const end, Eina_Bool save)
+{
+   Eina_Unicode *b = *ptr;
+   int arg;
+
+   b++; /* skip the '?' */
+   while (b && b <= end)
+     {
+        arg = _csi_arg_get(ty, &b);
+        if (arg == -ESC_ARG_ERROR)
+          return;
+        if (arg == -ESC_ARG_NO_VALUE)
+          continue;
+        _xtsave_mode(ty, arg, save);
+     }
+}
+
+/* RIS and init restart the cache at a snapshot of the mode defaults */
+void
+termpty_xtsave_reset(Termpty *ty)
+{
+   size_t i;
+
+   ty->saved_modes = 0;
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(_xtsave_modes); i++)
+     if (_dec_private_mode_status(ty, _xtsave_modes[i]) == DECRPM_SET)
+       ty->saved_modes |= (uint64_t)1 << i;
+   ty->saved_mouse_mode = ty->mouse_mode;
+   ty->saved_mouse_ext = ty->mouse_ext;
+   ty->saved_altbuf = ty->altbuf;
+}
+
 static enum decrpm_status
 _ansi_mode_status(const Termpty *ty, int mode)
 {
@@ -4120,21 +4264,15 @@ _handle_esc_csi(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
         if (*(cc-1) == '$')
           _handle_esc_csi_deccara(ty, &b, be-1);
         else if (*b == '?')
-          {
-            /* the '?' makes this XTRESTORE (CSI ? Pm r), not DECSTBM */
-            DBG("TODO: XTRESTORE (CSI ? Pm r)");
-            ty->decoding_error = EINA_TRUE;
-          }
+          /* the '?' makes this XTRESTORE (CSI ? Pm r), not DECSTBM */
+          _handle_esc_csi_xtsave(ty, &b, be, EINA_FALSE);
         else
           _handle_esc_csi_decstbm(ty, &b);
         break;
       case 's':
         if (*b == '?')
-          {
-            /* the '?' makes this XTSAVE (CSI ? Pm s), not SCOSC/DECSLRM */
-            DBG("TODO: XTSAVE (CSI ? Pm s)");
-            ty->decoding_error = EINA_TRUE;
-          }
+          /* the '?' makes this XTSAVE (CSI ? Pm s), not SCOSC/DECSLRM */
+          _handle_esc_csi_xtsave(ty, &b, be, EINA_TRUE);
         else if (ty->termstate.lr_margins)
           {
             _handle_esc_csi_decslrm(ty, &b);
@@ -6929,10 +7067,20 @@ tytest_decoding_errors(void)
       { "\x1b[?2048h", 0 },
       { "\x1b[?2048l", 0 },
       /* CSI ? Pm s / r are XTSAVE/XTRESTORE, not SCOSC/DECSTBM/DECSLRM */
-      { "\x1b[?1049s", 1 },
-      { "\x1b[?1049r", 1 },
+      { "\x1b[?1049s", 0 },
+      { "\x1b[?1049r", 0 },
       { "\x1b[s", 0 },
       { "\x1b[5;10r", 0 },
+      { "\x1b[?2004s", 0 },
+      { "\x1b[?2004r", 0 },
+      { "\x1b[?s", 0 },
+      { "\x1b[?r", 0 },
+      /* unrecognized modes flag and do not stop the list; fixed-value
+       * modes (2027) are handled, so they do not */
+      { "\x1b[?9999s", 1 },
+      { "\x1b[?9999r", 1 },
+      { "\x1b[?2027s", 0 },
+      { "\x1b[?2004;9999s", 1 },
       { "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\"
         "\x1b]8;;\x1b\\", 0 },
    };
@@ -6952,6 +7100,65 @@ tytest_decoding_errors(void)
         assert(whole == cases[i].errors);
         assert(split == cases[i].errors);
      }
+   tytest_common_shutdown();
+   ecore_shutdown();
+   return 0;
+}
+
+/* _xtsave_modes[] must match the modes _dec_private_mode_status() can
+ * answer SET/RESET for, apart from the slotted ones */
+static void
+_xtsave_modes_check(const Termpty *ty)
+{
+   /* modes _xtsave_mode() handles itself; 3 and 40 only join the list in
+    * the SUPPORT_80_132_COLUMNS build, where they answer SET/RESET too */
+   static const int exempt[] = { 9, 1000, 1002, 1003, 1005, 1006, 1015,
+                                 47, 1047, 1048, 1049
+#if defined(SUPPORT_80_132_COLUMNS)
+                                 , 3, 40
+#endif
+   };
+   int arg;
+   size_t i;
+
+   for (arg = 0; arg < 8192; arg++)
+     {
+        enum decrpm_status st = _dec_private_mode_status(ty, arg);
+        Eina_Bool savable = (st == DECRPM_SET) || (st == DECRPM_RESET);
+        Eina_Bool is_exempt = EINA_FALSE;
+        Eina_Bool in_table = EINA_FALSE;
+
+        for (i = 0; i < EINA_C_ARRAY_LENGTH(exempt); i++)
+          if (exempt[i] == arg)
+            is_exempt = EINA_TRUE;
+        for (i = 0; i < EINA_C_ARRAY_LENGTH(_xtsave_modes); i++)
+          if (_xtsave_modes[i] == arg)
+            in_table = EINA_TRUE;
+        if (!is_exempt && (savable != in_table))
+          ERR("mode %i: DECRPM %d, in _xtsave_modes %d", arg, (int)st,
+              (int)in_table);
+        assert(is_exempt || (savable == in_table));
+     }
+}
+
+int
+tytest_xtsave_modes(void)
+{
+   static const char * const flips[] = {
+      "\x1b[?1;7;25;2004;7727h",
+      "\x1b[?5;20;69;2031;7728l",
+      "\x1b[?9;1006;1049h",
+   };
+   size_t i;
+
+   ecore_init();
+   tytest_common_init();
+   tytest_common_reset();
+   _xtsave_modes_check(tytest_termpty_get());
+   /* the agreement must hold whatever state the modes are in */
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(flips); i++)
+     tytest_common_feed(flips[i], strlen(flips[i]));
+   _xtsave_modes_check(tytest_termpty_get());
    tytest_common_shutdown();
    ecore_shutdown();
    return 0;

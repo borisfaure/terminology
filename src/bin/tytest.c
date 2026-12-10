@@ -158,6 +158,7 @@ static struct {
        { "truecolor_cache_generation", tytest_truecolor_cache_generation},
        { "reset", tytest_reset},
        { "decoding_errors", tytest_decoding_errors},
+       { "xtsave_modes", tytest_xtsave_modes},
        { "fuzz_header", tytest_fuzz_header},
        { "fuzz_resize_max", tytest_fuzz_resize_max},
 #if defined(HAVE_TYMUX)

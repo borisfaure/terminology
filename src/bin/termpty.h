@@ -326,11 +326,16 @@ struct tag_Termpty
    unsigned int focus_reporting : 1;
    unsigned int color_scheme_reporting : 1;
    unsigned int in_band_resize : 1; /* DECSET 2048 */
+   /* XTSAVE/XTRESTORE cache, one level; not mode state, so not in Term_State */
+   unsigned int saved_mouse_mode : 3;
+   unsigned int saved_mouse_ext  : 2;
+   unsigned int saved_altbuf     : 1;
    unsigned int osc_skip : 1; /* discarding an OSC too long for the buffer */
    unsigned int osc_skip_esc : 1; /* and the last codepoint was ESC */
    unsigned int dcs_skip : 1; /* discarding a DCS too long for the buffer */
    unsigned int apc_skip : 1; /* inside an APC split across reads */
    unsigned int ty_escape_skip : 1; /* discarding a too long ESC } */
+   uint64_t saved_modes; /* one bit per entry of _xtsave_modes[] */
    /* how far the scan of the incomplete sequence at the head of buf went */
    unsigned int seq_scanned;
    /* sequences that set decoding_error; a diagnostic, kept across resets */
