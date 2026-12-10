@@ -4112,11 +4112,23 @@ _handle_esc_csi(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
       case 'r':
         if (*(cc-1) == '$')
           _handle_esc_csi_deccara(ty, &b, be-1);
+        else if (*b == '?')
+          {
+            /* the '?' makes this XTRESTORE (CSI ? Pm r), not DECSTBM */
+            DBG("TODO: XTRESTORE (CSI ? Pm r)");
+            ty->decoding_error = EINA_TRUE;
+          }
         else
           _handle_esc_csi_decstbm(ty, &b);
         break;
       case 's':
-        if (ty->termstate.lr_margins)
+        if (*b == '?')
+          {
+            /* the '?' makes this XTSAVE (CSI ? Pm s), not SCOSC/DECSLRM */
+            DBG("TODO: XTSAVE (CSI ? Pm s)");
+            ty->decoding_error = EINA_TRUE;
+          }
+        else if (ty->termstate.lr_margins)
           {
             _handle_esc_csi_decslrm(ty, &b);
           }
@@ -6909,6 +6921,11 @@ tytest_decoding_errors(void)
       { "\x1b[?1016l", 0 },
       { "\x1b[?2048h", 0 },
       { "\x1b[?2048l", 0 },
+      /* CSI ? Pm s / r are XTSAVE/XTRESTORE, not SCOSC/DECSTBM/DECSLRM */
+      { "\x1b[?1049s", 1 },
+      { "\x1b[?1049r", 1 },
+      { "\x1b[s", 0 },
+      { "\x1b[5;10r", 0 },
       { "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\"
         "\x1b]8;;\x1b\\", 0 },
    };
