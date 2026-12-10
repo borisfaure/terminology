@@ -1028,10 +1028,14 @@ termio_link_get(const Evas_Object *obj,
    link = sd->link.string;
    if (sd->link.id)
      {
-        Term_Link *hl = term_link_get(sd->pty, sd->link.id);
-        if (!hl || !hl->url)
-          return NULL;
-        link = hl->url;
+        /* a click stores the URL it hit, see _cb_link_down() */
+        if (!link)
+          {
+             Term_Link *hl = term_link_get(sd->pty, sd->link.id);
+             if (!hl || !hl->url)
+               return NULL;
+             link = hl->url;
+          }
         if (from_escape_code)
           *from_escape_code = EINA_TRUE;
      }
@@ -1493,11 +1497,9 @@ _cb_ctxp_link_content_copy(void *data,
 
    if (sd->link.id)
      {
-        Term_Link *hl = term_link_get(sd->pty, sd->link.id);
-
-        if (!hl || !hl->url)
-          return;
-        _termio_set_selection_text(sd, ELM_SEL_TYPE_CLIPBOARD, hl->url);
+        EINA_SAFETY_ON_NULL_RETURN(sd->link.string);
+        _termio_set_selection_text(sd, ELM_SEL_TYPE_CLIPBOARD,
+                                   sd->link.string);
      }
    else
      {
@@ -1703,12 +1705,20 @@ _cb_link_down(void *data,
    Term_Link *hl = NULL;
 
 
-   if (!sd->link.string && sd->link.id)
+   if (sd->link.id)
      {
-        hl = term_link_get(sd->pty, sd->link.id);
+        Termcell *cell;
+        int cx, cy;
+
+        /* redrawing a link gives it a new id: the hovered one may be stale */
+        termio_cursor_to_xy(sd, ev->canvas.x, ev->canvas.y, &cx, &cy);
+        cell = termpty_cell_get(sd->pty, cy - sd->scroll, cx);
+        if (!cell)
+          return;
+        hl = term_link_get(sd->pty, cell->att.link_id);
         if (!hl || !hl->url)
           return;
-        sd->link.string = eina_stringshare_add(hl->url);
+        eina_stringshare_replace(&sd->link.string, hl->url);
      }
 
    if (ev->button == 1)
