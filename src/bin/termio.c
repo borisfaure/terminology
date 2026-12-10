@@ -1272,6 +1272,9 @@ _cb_ctxp_del(void *data,
    /* Force refocus */
    term_unfocus(sd->term);
    term_focus(sd->term);
+   /* unfocusing dropped the hover of the link the pointer still rests on */
+   if (!sd->mouse_move_job)
+     termio_smart_cb_mouse_move_job(sd);
 }
 
 static void
