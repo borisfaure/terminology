@@ -21,6 +21,7 @@ int tytest_truecolor_render(void);
 int tytest_block_render_idle(void);
 int tytest_cursor_focus_signals(void);
 int tytest_cursor_blink_left(void);
+int tytest_link_hover_follow(void);
 int tytest_block_row_shifts(void);
 int tytest_block_region_scrolls(void);
 int tytest_sb_add(void);
