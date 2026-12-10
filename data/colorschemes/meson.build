@@ -9,6 +9,7 @@ colorschemes = [
   'Fir Dark',
   'Material',
   'Mild',
+  'Midnight',
   'Mustang',
   'Nord',
   'Ocean Dark',
