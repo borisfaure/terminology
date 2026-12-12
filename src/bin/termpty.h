@@ -205,7 +205,7 @@ struct tag_Termpty
          void (*func) (void *data);
          void *data;
       } change, set_title, set_icon, cancel_sel, exited, bell, command,
-        progress, program_status;
+        progress, program_status, set_pointer;
    } cb;
    struct {
       Ecore_Timer *watchdog;
@@ -226,6 +226,8 @@ struct tag_Termpty
       const char *user_title;
       /* working directory reported by the shell through OSC 7 */
       const char *cwd;
+      /* pointer shape set through OSC 22, NULL for the default */
+      const char *pointer;
    } prop;
    const char *cur_cmd;
    Termcell *screen, *screen2;

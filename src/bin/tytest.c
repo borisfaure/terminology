@@ -158,6 +158,7 @@ static struct {
        { "truecolor_cache_generation", tytest_truecolor_cache_generation},
        { "reset", tytest_reset},
        { "decoding_errors", tytest_decoding_errors},
+       { "osc22_pointer", tytest_osc22_pointer},
        { "xtsave_modes", tytest_xtsave_modes},
        { "fuzz_header", tytest_fuzz_header},
        { "fuzz_resize_max", tytest_fuzz_resize_max},
@@ -1060,6 +1061,7 @@ _tytest_dump(Termpty *ty)
    printf("title=%s\n", ty->prop.title ? ty->prop.title : "(NULL)");
    printf("icon=%s\n", ty->prop.icon ? ty->prop.icon : "(NULL)");
    printf("cwd=%s\n", ty->prop.cwd ? ty->prop.cwd : "(NULL)");
+   printf("pointer=%s\n", ty->prop.pointer ? ty->prop.pointer : "(NULL)");
    printf("progress state=%d value=%d\n",
           (int)ty->progress.state, (int)ty->progress.value);
    printf("decoding_errors=%u\n", ty->decoding_errors);

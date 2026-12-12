@@ -852,12 +852,24 @@ termpty_soft_reset_state(Termpty *ty)
 }
 
 void
+termpty_pointer_shape_reset(Termpty *ty)
+{
+   if (!ty->prop.pointer)
+     return;
+   eina_stringshare_replace(&ty->prop.pointer, NULL);
+   if (ty->cb.set_pointer.func)
+     ty->cb.set_pointer.func(ty->cb.set_pointer.data);
+}
+
+void
 termpty_reset_state(Termpty *ty)
 {
    termpty_soft_reset_state(ty);
    /* RIS restores the built-in default: alternate scroll on, as it has
     * always been. DECSTR (soft reset) leaves the application's setting. */
    ty->termstate.alternate_scroll = 1;
+   /* RIS drops the pointer shape a program may have set; DECSTR does not */
+   termpty_pointer_shape_reset(ty);
    ty->color_scheme_reporting = 0;
    ty->in_band_resize = 0;
    ty->cursor_state.cx = 0;

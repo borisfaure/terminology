@@ -365,6 +365,10 @@ _switch_to_alternative_screen(Termpty *ty, int mode)
    /* An alt-buffer switch invalidates the sync window; the app will re-bracket. */
    if (ty->sync_output.active)
      _sync_output_end(ty);
+   /* a full-screen program that exits without resetting its pointer shape
+    * must not leave it behind */
+   if (ty->altbuf && !mode)
+     termpty_pointer_shape_reset(ty);
    // swap screen content now
    if (mode != ty->altbuf)
      termpty_screen_swap(ty);
@@ -5958,6 +5962,30 @@ _handle_esc_osc(Termpty *ty, const Eina_Unicode *c, const Eina_Unicode *ce)
                                       "CURSOR", 12,
                                       termio_reset_cursor_color, bel);
         break;
+      case 22:
+        /* pointer shape (ctlseqs OSC 22): set and reset only. Kitty's
+         * stack (> / <) and query (?) are not supported. */
+        DBG("pointer shape");
+        if (!p)
+          goto err;
+        if (!*p)
+          {
+             /* an empty payload resets to the default pointer */
+             termpty_pointer_shape_reset(ty);
+             break;
+          }
+        if ((*p == '>') || (*p == '<') || (*p == '?'))
+          {
+             WRN("OSC 22 pointer stack/query not supported");
+             ty->decoding_error = EINA_TRUE;
+             break;
+          }
+        s = eina_unicode_unicode_to_utf8(p, &len);
+        eina_stringshare_replace(&ty->prop.pointer, s);
+        free(s);
+        if (ty->cb.set_pointer.func)
+          ty->cb.set_pointer.func(ty->cb.set_pointer.data);
+        break;
       case 50:
         DBG("xterm font support");
         if (!p || !*p)
@@ -7061,6 +7089,13 @@ tytest_decoding_errors(void)
       { "\x1b]2;\x1b\\", 0 },
       { "\x1b]0\x07", 0 },
       { "\x1b]8;;\x1b\\", 0 },
+      /* OSC 22 set and reset are honoured; kitty's stack and query are not */
+      { "\x1b]22;pointer\x07", 0 },
+      { "\x1b]22;\x1b\\", 0 },
+      { "\x1b]22;nosuchname\x1b\\", 0 },
+      { "\x1b]22;?pointer\x1b\\", 1 },
+      { "\x1b]22;>pointer\x1b\\", 1 },
+      { "\x1b]22;<\x1b\\", 1 },
       { "\x1b[0;10m", 0 },
       { "\x1b[11m", 1 },
       { "\x1b[?1016l", 0 },
@@ -7099,6 +7134,75 @@ tytest_decoding_errors(void)
               i, whole, split, cases[i].errors);
         assert(whole == cases[i].errors);
         assert(split == cases[i].errors);
+     }
+   tytest_common_shutdown();
+   ecore_shutdown();
+   return 0;
+}
+
+/* Each step of tests/osc-22.sh, plus the resets: leaving the alternate
+ * screen and RIS drop the pointer shape, DECSTR keeps it. Run whole and
+ * one byte at a time, so a split sequence behaves the same. */
+int
+tytest_osc22_pointer(void)
+{
+   static const struct {
+      const char *seq;
+      const char *expected; /* NULL for the default pointer */
+   } steps[] = {
+      { "\x1b]22;pointer\x07", "pointer" },
+      { "\x1b]22;text\x1b\\", "text" },
+      { "\x1b]22;\x1b\\", NULL },
+      { "\x1b]22;nosuchname\x1b\\", "nosuchname" },
+      { "\x1b]22;pointer\x07", "pointer" },
+      { "\x1b[?1049h", "pointer" },
+      { "\x1b[?1049l", NULL },
+      { "\x1b]22;text\x07", "text" },
+      { "\x1b[?1049h", "text" },
+      { "\x1b" "c", NULL }, /* RIS; \x1bc would be one 0x1bc codepoint */
+      { "\x1b]22;wait\x07", "wait" },
+      { "\x1b[!p", "wait" },
+      { "\x1b]22;>pointer\x1b\\", "wait" },
+      { "\x1b]22;?pointer\x1b\\", "wait" },
+   };
+   static const int chunks[] = { 4096, 1 };
+   size_t i, c;
+
+   ecore_init();
+   tytest_common_init();
+   for (c = 0; c < EINA_C_ARRAY_LENGTH(chunks); c++)
+     {
+        int chunk = chunks[c];
+        Termpty *ty;
+
+        tytest_common_reset();
+        ty = tytest_termpty_get();
+        for (i = 0; i < EINA_C_ARRAY_LENGTH(steps); i++)
+          {
+             int len = strlen(steps[i].seq);
+             int j;
+
+             for (j = 0; j < len; j += chunk)
+               tytest_common_feed(steps[i].seq + j, MIN(chunk, len - j));
+             if (steps[i].expected)
+               {
+                  if (!ty->prop.pointer ||
+                      strcmp(ty->prop.pointer, steps[i].expected))
+                    ERR("step %zu chunk %d: pointer is %s, expected %s",
+                        i, chunk,
+                        ty->prop.pointer ? ty->prop.pointer : "(NULL)",
+                        steps[i].expected);
+                  assert(ty->prop.pointer &&
+                         !strcmp(ty->prop.pointer, steps[i].expected));
+               }
+             else
+               {
+                  if (ty->prop.pointer)
+                    ERR("step %zu chunk %d: pointer is %s, expected (NULL)",
+                        i, chunk, ty->prop.pointer);
+                  assert(ty->prop.pointer == NULL);
+               }
+          }
      }
    tytest_common_shutdown();
    ecore_shutdown();

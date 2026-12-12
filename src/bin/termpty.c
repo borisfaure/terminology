@@ -964,6 +964,7 @@ termpty_free(Termpty *ty)
    eina_stringshare_del(ty->prop.user_title);
    eina_stringshare_del(ty->prop.icon);
    eina_stringshare_del(ty->prop.cwd);
+   eina_stringshare_del(ty->prop.pointer);
    termpty_backlog_free(ty);
    free(ty->screen);
    free(ty->screen2);

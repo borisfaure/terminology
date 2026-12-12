@@ -35,6 +35,10 @@ void termpty_clear_all(Termpty *ty);
 void termpty_reset_att(Termatt *att);
 void termpty_reset_state(Termpty *ty);
 void termpty_soft_reset_state(Termpty *ty);
+/* Forget the OSC 22 pointer shape (back to the default) and fire
+ * cb.set_pointer. RIS and leaving the alternate screen do this; DECSTR
+ * does not. */
+void termpty_pointer_shape_reset(Termpty *ty);
 
 /* kitty keyboard protocol: the flags implemented so far */
 #define TERMPTY_KITTY_KBD_SUPPORTED \
