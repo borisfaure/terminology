@@ -4129,6 +4129,98 @@ _smart_pty_icon(void *data)
 //   elm_win_icon_name_set(sd->win, sd->pty->prop.icon);
 }
 
+/* OSC 22 payload (a CSS cursor name) to an Elementary cursor. "default"
+ * and unknown names fall back to the window's default cursor (NULL). */
+static const struct {
+   const char *css;
+   const char *elm;
+} _pointer_shape_css[] = {
+   { "text", ELM_CURSOR_XTERM },
+   { "vertical-text", ELM_CURSOR_XTERM },
+   { "pointer", ELM_CURSOR_HAND2 },
+   { "crosshair", ELM_CURSOR_CROSSHAIR },
+   { "cell", ELM_CURSOR_CROSSHAIR },
+   { "wait", ELM_CURSOR_WATCH },
+   { "progress", ELM_CURSOR_WATCH },
+   { "move", ELM_CURSOR_FLEUR },
+   { "all-scroll", ELM_CURSOR_FLEUR },
+   { "help", ELM_CURSOR_QUESTION_ARROW },
+   { "ew-resize", ELM_CURSOR_SB_H_DOUBLE_ARROW },
+   { "col-resize", ELM_CURSOR_SB_H_DOUBLE_ARROW },
+   { "e-resize", ELM_CURSOR_SB_H_DOUBLE_ARROW },
+   { "w-resize", ELM_CURSOR_SB_H_DOUBLE_ARROW },
+   { "ns-resize", ELM_CURSOR_SB_V_DOUBLE_ARROW },
+   { "row-resize", ELM_CURSOR_SB_V_DOUBLE_ARROW },
+   { "n-resize", ELM_CURSOR_SB_V_DOUBLE_ARROW },
+   { "s-resize", ELM_CURSOR_SB_V_DOUBLE_ARROW },
+   { "not-allowed", ELM_CURSOR_CIRCLE },
+   { "no-drop", ELM_CURSOR_CIRCLE },
+};
+
+/* ctlseqs' "standard names" are the X11 cursor font names; Elementary
+ * takes the same strings, so pass them through when they name one. */
+static const char * const _pointer_shape_x11[] = {
+   ELM_CURSOR_X, ELM_CURSOR_ARROW, ELM_CURSOR_BASED_ARROW_DOWN,
+   ELM_CURSOR_BASED_ARROW_UP, ELM_CURSOR_BOAT, ELM_CURSOR_BOGOSITY,
+   ELM_CURSOR_BOTTOM_LEFT_CORNER, ELM_CURSOR_BOTTOM_RIGHT_CORNER,
+   ELM_CURSOR_BOTTOM_SIDE, ELM_CURSOR_BOTTOM_TEE, ELM_CURSOR_BOX_SPIRAL,
+   ELM_CURSOR_CENTER_PTR, ELM_CURSOR_CIRCLE, ELM_CURSOR_CLOCK,
+   ELM_CURSOR_COFFEE_MUG, ELM_CURSOR_CROSS, ELM_CURSOR_CROSS_REVERSE,
+   ELM_CURSOR_CROSSHAIR, ELM_CURSOR_DIAMOND_CROSS, ELM_CURSOR_DOT,
+   ELM_CURSOR_DOT_BOX_MASK, ELM_CURSOR_DOUBLE_ARROW, ELM_CURSOR_DRAFT_LARGE,
+   ELM_CURSOR_DRAFT_SMALL, ELM_CURSOR_DRAPED_BOX, ELM_CURSOR_EXCHANGE,
+   ELM_CURSOR_FLEUR, ELM_CURSOR_GOBBLER, ELM_CURSOR_GUMBY, ELM_CURSOR_HAND1,
+   ELM_CURSOR_HAND2, ELM_CURSOR_HEART, ELM_CURSOR_ICON, ELM_CURSOR_IRON_CROSS,
+   ELM_CURSOR_LEFT_PTR, ELM_CURSOR_LEFT_SIDE, ELM_CURSOR_LEFT_TEE,
+   ELM_CURSOR_LEFTBUTTON, ELM_CURSOR_LL_ANGLE, ELM_CURSOR_LR_ANGLE,
+   ELM_CURSOR_MAN, ELM_CURSOR_MIDDLEBUTTON, ELM_CURSOR_MOUSE,
+   ELM_CURSOR_PENCIL, ELM_CURSOR_PIRATE, ELM_CURSOR_PLUS,
+   ELM_CURSOR_QUESTION_ARROW, ELM_CURSOR_RIGHT_PTR, ELM_CURSOR_RIGHT_SIDE,
+   ELM_CURSOR_RIGHT_TEE, ELM_CURSOR_RIGHTBUTTON, ELM_CURSOR_RTL_LOGO,
+   ELM_CURSOR_SAILBOAT, ELM_CURSOR_SB_DOWN_ARROW, ELM_CURSOR_SB_H_DOUBLE_ARROW,
+   ELM_CURSOR_SB_LEFT_ARROW, ELM_CURSOR_SB_RIGHT_ARROW, ELM_CURSOR_SB_UP_ARROW,
+   ELM_CURSOR_SB_V_DOUBLE_ARROW, ELM_CURSOR_SHUTTLE, ELM_CURSOR_SIZING,
+   ELM_CURSOR_SPIDER, ELM_CURSOR_SPRAYCAN, ELM_CURSOR_STAR, ELM_CURSOR_TARGET,
+   ELM_CURSOR_TCROSS, ELM_CURSOR_TOP_LEFT_ARROW, ELM_CURSOR_TOP_LEFT_CORNER,
+   ELM_CURSOR_TOP_RIGHT_CORNER, ELM_CURSOR_TOP_SIDE, ELM_CURSOR_TOP_TEE,
+   ELM_CURSOR_TREK, ELM_CURSOR_UL_ANGLE, ELM_CURSOR_UMBRELLA,
+   ELM_CURSOR_UR_ANGLE, ELM_CURSOR_WATCH, ELM_CURSOR_XTERM,
+};
+
+static const char *
+_pointer_shape_elm_cursor(const char *name)
+{
+   size_t i;
+
+   if (!name)
+     return NULL;
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(_pointer_shape_css); i++)
+     if (!strcmp(name, _pointer_shape_css[i].css))
+       return _pointer_shape_css[i].elm;
+   for (i = 0; i < EINA_C_ARRAY_LENGTH(_pointer_shape_x11); i++)
+     if (!strcmp(name, _pointer_shape_x11[i]))
+       return _pointer_shape_x11[i];
+   return NULL;
+}
+
+static void
+_smart_pty_pointer(void *data)
+{
+   Evas_Object *obj = data;
+   Termio *sd = evas_object_smart_data_get(obj);
+   const char *cursor;
+
+   EINA_SAFETY_ON_NULL_RETURN(sd);
+   if (!sd->pty || !sd->event) return;
+   /* the cursor is set on the event catcher under the grid; link hover
+    * objects above it keep their own hand cursor */
+   cursor = _pointer_shape_elm_cursor(sd->pty->prop.pointer);
+   if (cursor)
+     elm_object_cursor_set(sd->event, cursor);
+   else
+     elm_object_cursor_unset(sd->event);
+}
+
 static void
 _smart_pty_cancel_sel(void *data)
 {
@@ -4358,6 +4450,8 @@ _termio_tymux_switch_job(void *data)
    sd->pty->cb.set_title.data = obj;
    sd->pty->cb.set_icon.func = _smart_pty_icon;
    sd->pty->cb.set_icon.data = obj;
+   sd->pty->cb.set_pointer.func = _smart_pty_pointer;
+   sd->pty->cb.set_pointer.data = obj;
    sd->pty->cb.cancel_sel.func = _smart_pty_cancel_sel;
    sd->pty->cb.cancel_sel.data = obj;
    sd->pty->cb.exited.func = _smart_pty_exited;
@@ -4997,6 +5091,8 @@ termio_add(Evas_Object *win, Config *config,
    sd->pty->cb.set_title.data = obj;
    sd->pty->cb.set_icon.func = _smart_pty_icon;
    sd->pty->cb.set_icon.data = obj;
+   sd->pty->cb.set_pointer.func = _smart_pty_pointer;
+   sd->pty->cb.set_pointer.data = obj;
    sd->pty->cb.cancel_sel.func = _smart_pty_cancel_sel;
    sd->pty->cb.cancel_sel.data = obj;
    sd->pty->cb.exited.func = _smart_pty_exited;
