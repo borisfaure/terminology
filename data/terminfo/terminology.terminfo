@@ -2,7 +2,7 @@
 #
 # Compile with "tic -x": most capabilities here are user-defined.
 
-terminology|EFL-based terminal emulator,
+xterm-terminology|EFL-based terminal emulator,
 	OTbs,
 	am,
 	bce,
