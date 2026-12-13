@@ -7,6 +7,7 @@ typedef int (*tytest_func)(void);
 /* list of tests */
 int tytest_dummy(void);
 int tytest_write_hook(void);
+int tytest_paste_write(void);
 int tytest_backlog_hook(void);
 int tytest_backlog_hook_wrap_replay(void);
 int tytest_backlog_hook_clear(void);

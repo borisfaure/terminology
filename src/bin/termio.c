@@ -1582,49 +1582,17 @@ _getsel_cb(void *data,
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(sd, EINA_FALSE);
 
+   /* the selection owner answered: the timeout fallback is moot */
+   if (sd->paste_sel_timeout_timer)
+     {
+        ecore_timer_del(sd->paste_sel_timeout_timer);
+        sd->paste_sel_timeout_timer = NULL;
+     }
+
    if (ev->format == ELM_SEL_FORMAT_TEXT)
      {
-        char *buf;
-
-        if (ev->len <= 0) return EINA_TRUE;
-
-        buf = calloc(2, ev->len); /* twice in case the paste is only \n */
-        if (buf)
-          {
-             const char *s = ev->data;
-             int i, j, pos = 0;
-
-             /* apparently we have to convert \n into \r in terminal land. */
-             for (i = 0; i < (int)ev->len && s[i];)
-               {
-                  Eina_Unicode g = 0;
-                  int prev_i = i;
-                  g = eina_unicode_utf8_next_get(s, &i);
-                  /* Skip escape codes as a security measure */
-                  if (! ((g == '\t') || (g == '\n') || (g >= ' ')))
-                    {
-                       continue;
-                    }
-                  if (g == '\n')
-                    buf[pos++] = '\r';
-                  else
-                      for (j = prev_i; j < i; j++)
-                          buf[pos++] = s[j];
-               }
-             if (pos)
-               {
-                  if (sd->pty->bracketed_paste)
-                    termpty_write(sd->pty, "\x1b[200~",
-                                  sizeof("\x1b[200~") - 1);
-
-                  termpty_write(sd->pty, buf, pos);
-
-                  if (sd->pty->bracketed_paste)
-                    termpty_write(sd->pty, "\x1b[201~",
-                                  sizeof("\x1b[201~") - 1);
-               }
-             free(buf);
-          }
+        if (ev->len > 0)
+          termpty_paste_write(sd->pty, ev->data, (int)ev->len);
      }
    else
      {
@@ -1648,15 +1616,48 @@ _getsel_cb(void *data,
 }
 
 
+/* A clipboard owner that never answers the selection request (a hung or
+ * dead client) must not swallow the paste silently: after a short wait,
+ * fall back to the primary selection, which the display server serves from
+ * the last selection directly. */
+#define PASTE_SEL_TIMEOUT 1.0
+
+static Eina_Bool
+_paste_sel_timeout_cb(void *data)
+{
+   Evas_Object *obj = data;
+   Termio *sd = evas_object_smart_data_get(obj);
+
+   EINA_SAFETY_ON_NULL_RETURN_VAL(sd, EINA_FALSE);
+   sd->paste_sel_timeout_timer = NULL;
+   if (sd->paste_sel_type != ELM_SEL_TYPE_CLIPBOARD)
+     return EINA_FALSE;
+   WRN(_("no answer from the clipboard owner, pasting the primary selection instead"));
+   termio_paste_selection(obj, ELM_SEL_TYPE_PRIMARY);
+   return EINA_FALSE;
+}
+
 void
 termio_paste_selection(Evas_Object *obj, Elm_Sel_Type type)
 {
    Termio *sd = evas_object_smart_data_get(obj);
    EINA_SAFETY_ON_NULL_RETURN(sd);
    if (!sd->win)
-       return;
+     {
+        WRN(_("cannot paste: no window"));
+        return;
+     }
+   if (sd->paste_sel_timeout_timer)
+     {
+        ecore_timer_del(sd->paste_sel_timeout_timer);
+        sd->paste_sel_timeout_timer = NULL;
+     }
+   sd->paste_sel_type = type;
    elm_cnp_selection_get(sd->win, type, ELM_SEL_FORMAT_TEXT,
                          _getsel_cb, obj);
+   if (type == ELM_SEL_TYPE_CLIPBOARD)
+     sd->paste_sel_timeout_timer =
+        ecore_timer_add(PASTE_SEL_TIMEOUT, _paste_sel_timeout_cb, obj);
 }
 
 static const char *
@@ -3960,6 +3961,7 @@ _smart_del(Evas_Object *obj)
    if (sd->anim) ecore_animator_del(sd->anim);
    if (sd->delayed_size_timer) ecore_timer_del(sd->delayed_size_timer);
    if (sd->link_do_timer) ecore_timer_del(sd->link_do_timer);
+   if (sd->paste_sel_timeout_timer) ecore_timer_del(sd->paste_sel_timeout_timer);
    if (sd->mouse_move_job) ecore_job_del(sd->mouse_move_job);
    if (sd->mouseover_delay) ecore_timer_del(sd->mouseover_delay);
    if (sd->progress_stale_timer) ecore_timer_del(sd->progress_stale_timer);

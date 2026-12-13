@@ -442,6 +442,9 @@ ssize_t         termpty_row_length(Termpty *ty, int y);
 #define TERMPTY_WRITE_STR(S_) \
    termpty_write(ty, S_, strlen(S_))
 void       termpty_write(Termpty *ty, const char *input, int len);
+/* Sanitize selection text for a paste into the pty and write it, wrapped in
+ * bracketed paste markers when the mode is on. Returns the payload length. */
+int        termpty_paste_write(Termpty *ty, const char *s, int len);
 /* Bytes queued for the pty that the child has not read yet. */
 static inline size_t
 termpty_write_buffer_len(const Termpty *ty)

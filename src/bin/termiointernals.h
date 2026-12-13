@@ -133,6 +133,8 @@ struct tag_Termio
    Ecore_Job *mouse_move_job;
    Ecore_Timer *mouseover_delay;
    Evas_Object *win, *theme, *glayer;
+   Ecore_Timer *paste_sel_timeout_timer;
+   Elm_Sel_Type paste_sel_type;
    Config *config;
    const char *sel_str;
    Eina_List *cur_chids;

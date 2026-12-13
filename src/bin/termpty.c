@@ -1453,6 +1453,52 @@ termpty_write(Termpty *ty, const char *input, int len)
      }
 }
 
+/* Sanitize text coming from a selection paste before writing it to the pty:
+ * control characters are dropped so that a pasted escape sequence cannot
+ * inject control functions, except tab and newline; newline becomes carriage
+ * return. The payload is wrapped in bracketed paste markers when the mode is
+ * on. Returns the number of payload bytes written (0 if nothing pasteable). */
+int
+termpty_paste_write(Termpty *ty, const char *s, int len)
+{
+   char *buf;
+   int i, j, pos = 0;
+
+   if (len <= 0)
+     return 0;
+   buf = calloc(2, len); /* twice in case the paste is only \n */
+   if (!buf)
+     return 0;
+
+   /* apparently we have to convert \n into \r in terminal land. */
+   for (i = 0; i < len && s[i];)
+     {
+        Eina_Unicode g = 0;
+        int prev_i = i;
+        g = eina_unicode_utf8_next_get(s, &i);
+        /* Skip escape codes as a security measure */
+        if (! ((g == '\t') || (g == '\n') || (g >= ' ')))
+          {
+             continue;
+          }
+        if (g == '\n')
+          buf[pos++] = '\r';
+        else
+          for (j = prev_i; j < i; j++)
+            buf[pos++] = s[j];
+     }
+   if (pos)
+     {
+        if (ty->bracketed_paste)
+          termpty_write(ty, "\x1b[200~", sizeof("\x1b[200~") - 1);
+        termpty_write(ty, buf, pos);
+        if (ty->bracketed_paste)
+          termpty_write(ty, "\x1b[201~", sizeof("\x1b[201~") - 1);
+     }
+   free(buf);
+   return pos;
+}
+
 struct screen_info
 {
    Termcell *screen;
@@ -5286,6 +5332,59 @@ tytest_write_hook(void)
 
    ty_sb_free(&captured);
    ty_sb_free(&ty.write_buffer);
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
+/* Test: termpty_paste_write() drops control characters, maps newline to
+ * carriage return, keeps tab and UTF-8 byte for byte, and wraps the payload in
+ * bracketed paste markers only when there is something to paste. */
+int
+tytest_paste_write(void)
+{
+   Termpty ty;
+   struct ty_sb captured;
+   int n;
+
+   _ty_test_init(&ty, 10, 5);
+   memset(&captured, 0, sizeof(captured));
+   termpty_write_hook_set(&ty, _ty_write_hook_capture, &captured);
+
+   ty.bracketed_paste = EINA_FALSE;
+   n = termpty_paste_write(&ty, "a\nb\tc\rd\x1b[2J", 11);
+   assert(n == 9);
+   assert(captured.len == 9);
+   assert(!memcmp(captured.buf, "a\rb\tcd[2J", 9));
+
+   /* UTF-8 survives byte for byte */
+   ty_sb_free(&captured);
+   memset(&captured, 0, sizeof(captured));
+   n = termpty_paste_write(&ty, "\xc3\xa9\n", 3);
+   assert(n == 3);
+   assert(captured.len == 3);
+   assert(!memcmp(captured.buf, "\xc3\xa9\r", 3));
+
+   /* bracketed paste wraps the payload */
+   ty_sb_free(&captured);
+   memset(&captured, 0, sizeof(captured));
+   ty.bracketed_paste = EINA_TRUE;
+   n = termpty_paste_write(&ty, "x\n", 2);
+   assert(n == 2);
+   assert(captured.len == 14);
+   assert(!memcmp(captured.buf, "\x1b[200~x\r\x1b[201~", 14));
+
+   /* nothing pasteable: no bytes at all, not even the wrappers */
+   ty_sb_free(&captured);
+   memset(&captured, 0, sizeof(captured));
+   n = termpty_paste_write(&ty, "\x1b\r", 2);
+   assert(n == 0);
+   assert(captured.len == 0);
+   n = termpty_paste_write(&ty, "", 0);
+   assert(n == 0);
+   assert(captured.len == 0);
+
+   ty_sb_free(&captured);
+   termpty_write_hook_set(&ty, NULL, NULL);
    _ty_test_shutdown(&ty);
    return 0;
 }

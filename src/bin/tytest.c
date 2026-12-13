@@ -34,6 +34,7 @@ static struct {
 } _tytests[] = {
        { "dummy", tytest_dummy },
        { "write_hook", tytest_write_hook},
+       { "paste_write", tytest_paste_write},
        { "backlog_hook", tytest_backlog_hook},
        { "backlog_hook_wrap_replay", tytest_backlog_hook_wrap_replay},
        { "backlog_hook_clear", tytest_backlog_hook_clear},
