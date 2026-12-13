@@ -1636,6 +1636,8 @@ termio_internal_mouse_down(Termio *sd,
 
    sd->mouse.cx = cx;
    sd->mouse.cy = cy;
+   sd->mouse_selection_scroll_accum = 0.0;
+   sd->mouse_selection_scroll_cells = 0;
 
    if ((ev->button == 3) && modifiers.ctrl)
      {
@@ -1972,8 +1974,10 @@ _mouse_selection_scroll(void *data)
 {
    Termio *sd = data;
    Evas_Coord oy, my;
-   int cy;
-   float fcy;
+   float fcy, over;
+   double now, accel;
+   int cells, lines;
+   Eina_Bool up = EINA_FALSE;
 
    if (!sd->pty->selection.makesel)
      return EINA_FALSE;
@@ -1985,24 +1989,52 @@ _mouse_selection_scroll(void *data)
 #endif
    termio_object_geometry_get(sd, NULL, &oy, NULL, NULL);
    fcy = (my - oy) / (float)sd->font.chh;
-   cy = fcy;
    if (fcy < 0.3)
      {
-        if (cy == 0)
-          cy = -1;
-        sd->scroll -= cy;
-        sd->pty->selection.end.y = -sd->scroll;
-        termio_smart_update_queue(sd);
+        over = 0.3 - fcy;
+        up = EINA_TRUE;
      }
    else if (fcy >= (sd->grid.h - 0.3))
+     over = fcy - (sd->grid.h - 0.3);
+   else
+     return EINA_TRUE;
+
+   /* half a line per tick for each whole cell beyond the edge, so a window
+    * against the screen edge still scrolls through a long backlog after a
+    * one second grace, +1x per second up to 8x, restarting when the
+    * distance changes */
+   cells = (int)over;
+   if (cells < 1) cells = 1;
+   now = ecore_time_get();
+   if (cells != sd->mouse_selection_scroll_cells)
      {
-        if (cy <= sd->grid.h)
-          cy = sd->grid.h + 1;
-        sd->scroll -= cy - sd->grid.h;
+        sd->mouse_selection_scroll_cells = cells;
+        sd->mouse_selection_scroll_start = now;
+     }
+   accel = 1.0 + MAX(0.0, now - sd->mouse_selection_scroll_start - 1.0);
+   if (accel > 8.0) accel = 8.0;
+   sd->mouse_selection_scroll_accum += cells * accel * 0.5;
+   lines = (int)sd->mouse_selection_scroll_accum;
+   if (lines > sd->grid.h)
+     {
+        lines = sd->grid.h;
+        sd->mouse_selection_scroll_accum = 0.0;
+     }
+   else
+     sd->mouse_selection_scroll_accum -= lines;
+
+   if (up)
+     {
+        sd->scroll += lines;
+        sd->pty->selection.end.y = -sd->scroll;
+     }
+   else
+     {
+        sd->scroll -= lines;
         if (sd->scroll < 0) sd->scroll = 0;
         sd->pty->selection.end.y = sd->scroll + sd->grid.h - 1;
-        termio_smart_update_queue(sd);
      }
+   termio_smart_update_queue(sd);
 
    return EINA_TRUE;
 }
@@ -2065,6 +2097,8 @@ termio_internal_mouse_move(Termio *sd,
 #else
         if (!sd->mouse_selection_scroll_timer)
           {
+             sd->mouse_selection_scroll_accum = 0.0;
+             sd->mouse_selection_scroll_cells = 0;
              sd->mouse_selection_scroll_timer
                 = ecore_timer_add(0.04 , _mouse_selection_scroll, sd);
           }
@@ -3108,6 +3142,92 @@ tytest_link_hover_follow(void)
    assert(tytest_mouse_move_jobs_take() == 1);
 
    sd->link.id = 0;
+   tytest_common_shutdown();
+   return 0;
+}
+
+/* Selection autoscroll: half a line per tick for each whole cell beyond
+ * the edge, accelerating after a one second grace, capped at one screen
+ * per tick and clamped at the bottom. */
+int
+tytest_selection_scroll_speed(void)
+{
+   Termpty *ty = tytest_termpty_get();
+   Termio *sd;
+
+   eina_init();
+   ecore_init();
+   tytest_common_init();
+   tytest_termio_resize(ty->w, ty->h);
+   sd = termio_get_from_obj(ty->obj);
+   ty->selection.makesel = EINA_TRUE;
+   sd->mouse_selection_scroll_accum = 0.0;
+   sd->mouse_selection_scroll_cells = 0;
+
+   /* just past the top edge: half a line per tick, one line every two ticks */
+   test_set_mouse_pointer(35, 3);
+   assert(_mouse_selection_scroll(sd) == EINA_TRUE);
+   assert(sd->scroll == 0);
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 1);
+   assert(ty->selection.end.y == -1);
+
+   /* 3.3 cells above the edge: 3 cells x 0.5 = 1.5 lines per tick */
+   test_set_mouse_pointer(35, -44);
+   sd->mouse_selection_scroll_accum = 0.0;
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 2);
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 4);
+   assert(ty->selection.end.y == -4);
+
+   /* still within the one second grace: no acceleration */
+   sd->mouse_selection_scroll_start = ecore_time_get() - 0.9;
+   sd->mouse_selection_scroll_accum = 0.0;
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 5);
+
+   /* held 3 s: accel 3, 3 cells x 3 x 0.5 = 4.5 lines */
+   sd->mouse_selection_scroll_start = ecore_time_get() - 3.0;
+   sd->mouse_selection_scroll_accum = 0.0;
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 9);
+
+   /* held long: accel capped at 8, 3 cells x 8 x 0.5 = 12 lines */
+   sd->mouse_selection_scroll_start = ecore_time_get() - 100.0;
+   sd->mouse_selection_scroll_accum = 0.0;
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 21);
+
+   /* moving to 4 cells out restarts the ramp: 4 x 0.5 = 2 lines */
+   test_set_mouse_pointer(35, -60);
+   sd->mouse_selection_scroll_accum = 0.0;
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 23);
+
+   /* far above the top edge: capped at one screen per tick */
+   test_set_mouse_pointer(35, -2000);
+   sd->mouse_selection_scroll_accum = 0.0;
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 23 + TY_H);
+
+   /* far below the bottom edge: 42 cells x 0.5 = 21 lines per tick, then
+    * clamped at 0 */
+   test_set_mouse_pointer(35, 1000);
+   sd->mouse_selection_scroll_accum = 0.0;
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 23 + TY_H - 21);
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 23 + TY_H - 42);
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 0);
+   assert(ty->selection.end.y == TY_H - 1);
+
+   /* no selection in progress: the timer stops */
+   ty->selection.makesel = EINA_FALSE;
+   assert(_mouse_selection_scroll(sd) == EINA_FALSE);
+   assert(sd->scroll == 0);
+
    tytest_common_shutdown();
    return 0;
 }

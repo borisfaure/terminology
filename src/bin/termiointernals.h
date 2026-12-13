@@ -130,6 +130,9 @@ struct tag_Termio
    Ecore_Timer *delayed_size_timer;
    Ecore_Timer *link_do_timer;
    Ecore_Timer *mouse_selection_scroll_timer;
+   double mouse_selection_scroll_start;
+   double mouse_selection_scroll_accum;
+   int mouse_selection_scroll_cells;
    Ecore_Job *mouse_move_job;
    Ecore_Timer *mouseover_delay;
    Evas_Object *win, *theme, *glayer;

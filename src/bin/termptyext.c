@@ -58,9 +58,18 @@ _tytest_arg_get(const Eina_Unicode *buf, int *value)
 {
    int len = 0;
    int sum = 0;
+   int sign = 1;
 
    if (*buf == ';')
      {
+        len++;
+     }
+
+   /* a leading '-' lets mouse coordinates point outside the window,
+    * e.g. above the top edge while autoscrolling a selection */
+   if (buf[len] == '-')
+     {
+        sign = -1;
         len++;
      }
 
@@ -70,7 +79,7 @@ _tytest_arg_get(const Eina_Unicode *buf, int *value)
         sum += buf[len] - '0';
         len++;
      }
-   *value = sum;
+   *value = sign * sum;
    return len;
 }
 

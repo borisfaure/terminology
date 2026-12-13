@@ -50,6 +50,7 @@ static struct {
        { "cursor_focus_signals", tytest_cursor_focus_signals},
        { "cursor_blink_left", tytest_cursor_blink_left},
        { "link_hover_follow", tytest_link_hover_follow},
+       { "selection_scroll_speed", tytest_selection_scroll_speed},
        { "block_row_shifts", tytest_block_row_shifts},
        { "block_region_scrolls", tytest_block_region_scrolls},
        { "sb_add", tytest_sb_add},
