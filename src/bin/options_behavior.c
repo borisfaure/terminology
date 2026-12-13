@@ -214,7 +214,7 @@ _add_term_type_option(Evas_Object *bx,
    {
       [TERM_TYPE_XTERM] = "xterm",
       [TERM_TYPE_XTERM_256COLOR] = "xterm-256color",
-      [TERM_TYPE_TERMINOLOGY] = "terminology",
+      [TERM_TYPE_TERMINOLOGY] = "xterm-terminology",
    };
 
    lbl = elm_label_add(bx);

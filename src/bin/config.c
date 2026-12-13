@@ -26,7 +26,7 @@ static const char *const _term_type_names[TERM_TYPE_LAST] =
 {
    [TERM_TYPE_XTERM] = "xterm",
    [TERM_TYPE_XTERM_256COLOR] = "xterm-256color",
-   [TERM_TYPE_TERMINOLOGY] = "terminology",
+   [TERM_TYPE_TERMINOLOGY] = "xterm-terminology",
 };
 
 const char *
@@ -49,6 +49,9 @@ config_term_type_from_name(const char *name)
         if (strcmp(_term_type_names[i], name) == 0)
           return i;
      }
+   /* the entry was named "terminology" in early dev versions */
+   if (strncmp(name, "terminology", sizeof("terminology")-1) == 0)
+     return TERM_TYPE_TERMINOLOGY;
    return -1;
 }
 
@@ -642,7 +645,7 @@ config_new(void)
         config->urg_bell = EINA_TRUE;
         config->multi_instance = EINA_FALSE;
         config->xterm_256color = EINA_TRUE;
-        config->term_type = TERM_TYPE_XTERM_256COLOR;
+        config->term_type = TERM_TYPE_TERMINOLOGY;
         config->erase_is_del = EINA_TRUE;
         config->custom_geometry = EINA_FALSE;
         config->drag_links = EINA_FALSE;

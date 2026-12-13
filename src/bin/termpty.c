@@ -813,7 +813,7 @@ termpty_new(const char *cmd, Eina_Bool login_shell, const char *cd,
               putenv("TERM=xterm");
               break;
            case TERM_TYPE_TERMINOLOGY:
-              putenv("TERM=terminology");
+              putenv("TERM=xterm-terminology");
               break;
            case TERM_TYPE_XTERM_256COLOR:
            default:
@@ -2902,7 +2902,7 @@ tytest_xtgettcap(void)
    /* TN follows the configured TERM */
    ty.config->term_type = TERM_TYPE_TERMINOLOGY;
    _ty_feed(&ty, "\x1bP+q544e\x1b\\");
-   _ty_reply_is(&ty, "\x1bP1+r544e=7465726D696E6F6C6F6779\x1b\\");
+   _ty_reply_is(&ty, "\x1bP1+r544e=787465726D2D7465726D696E6F6C6F6779\x1b\\");
 
    _ty_test_shutdown(&ty);
    return 0;
