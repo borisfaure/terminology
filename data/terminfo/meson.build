@@ -8,7 +8,7 @@ if tic.found()
   # tic lays out <first letter>/<name>
   custom_target('terminfo',
     input: 'terminology.terminfo',
-    output: 't',
+    output: 'x',
     command: [tic, '-x', '-o', '@OUTDIR@', '@INPUT@'],
     install: true,
     install_dir: join_paths(get_option('datadir'), 'terminfo'))
