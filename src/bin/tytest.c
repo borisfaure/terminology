@@ -51,6 +51,7 @@ static struct {
        { "cursor_blink_left", tytest_cursor_blink_left},
        { "link_hover_follow", tytest_link_hover_follow},
        { "selection_scroll_speed", tytest_selection_scroll_speed},
+       { "selection_scroll_backlog_top", tytest_selection_scroll_backlog_top},
        { "block_row_shifts", tytest_block_row_shifts},
        { "block_region_scrolls", tytest_block_region_scrolls},
        { "sb_add", tytest_sb_add},

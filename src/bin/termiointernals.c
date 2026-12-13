@@ -2026,6 +2026,7 @@ _mouse_selection_scroll(void *data)
    if (up)
      {
         sd->scroll += lines;
+        termpty_backscroll_adjust(sd->pty, &sd->scroll);
         sd->pty->selection.end.y = -sd->scroll;
      }
    else
@@ -3154,12 +3155,16 @@ tytest_selection_scroll_speed(void)
 {
    Termpty *ty = tytest_termpty_get();
    Termio *sd;
+   int i;
 
    eina_init();
    ecore_init();
    tytest_common_init();
    tytest_termio_resize(ty->w, ty->h);
    sd = termio_get_from_obj(ty->obj);
+   /* fill the whole backlog so scrolling up is never stopped by its top */
+   for (i = 0; i < TY_H - 1 + TY_BACKSIZE; i++)
+     tytest_common_feed("x\r\n", 3);
    ty->selection.makesel = EINA_TRUE;
    sd->mouse_selection_scroll_accum = 0.0;
    sd->mouse_selection_scroll_cells = 0;
@@ -3227,6 +3232,39 @@ tytest_selection_scroll_speed(void)
    ty->selection.makesel = EINA_FALSE;
    assert(_mouse_selection_scroll(sd) == EINA_FALSE);
    assert(sd->scroll == 0);
+
+   tytest_common_shutdown();
+   return 0;
+}
+
+/* Selection autoscroll stops at the oldest line of the backlog */
+int
+tytest_selection_scroll_backlog_top(void)
+{
+   Termpty *ty = tytest_termpty_get();
+   Termio *sd;
+   int i;
+
+   eina_init();
+   ecore_init();
+   tytest_common_init();
+   tytest_termio_resize(ty->w, ty->h);
+   sd = termio_get_from_obj(ty->obj);
+   /* the last line stays on screen */
+   for (i = 0; i < TY_H - 1 + 7; i++)
+     tytest_common_feed("x\r\n", 3);
+   ty->selection.makesel = EINA_TRUE;
+   sd->mouse_selection_scroll_accum = 0.0;
+   sd->mouse_selection_scroll_cells = 0;
+
+   /* one screen per tick, but only 7 lines of backlog */
+   test_set_mouse_pointer(35, -2000);
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 7);
+   assert(ty->selection.end.y == -7);
+   _mouse_selection_scroll(sd);
+   assert(sd->scroll == 7);
+   assert(ty->selection.end.y == -7);
 
    tytest_common_shutdown();
    return 0;
