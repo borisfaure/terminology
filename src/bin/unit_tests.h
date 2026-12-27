@@ -150,6 +150,7 @@ int tytest_termtymux_attach_escape_parse(void);
 int tytest_termtymux_backlog_apply(void);
 int tytest_termtymux_write_hook_shutdown(void);
 int tytest_termtymux_resume_resends_size(void);
+int tytest_termtymux_pause_callback(void);
 int tytest_backlog_flush_reentrant(void);
 #endif
 
