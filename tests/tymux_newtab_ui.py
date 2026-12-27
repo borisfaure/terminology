@@ -32,22 +32,25 @@ def stop_process(process):
         except ProcessLookupError:
             pass
     try:
-        process.communicate(timeout=2)
+        _, stderr = process.communicate(timeout=2)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        process.communicate()
+        _, stderr = process.communicate()
+    return stderr
 
 
 def run_terminology(env, command, timeout=10):
     process = start_terminology(env, command)
     try:
         _, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        stop_process(process)
-        raise
+    except subprocess.TimeoutExpired as error:
+        stderr = stop_process(process)
+        raise RuntimeError(
+            "Terminology did not exit within %d seconds\n%s" %
+            (timeout, stderr.decode(errors="replace")[-4000:])) from error
     return process.returncode, stderr
 
 
@@ -203,11 +206,18 @@ def newtab_uses_real_geometry(root):
         if not sizes or sizes[0] != "100x30":
             raise RuntimeError("unexpected session size transitions: %r" % sizes)
     finally:
+        failed = sys.exc_info()[0] is not None
         if terminology is not None:
-            stop_process(terminology)
+            stderr = stop_process(terminology)
+            if failed:
+                print("Terminology stderr:\n%s" %
+                      stderr.decode(errors="replace")[-4000:], file=sys.stderr)
         if client is not None:
             client.close()
-        stop_process(daemon)
+        stderr = stop_process(daemon)
+        if failed:
+            print("tymuxd stderr:\n%s" %
+                  stderr.decode(errors="replace")[-4000:], file=sys.stderr)
         kill_session_shell(shell_pid, log_path)
 
 
