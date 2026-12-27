@@ -2,9 +2,7 @@
 #define TERMINOLOGY_WIN_H_ 1
 
 #include "config.h"
-/* EFL-free (see its own header comment), so safe to include here even in
- * a build without HAVE_TYMUX, just for the TermSrvAttachMode type below. */
-#include "termsrv.h"
+#include "termsrv_types.h"
 
 typedef struct tag_Win   Win;
 typedef struct tag_Term  Term;

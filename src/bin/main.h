@@ -2,9 +2,7 @@
 #define TERMINOLOGY_MAIN_H_ 1
 
 #include "config.h"
-/* EFL-free (see its own header comment), so safe to include here even in
- * a build without HAVE_TYMUX, just for the TermSrvAttachMode type below. */
-#include "termsrv.h"
+#include "termsrv_types.h"
 
 Config * main_config_get(void);
 void main_new(Evas_Object *term);

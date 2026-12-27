@@ -14,6 +14,8 @@
 #include <sys/un.h>
 #include <Eina.h>
 
+#include "termsrv_types.h"
+
 #define TERMSRV_SHM_MAGIC        0x544D5348u /* "TMSH" */
 #define TERMSRV_SHM_VERSION      1u
 /* An 8K panel (7680x4320) with the smallest bundled font, 4x6, holds 1920
@@ -122,16 +124,6 @@ typedef enum
    TSRV_MSG_BACKLOG_RESET = 13,
    TSRV_MSG_LAST     = TSRV_MSG_BACKLOG_RESET
 } TermSrvMsgType;
-
-typedef enum
-{
-   /* become the only client sending input, pausing the previous one */
-   TSRV_ATTACH_HIJACK   = 0,
-   /* send input alongside the other clients */
-   TSRV_ATTACH_SHARED   = 1,
-   /* only watch, input is dropped */
-   TSRV_ATTACH_READONLY = 2
-} TermSrvAttachMode;
 
 typedef struct
 {

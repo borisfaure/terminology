@@ -9,9 +9,7 @@
 #include "win.h"
 #endif
 #include "termiointernals.h"
-/* EFL-free (see its own header comment), so safe to include here even in
- * a build without HAVE_TYMUX, just for the TermSrvAttachMode type below. */
-#include "termsrv.h"
+#include "termsrv_types.h"
 
 /* tymux_name, when set, attaches to that tymux session instead of spawning
  * cmd: a shadow pty mirrors the session's screen and forwards input to it.
