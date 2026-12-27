@@ -3,19 +3,20 @@
 . "$(dirname "$0")/utils.sh"
 
 # Terminology's private native tymux hand-off escape
-# ("\033}at[n][s|r];NAME\0", emitted by 'tymux attach'/'tymux new' when
-# run inside Terminology, see termtymux_attach_escape_parse() and
+# ("\033}at[n][s|r];NAME\0", emitted by 'tymux attach' and, without 'n',
+# by 'tymux new' when run inside Terminology, see
+# termtymux_attach_escape_parse() and
 # _termio_tymux_switch()/_termio_tymux_newtab() in termio.c). The 'n'
 # variants (atn;/atns;/atnr;) ask for a new tab instead of switching the
 # current terminal (see 'tymux attach --new-tab' in tymux(1)).
 #
 # tytest has no termio object, so ty->cb.command.func is never set and
 # these sequences are always swallowed by _handle_esc_terminology() without
-# being acted on. This test does not exercise the actual hand-off (that
-# needs a live Evas_Object and is unverifiable headlessly); it proves the
-# sequences, valid or malformed, are parsed as complete escapes and
-# consumed silently: they never leak into the visible screen, corrupt
-# parser state, or stop the following text from being drawn normally.
+# being acted on. The actual tab creation and attach failure paths are
+# covered by tymux_newtab_ui.py; this test proves the sequences, valid or
+# malformed, are parsed as complete escapes and consumed silently: they
+# never leak into the visible screen, corrupt parser state, or stop the
+# following text from being drawn normally.
 
 printf '\033[2J\033[0;0H'
 

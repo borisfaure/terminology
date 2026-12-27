@@ -4552,8 +4552,8 @@ _termio_tymux_newtab_job(void *data)
    eina_stringshare_del(tymux_name);
 }
 
-/* Native new-tab hand-off: 'tymux attach --new-tab'/'tymux new', when run
- * inside this terminal, ask Terminology to open a new tab attached to the
+/* Native new-tab hand-off: 'tymux attach --new-tab', when run inside this
+ * terminal, ask Terminology to open a new tab attached to the
  * session directly instead of switching this terminal. See tymux.c for
  * the escape emitted. */
 static void
