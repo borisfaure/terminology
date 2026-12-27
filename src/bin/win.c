@@ -5286,6 +5286,7 @@ _tab_new_with(Term_Container *tc, const char *tymux_name,
    Win *wn = tc->wn;
    char *wdir = NULL;
    char buf[PATH_MAX];
+   int w = 80, h = 24;
 
    assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
    if (parent->type == TERM_CONTAINER_TYPE_TABS)
@@ -5298,9 +5299,14 @@ _tab_new_with(Term_Container *tc, const char *tymux_name,
        termio_cwd_get(tm->termio, buf, sizeof(buf)))
      wdir = buf;
 
+   /* An attached tab inherits the source geometry; using the ordinary 80x24
+    * default here would resize a hijacked session before layout. */
+   if (tymux_name && tm)
+     termio_size_get(tm->termio, &w, &h);
+
    tm_new = term_new(wn, wn->config,
                      NULL, wn->config->login_shell, wdir,
-                     80, 24, EINA_FALSE, NULL, tymux_name, tymux_mode);
+                     w, h, EINA_FALSE, NULL, tymux_name, tymux_mode);
    if (!tm_new)
      {
         ERR(_("Could not create new tab"));
