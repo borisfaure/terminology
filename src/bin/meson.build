@@ -168,7 +168,7 @@ if host_os == 'linux'
                      'termd_tymux.c', 'termd_tymux.h']
 endif
 
-executable('terminology',
+terminology_exe = executable('terminology',
            terminology_sources,
            edj_targets,
            install: true,

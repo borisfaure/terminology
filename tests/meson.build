@@ -97,6 +97,13 @@ if tests
          args: [files('tymux.py'), tymux.full_path()],
          depends: [tymux, tymuxd],
          timeout: 120)
+
+    test('tymux-newtab-ui',
+         find_program('python3'),
+         args: [files('tymux_newtab_ui.py'), terminology_exe.full_path()],
+         depends: [terminology_exe, tymuxd],
+         env: lsan_env,
+         timeout: 60)
   endif
 endif
 

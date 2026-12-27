@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Exercise native tymux new-tab hand-offs in a headless Terminology."""
+
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+TERMINOLOGY = os.path.abspath(sys.argv[1])
+TYMUXD = os.path.join(os.path.dirname(TERMINOLOGY), "tymuxd")
+
+
+def start_terminology(env, command, geometry="80x10"):
+    return subprocess.Popen(
+        [TERMINOLOGY, "--single", "--no-wizard=true", "-g", geometry,
+         "-e", command],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        start_new_session=True)
+
+
+def stop_process(process):
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        process.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+
+
+def run_terminology(env, command, timeout=10):
+    process = start_terminology(env, command)
+    try:
+        _, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stop_process(process)
+        raise
+    return process.returncode, stderr
+
+
+def terminology_env(root, run_dir, name):
+    env = dict(os.environ,
+               XDG_CONFIG_HOME=os.path.join(root, name + "-config"),
+               XDG_RUNTIME_DIR=run_dir,
+               ELM_ENGINE="shot:delay=10:file=" +
+                          os.path.join(root, name + ".png"),
+               SHELL="/bin/sh")
+    env.pop("TYMUX_NAME", None)
+    return env
+
+
+def attach_failure_preserves_source(root):
+    run_dir = os.path.join(root, "run")
+    socket_dir = os.path.join(run_dir, "terminology", "tymux")
+    os.makedirs(socket_dir)
+    socket_path = os.path.join(socket_dir, "bad.sock")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.settimeout(5)
+    server.bind(socket_path)
+    server.listen(1)
+    errors = []
+
+    def reject_attach():
+        try:
+            conn, _ = server.accept()
+            conn.recv(1024)
+            conn.close()
+            server.close()
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=reject_attach, daemon=True)
+    thread.start()
+    env = terminology_env(root, run_dir, "failure")
+    command = r"printf '\033}atn;bad\000'; sleep 0.5"
+    returncode, stderr = run_terminology(env, command)
+    thread.join(timeout=2)
+    if thread.is_alive() or errors:
+        raise RuntimeError("Terminology did not attempt the expected attach")
+    if returncode != 0:
+        raise RuntimeError(
+            "source terminal did not survive a failed new-tab attach: %d\n%s" %
+            (returncode, stderr.decode(errors="replace")[-4000:]))
+
+
+def wait_for_size(log_path, expected, process, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(log_path):
+            with open(log_path) as log:
+                sizes = log.read().splitlines()
+            if sizes and (expected is None or expected in sizes):
+                return sizes
+        if process.poll() is not None:
+            raise RuntimeError("process exited while waiting for %s (got %r)" %
+                               (expected or "any resize", read_sizes(log_path)))
+        time.sleep(0.05)
+    raise RuntimeError("timed out waiting for size %s (got %r)" %
+                       (expected, read_sizes(log_path)))
+
+
+def read_sizes(log_path):
+    if not os.path.exists(log_path):
+        return []
+    with open(log_path) as log:
+        return log.read().splitlines()
+
+
+def write_session_shell(path):
+    with open(path, "w") as shell:
+        shell.write("""#!%s
+import fcntl
+import os
+import signal
+import struct
+import termios
+
+
+def log_size(*_args):
+    data = fcntl.ioctl(0, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+    rows, cols, _, _ = struct.unpack("HHHH", data)
+    with open(os.environ["WINCH_LOG"], "a") as log:
+        log.write("%%dx%%d\\n" %% (cols, rows))
+
+
+signal.signal(signal.SIGWINCH, log_size)
+log_size()
+while True:
+    signal.pause()
+""" % sys.executable)
+    os.chmod(path, 0o755)
+
+
+def kill_session_shell(pid, log_path):
+    if pid <= 0:
+        return
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as environ:
+            entries = environ.read().split(b"\0")
+        if ("WINCH_LOG=" + log_path).encode() not in entries:
+            return
+        os.kill(pid, signal.SIGKILL)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+
+
+def newtab_uses_real_geometry(root):
+    run_dir = os.path.join(root, "run")
+    os.makedirs(run_dir)
+    log_path = os.path.join(root, "sizes")
+    shell_path = os.path.join(root, "session-shell")
+    write_session_shell(shell_path)
+    name = "ui%d" % os.getpid()
+    daemon_env = dict(os.environ, XDG_RUNTIME_DIR=run_dir,
+                      SHELL=shell_path, WINCH_LOG=log_path)
+    daemon = subprocess.Popen([TYMUXD, name], env=daemon_env,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, start_new_session=True)
+    client = None
+    terminology = None
+    shell_pid = -1
+    try:
+        socket_path = os.path.join(run_dir, "terminology", "tymux",
+                                   name + ".sock")
+        deadline = time.monotonic() + 5
+        while not os.path.exists(socket_path):
+            if daemon.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("tymuxd did not create its socket")
+            time.sleep(0.05)
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(socket_path)
+        client.send(struct.pack("=IIB", 1, 1, 0))
+        message, fds, _, _ = socket.recv_fds(client, 20, 1)
+        for fd in fds:
+            os.close(fd)
+        _, _, shell_pid = struct.unpack("=IIi", message[8:20])
+        client.send(struct.pack("=II", 5, 8) + struct.pack("=II", 120, 40))
+        wait_for_size(log_path, "120x40", daemon)
+        with open(log_path, "w"):
+            pass
+
+        env = terminology_env(root, run_dir, "resize")
+        env.pop("ELM_ENGINE")
+        env["ELM_DISPLAY"] = "buffer"
+        command = r"printf '\033}atn;%s\000'; sleep 5" % name
+        terminology = start_terminology(env, command, geometry="100x30")
+        wait_for_size(log_path, None, terminology)
+        time.sleep(0.2)
+        sizes = read_sizes(log_path)
+        if not sizes or "80x24" in sizes:
+            raise RuntimeError("unexpected session size transitions: %r" % sizes)
+    finally:
+        if terminology is not None:
+            stop_process(terminology)
+        if client is not None:
+            client.close()
+        stop_process(daemon)
+        kill_session_shell(shell_pid, log_path)
+
+
+def main():
+    tests = [attach_failure_preserves_source, newtab_uses_real_geometry]
+    failures = 0
+    for test in tests:
+        root = tempfile.mkdtemp(prefix="terminology-newtab-ui-")
+        try:
+            test(root)
+        except Exception as error:
+            failures += 1
+            print("FAIL %s: %s" % (test.__name__, error), file=sys.stderr)
+        else:
+            print("PASS " + test.__name__)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+    return failures
+
+
+if __name__ == "__main__":
+    sys.exit(main())
