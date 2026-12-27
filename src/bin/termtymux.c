@@ -1082,4 +1082,45 @@ tytest_termtymux_resume_resends_size(void)
    return 0;
 }
 
+typedef struct
+{
+   int calls;
+   Eina_Bool paused;
+} Pause_Record;
+
+static void
+_record_pause(void *data, Eina_Bool paused)
+{
+   Pause_Record *record = data;
+
+   record->calls++;
+   record->paused = paused;
+}
+
+/* Test: PAUSE and RESUME report each transition to the pause callback. */
+int
+tytest_termtymux_pause_callback(void)
+{
+   Termpty *ty = _tt_test_pty_new(80, 24);
+   TermTymux ts = { .shadow_pty = ty, .sock_fd = -1 };
+   Pause_Record record = { .paused = EINA_FALSE };
+
+   assert(ty);
+   ts.cb_pause.func = _record_pause;
+   ts.cb_pause.data = &record;
+
+   assert(_msg_handle(&ts, TSRV_MSG_PAUSE, NULL, 0) == EINA_FALSE);
+   assert(ts.paused == EINA_TRUE);
+   assert(record.calls == 1);
+   assert(record.paused == EINA_TRUE);
+
+   assert(_msg_handle(&ts, TSRV_MSG_RESUME, NULL, 0) == EINA_FALSE);
+   assert(ts.paused == EINA_FALSE);
+   assert(record.calls == 2);
+   assert(record.paused == EINA_FALSE);
+
+   termpty_free(ty);
+   return 0;
+}
+
 #endif /* BINARY_TYTEST */
