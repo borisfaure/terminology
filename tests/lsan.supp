@@ -13,3 +13,9 @@ leak:libdbus-1
 # hundred bytes still referenced only from eo's internal class table.
 leak:efl_class_new
 leak:_vtable_alloc
+
+# Full UI runs also retain Edje object and render-module allocations until
+# process exit. Stripped EFL builds leave these entry points visible when
+# the class helpers above are absent from the report.
+leak:edje_object_add
+leak:eina_module_new

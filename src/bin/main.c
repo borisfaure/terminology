@@ -851,6 +851,7 @@ EAPI_MAIN int
 elm_main(int argc, char **argv)
 {
    char *geometry = NULL;
+   char *owned_cmd = NULL;
    Eina_Bool quit_option = EINA_FALSE;
    Eina_Bool single = EINA_FALSE;
    Eina_Bool no_wizard = EINA_FALSE;
@@ -1012,7 +1013,8 @@ elm_main(int argc, char **argv)
                   eina_strbuf_append_char(strb, ' ');
                   eina_strbuf_append(strb, argv[i]);
                }
-             instance.cmd = eina_strbuf_string_steal(strb);
+             owned_cmd = eina_strbuf_string_steal(strb);
+             instance.cmd = owned_cmd;
              eina_strbuf_free(strb);
           }
      }
@@ -1148,6 +1150,7 @@ elm_main(int argc, char **argv)
 
    elm_shutdown();
 
+   free(owned_cmd);
    return retval;
 }
 ELM_MAIN()
