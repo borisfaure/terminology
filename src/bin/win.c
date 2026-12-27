@@ -231,7 +231,8 @@ static void _term_media_update(Term *term, const Config *config);
 static void _term_miniview_check(Term *term);
 static void _popmedia_queue_process(Term *term);
 static void _cb_size_hint(void *data, Evas *_e EINA_UNUSED, Evas_Object *obj, void *_event EINA_UNUSED);
-static void _tab_new_with(Tabs *tabs, const char *tymux_name, TermSrvAttachMode tymux_mode);
+static void _tab_new_with(Term_Container *tc, const char *tymux_name,
+                          TermSrvAttachMode tymux_mode);
 static Tab_Item* tab_item_new(Tabs *tabs, Term_Container *child);
 static void _tabs_recreate(Tabs *tabs);
 static void _tab_drag_free(void);
@@ -533,14 +534,6 @@ _solo_close(Term_Container *tc,
    term->container = NULL;
 
    free(tc);
-}
-
-static void
-_solo_tabs_new(Term_Container *tc, const char *tymux_name, TermSrvAttachMode tymux_mode)
-{
-   if (tc->parent->type != TERM_CONTAINER_TYPE_TABS)
-     _tabs_new(tc, tc->parent);
-   _tab_new_with((Tabs *)tc->parent, tymux_name, tymux_mode);
 }
 
 static void
@@ -5281,46 +5274,44 @@ _tabs_swallow(Term_Container *tc, Term_Container *orig,
 }
 
 
-/* tymux_name, when set, opens the new tab already attached to that
- * session (see term_new()) instead of spawning a shell. */
+/* Create the term before changing the container tree so a failed tymux
+ * attach leaves the source terminal untouched. tymux_name, when set, opens
+ * the new tab already attached to that session instead of spawning a shell. */
 static void
-_tab_new_with(Tabs *tabs, const char *tymux_name, TermSrvAttachMode tymux_mode)
+_tab_new_with(Term_Container *tc, const char *tymux_name,
+              TermSrvAttachMode tymux_mode)
 {
-   Term_Container *tc = (Term_Container*) tabs,
-                  *tc_new;
-   Term *tm_new;
+   Term_Container *parent = tc->parent, *tc_old = tc, *tc_new;
+   Term *tm, *tm_new;
    Win *wn = tc->wn;
    char *wdir = NULL;
    char buf[PATH_MAX];
 
+   assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
+   if (parent->type == TERM_CONTAINER_TYPE_TABS)
+     tc_old = ((Tabs *)parent)->current->tc;
+   tm = tc_old->term_first(tc_old);
+
    // copy the current path to wdir if we should change the directory,
    // passing wdir NULL otherwise:
-   if (wn->config->changedir_to_current)
-     {
-        Term *tm;
-        Term_Container *tc_old = tabs->current->tc;
-        tm = tc_old->term_first(tc_old);
-
-        if (tm && termio_cwd_get(tm->termio, buf, sizeof(buf)))
-          wdir = buf;
-     }
+   if (wn->config->changedir_to_current && tm &&
+       termio_cwd_get(tm->termio, buf, sizeof(buf)))
+     wdir = buf;
 
    tm_new = term_new(wn, wn->config,
                      NULL, wn->config->login_shell, wdir,
                      80, 24, EINA_FALSE, NULL, tymux_name, tymux_mode);
    if (!tm_new)
      {
-        /* term_new() already logged why (termio_add() failing to attach
-         * to tymux_name is the only realistic cause here, cmd is NULL).
-         * Nothing was attached to tabs yet, so there is no half-built tab
-         * to undo. */
         ERR(_("Could not create new tab"));
         return;
      }
+   if (parent->type != TERM_CONTAINER_TYPE_TABS)
+     _tabs_new(tc, parent);
    tc_new = _solo_new(tm_new, wn);
    evas_object_data_set(tm_new->termio, "sizedone", tm_new->termio);
 
-   _tabs_attach(tc, tc_new);
+   _tabs_attach(tc->parent, tc_new);
 }
 
 static void
@@ -5333,7 +5324,7 @@ _cb_new(void *data,
 
    assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
 
-   _solo_tabs_new(tc, NULL, TSRV_ATTACH_HIJACK);
+   _tab_new_with(tc, NULL, TSRV_ATTACH_HIJACK);
    _focus_validator();
 }
 
@@ -5359,25 +5350,10 @@ main_new(Evas_Object *term)
    _cb_new(tm, term, NULL);
 }
 
-/* Opens a new tab next to termio, already attached to the tymux session
- * tymux_name (tymux_mode is a TermSrvAttachMode), for the "atn"/"atns"/
- * "atnr" native hand-off escape.
- *
- * This mirrors _cb_new() (the ordinary "new tab" action, keyboard
- * shortcut/menu/tab-bar "+") exactly, tymux arguments aside: term's own
- * container (term->container) is *always* TERM_CONTAINER_TYPE_SOLO no
- * matter where that terminal sits (_solo_new() is the only place that
- * sets Term::container, so this holds whether the terminal is a lone
- * solo, already in a tab, alone in a split with no tab bar, or a split
- * pane inside a tab), so _solo_tabs_new() alone already handles all of
- * those layouts by only ever looking at tc->parent's type: it wraps just
- * this SOLO leaf in a fresh Tabs when tc->parent isn't one already
- * (whatever tc->parent is — the window itself, or the SPLIT this pane
- * lives in — that call is what "new tab" always does to a split pane),
- * or reuses tc->parent directly when it is. There is deliberately no
- * separate tree-walk here: reusing the exact call _cb_new() makes keeps
- * this path exercised by ordinary interactive use instead of adding a
- * second, untested way to create a tab.
+/* Open a new tab next to termio, already attached to the tymux session
+ * tymux_name, for the "atn"/"atns"/"atnr" native hand-off escape. The
+ * source is always a SOLO leaf, so _tab_new_with() handles lone terminals,
+ * splits and existing tabs through the same path as _cb_new().
  *
  * Called from an ecore_job (see termio.c's _termio_tymux_newtab_job()),
  * never from inside the escape parser: it may replace termio's tab
@@ -5394,7 +5370,7 @@ main_new_tymux(Evas_Object *term, const char *tymux_name, TermSrvAttachMode tymu
    tc = tm->container;
    assert (tc->type == TERM_CONTAINER_TYPE_SOLO);
 
-   _solo_tabs_new(tc, tymux_name, tymux_mode);
+   _tab_new_with(tc, tymux_name, tymux_mode);
    _focus_validator();
 }
 
