@@ -15,12 +15,15 @@ import time
 
 TERMINOLOGY = os.path.abspath(sys.argv[1])
 TYMUXD = os.path.join(os.path.dirname(TERMINOLOGY), "tymuxd")
+DEFAULT_THEME = os.path.abspath(os.path.join(
+    os.path.dirname(TERMINOLOGY), "..", "..", "data", "themes",
+    "default.edj"))
 
 
 def start_terminology(env, command, geometry="80x10"):
     return subprocess.Popen(
-        [TERMINOLOGY, "--single", "--no-wizard=true", "-g", geometry,
-         "-e", command],
+        [TERMINOLOGY, "--single", "--no-wizard=true",
+         "-t", DEFAULT_THEME, "-g", geometry, "-e", command],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         start_new_session=True)
 
