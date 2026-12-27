@@ -53,7 +53,7 @@ def run_terminology(env, command, timeout=10):
         stderr = stop_process(process)
         raise RuntimeError(
             "Terminology did not exit within %d seconds\n%s" %
-            (timeout, stderr.decode(errors="replace")[-4000:])) from error
+            (timeout, stderr.decode(errors="replace"))) from error
     return process.returncode, stderr
 
 
@@ -99,7 +99,7 @@ def attach_failure_preserves_source(root):
     if returncode != 0:
         raise RuntimeError(
             "source terminal did not survive a failed new-tab attach: %d\n%s" %
-            (returncode, stderr.decode(errors="replace")[-4000:]))
+            (returncode, stderr.decode(errors="replace")))
 
 
 def wait_for_size(log_path, expected, process, timeout=5):
@@ -214,13 +214,13 @@ def newtab_uses_real_geometry(root):
             stderr = stop_process(terminology)
             if failed:
                 print("Terminology stderr:\n%s" %
-                      stderr.decode(errors="replace")[-4000:], file=sys.stderr)
+                      stderr.decode(errors="replace"), file=sys.stderr)
         if client is not None:
             client.close()
         stderr = stop_process(daemon)
         if failed:
             print("tymuxd stderr:\n%s" %
-                  stderr.decode(errors="replace")[-4000:], file=sys.stderr)
+                  stderr.decode(errors="replace"), file=sys.stderr)
         kill_session_shell(shell_pid, log_path)
 
 
