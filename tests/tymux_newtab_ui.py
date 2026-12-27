@@ -200,7 +200,7 @@ def newtab_uses_real_geometry(root):
         wait_for_size(log_path, None, terminology)
         time.sleep(0.2)
         sizes = read_sizes(log_path)
-        if not sizes or "80x24" in sizes:
+        if not sizes or sizes[0] != "100x30":
             raise RuntimeError("unexpected session size transitions: %r" % sizes)
     finally:
         if terminology is not None:
