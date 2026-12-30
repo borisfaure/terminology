@@ -5232,6 +5232,58 @@ tytest_backlog_wide_entry_rows(void)
    return 0;
 }
 
+/* Test: the row count of a saved entry at the width edges: exactly the
+ * screen width, an entry whose last cell is marked autowrapped so the
+ * next save expands it, one cell over the width, and an empty line. */
+int
+tytest_backlog_wide_entry_edges(void)
+{
+   Termpty ty;
+   Termcell cells[11];
+   Termsave *top;
+   int j;
+
+   _ty_test_init(&ty, 10, 5);
+   termpty_backlog_size_set(&ty, 20);
+   memset(cells, 0, sizeof(cells));
+   for (j = 0; j < 11; j++)
+     cells[j].codepoint = 'a';
+
+   /* exactly the screen width: one row, no wrap */
+   termpty_text_save_top(&ty, cells, 10);
+   assert(termpty_backlog_length(&ty) == 1);
+   top = BACKLOG_ROW_GET(&ty, 1);
+   assert(top->w == 10);
+
+   /* a marked last cell makes the next save expand the entry: 10 + 4
+    * cells take 2 rows where 10 took 1; the source cells are cleared
+    * first so no mark leaks from an earlier save */
+   for (j = 0; j < 11; j++)
+     cells[j].att.autowrapped = 0;
+   top->cells[9].att.autowrapped = 1;
+   termpty_text_save_top(&ty, cells, 4);
+   assert(top->w == 14);
+   assert(termpty_backlog_length(&ty) == 2);
+
+   /* one cell over the width: a new entry of 2 rows, the expanded
+    * entry's last cell not being marked */
+   for (j = 0; j < 11; j++)
+     cells[j].att.autowrapped = 0;
+   termpty_text_save_top(&ty, cells, 11);
+   assert(termpty_backlog_length(&ty) == 4);
+   assert(BACKLOG_ROW_GET(&ty, 1)->w == 11);
+
+   /* an empty line is still one row */
+   for (j = 0; j < 11; j++)
+     cells[j].att.autowrapped = 0;
+   termpty_text_save_top(&ty, cells, 0);
+   assert(termpty_backlog_length(&ty) == 5);
+   assert(BACKLOG_ROW_GET(&ty, 1)->w == 0);
+
+   _ty_test_shutdown(&ty);
+   return 0;
+}
+
 /* Test: backlog entries pointing at cells termpty does not own count rows the
  * way owned ones do, can be repointed, dropped from the old end, are never
  * handed out writeable, and are never freed by termpty. The cells are static:

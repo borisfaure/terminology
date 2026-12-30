@@ -13,6 +13,7 @@ int tytest_backlog_hook_wrap_replay(void);
 int tytest_backlog_hook_clear(void);
 int tytest_backlog_hook_long_wrap(void);
 int tytest_backlog_wide_entry_rows(void);
+int tytest_backlog_wide_entry_edges(void);
 int tytest_backlog_external(void);
 int tytest_backlog_window(void);
 int tytest_simd_parity(void);
