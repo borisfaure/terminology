@@ -301,26 +301,26 @@ termsrv_daemon_kill(int sock)
 #if defined(TERMSRV_PIDFD)
    {
       /* The kernel resolves the pidfd from the same record as SO_PEERCRED,
-       * so it cannot name a process that reused the pid. Only a kernel
-       * that does not know the option, or the syscall, falls back to the
-       * pid: any other failure is the caller's to see. */
+       * so it cannot name a process that reused the pid. Fall back to the
+       * pid when the kernel does not know the option or the syscall, or
+       * when a seccomp filter blocks pidfd_send_signal() with EPERM: the
+       * daemon runs as the same uid (termsrv_daemon_pid() checked it), so
+       * kill() is the better judge of whether the signal can be sent. Any
+       * other pidfd_send_signal() failure is the caller's to see. */
       int pidfd = -1, ret, err;
       socklen_t cred_len = sizeof(pidfd);
 
-      if (getsockopt(sock, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &cred_len) < 0)
-        {
-           if (errno != ENOPROTOOPT && errno != EOPNOTSUPP)
-             return -1;
-        }
-      else
+      if (getsockopt(sock, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &cred_len) == 0)
         {
            ret = (int)syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0);
            err = errno;
            close(pidfd);
-           if (ret == 0 || err != ENOSYS)
+           if (ret == 0)
+             return 0;
+           if (err != ENOSYS && err != EPERM)
              {
                 errno = err;
-                return ret;
+                return -1;
              }
         }
    }

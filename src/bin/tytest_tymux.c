@@ -333,7 +333,11 @@ tytest_tymux_stop(TermTymux *ts)
 
    if (!ts) return;
    pid = termsrv_daemon_pid(ts->sock_fd);
-   if (pid > 1) termsrv_daemon_kill(ts->sock_fd);
+   /* termsrv_daemon_kill() can fail when a seccomp filter blocks
+    * pidfd_send_signal(); kill() directly so the daemon does not outlive
+    * the 5 s wait below. */
+   if (pid > 1 && termsrv_daemon_kill(ts->sock_fd) < 0)
+     kill(pid, SIGTERM);
    termtymux_free(ts);
    if (pid > 1)
      {
