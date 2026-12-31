@@ -38,7 +38,29 @@ _now(void)
 static Eina_Bool
 _pid_gone(pid_t pid)
 {
-   return kill(pid, 0) < 0 && errno == ESRCH;
+   char path[64], buf[512], *end, state;
+   FILE *f;
+   size_t len;
+
+   if (kill(pid, 0) < 0 && errno == ESRCH)
+     return EINA_TRUE;
+   /* kill(pid, 0) also succeeds on a zombie: the process exited but its
+    * parent has not reaped it yet. Containers whose PID 1 does not reap
+    * children leave the daemon as a zombie forever; read /proc/<pid>/stat
+    * to tell a zombie from a live process. The state byte sits after the
+    * last ')' of the (comm) field, which may contain spaces. */
+   snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+   f = fopen(path, "r");
+   if (!f)
+     return errno == ENOENT;
+   len = fread(buf, 1, sizeof(buf) - 1, f);
+   fclose(f);
+   buf[len] = '\0';
+   end = strrchr(buf, ')');
+   if (!end || end[1] != ' ')
+     return EINA_FALSE;
+   state = end[2];
+   return state == 'Z' || state == 'X';
 }
 
 static void
