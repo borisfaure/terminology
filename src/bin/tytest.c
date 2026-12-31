@@ -198,6 +198,7 @@ static struct {
        { "termd_backlog_compress", tytest_termd_backlog_compress},
        { "termd_backlog_compress_skip", tytest_termd_backlog_compress_skip},
        { "termd_backlog_compress_widths", tytest_termd_backlog_compress_widths},
+       { "termd_tymux_page_reply_soft_limit", tytest_termd_tymux_page_reply_soft_limit},
        { "backlog_compress", tytest_backlog_compress},
        { "termtymux_frame_apply_same_size", tytest_termtymux_frame_apply_same_size},
        { "termtymux_frame_apply_resize", tytest_termtymux_frame_apply_resize},

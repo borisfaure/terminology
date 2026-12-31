@@ -469,7 +469,10 @@ _client_page_refuse(Client *client, const TermSrvMsgBacklogPageId *reply)
  * of the page memfd that _client_flush() passes along with it, so that a
  * full socket only delays the page. A page that exists but cannot be
  * exported is answered without a memfd, so the client stops waiting for
- * it. An unknown or evicted page gets no reply. */
+ * it. An unknown or evicted page gets no reply. The output limits are not
+ * checked here: past CLIENT_OUT_MAX the queue timer drops a client that
+ * made no progress for CLIENT_OUT_GRACE, and _client_send() drops it at
+ * once past CLIENT_OUT_HARD_MAX. */
 static void
 _client_page_send(Client *client, uint32_t page_id)
 {
@@ -495,12 +498,6 @@ _client_page_send(Client *client, uint32_t page_id)
         return;
      }
    length = sizeof(TermSrvMsgHdr) + sizeof(reply);
-   if (eina_binbuf_length_get(client->out) + length > CLIENT_OUT_MAX)
-     {
-        WRN("client %d does not keep up", client->fd);
-        _client_hang_up(client);
-        return;
-     }
    queued = malloc(sizeof(*queued));
    if (!queued)
      {
@@ -878,3 +875,104 @@ termd_tymux_free(TermDTymux *td)
    free(td->config);
    free(td);
 }
+
+#if defined(BINARY_TYTEST)
+#include <assert.h>
+
+static Eina_Bool
+_test_fd_cb(void *data EINA_UNUSED, Ecore_Fd_Handler *handler EINA_UNUSED)
+{
+   return EINA_TRUE;
+}
+
+/* Test: a page reply never drops a client at the soft output limit. The
+ * policy documented at the top of this file drops a client past
+ * CLIENT_OUT_MAX only after CLIENT_OUT_GRACE seconds without progress,
+ * which the queue timer enforces, and at once only past
+ * CLIENT_OUT_HARD_MAX. The socket is filled first so _client_flush()
+ * takes no byte and the queue stays where the test put it; a shutdown()
+ * would make the next send fail with EPIPE, a full socket with EAGAIN. */
+int
+tytest_termd_tymux_page_reply_soft_limit(void)
+{
+   TermDTymux td;
+   Client client;
+   Termcell row[4];
+   QueuedFd *queued;
+   Eina_List *l, *l_next;
+   char buf[65536], byte = 'x', *fill;
+   ssize_t n;
+   int sv[2];
+
+   /* _client_flush() sets the fd handler active, which needs ecore up;
+    * the unit-test path runs before main() ever initializes it. */
+   ecore_init();
+   memset(&td, 0, sizeof(td));
+   memset(&client, 0, sizeof(client));
+   td.backlog = termd_backlog_new("test", 1000);
+   assert(td.backlog);
+   memset(row, 0, sizeof(row));
+   row[0].codepoint = 'a';
+   assert(termd_backlog_append(td.backlog, row, 4, EINA_FALSE));
+   assert(termd_backlog_page_exists(td.backlog,
+                                    termd_backlog_first_id(td.backlog)));
+
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+   client.fd = sv[0];
+   client.td = &td;
+   client.out = eina_binbuf_new();
+   assert(client.out);
+   client.handler = ecore_main_fd_handler_add(sv[0], ECORE_FD_READ,
+                                              _test_fd_cb, NULL, NULL, NULL);
+   assert(client.handler);
+
+   /* fill the socket, so the flush cannot take any byte away */
+   assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+   do
+     n = send(sv[0], buf, sizeof(buf), MSG_NOSIGNAL);
+   while (n > 0);
+   assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+   /* past the soft limit, under the hard one: the reply queues with its
+    * memfd and the client stays connected */
+   fill = malloc(CLIENT_OUT_MAX + 4096);
+   assert(fill);
+   memset(fill, 'y', CLIENT_OUT_MAX + 4096);
+   eina_binbuf_append_length(client.out, (unsigned char *)fill,
+                             CLIENT_OUT_MAX + 4096);
+   free(fill);
+
+   _client_page_send(&client, termd_backlog_first_id(td.backlog));
+
+   n = send(sv[0], &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+   assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+   assert(eina_list_count(client.queued_fds) == 1);
+
+   /* past the hard limit the client is still dropped at once */
+   eina_binbuf_reset(client.out);
+   fill = malloc(CLIENT_OUT_HARD_MAX + 4096);
+   assert(fill);
+   memset(fill, 'y', CLIENT_OUT_HARD_MAX + 4096);
+   eina_binbuf_append_length(client.out, (unsigned char *)fill,
+                             CLIENT_OUT_HARD_MAX + 4096);
+   free(fill);
+
+   _client_page_send(&client, termd_backlog_first_id(td.backlog));
+
+   n = send(sv[0], &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+   assert(n < 0 && errno == EPIPE);
+
+   EINA_LIST_FOREACH_SAFE(client.queued_fds, l, l_next, queued)
+     {
+        close(queued->fd);
+        free(queued);
+     }
+   eina_list_free(client.queued_fds);
+   ecore_main_fd_handler_del(client.handler);
+   eina_binbuf_free(client.out);
+   close(sv[0]);
+   close(sv[1]);
+   termd_backlog_free(td.backlog);
+   return 0;
+}
+#endif /* BINARY_TYTEST */

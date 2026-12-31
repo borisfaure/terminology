@@ -153,6 +153,7 @@ int tytest_termd_backlog_map(void);
 int tytest_termd_backlog_compress(void);
 int tytest_termd_backlog_compress_skip(void);
 int tytest_termd_backlog_compress_widths(void);
+int tytest_termd_tymux_page_reply_soft_limit(void);
 int tytest_backlog_compress(void);
 int tytest_termtymux_frame_apply_same_size(void);
 int tytest_termtymux_frame_apply_resize(void);
