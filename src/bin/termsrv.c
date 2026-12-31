@@ -882,7 +882,7 @@ Eina_Bool
 termsrv_chord_filter(TermSrvChord *chord, const char *in, int in_len,
                      Eina_Binbuf *out)
 {
-   int i;
+   int i, start = 0;
 
    EINA_SAFETY_ON_NULL_RETURN_VAL(chord, EINA_FALSE);
    EINA_SAFETY_ON_NULL_RETURN_VAL(out, EINA_FALSE);
@@ -890,6 +890,11 @@ termsrv_chord_filter(TermSrvChord *chord, const char *in, int in_len,
      {
         unsigned char c = (unsigned char)in[i];
 
+        if (!chord->prefix_pending && c != TERMSRV_CHORD_PREFIX)
+          continue;
+        if (i > start)
+          eina_binbuf_append_length(out, (const unsigned char *)in + start,
+                                    i - start);
         if (chord->prefix_pending)
           {
              unsigned char pair[2] = { TERMSRV_CHORD_PREFIX, c };
@@ -899,11 +904,13 @@ termsrv_chord_filter(TermSrvChord *chord, const char *in, int in_len,
                return EINA_TRUE;
              eina_binbuf_append_length(out, pair, sizeof(pair));
           }
-        else if (c == TERMSRV_CHORD_PREFIX)
-          chord->prefix_pending = 1;
         else
-          eina_binbuf_append_length(out, &c, 1);
+          chord->prefix_pending = 1;
+        start = i + 1;
      }
+   if (i > start)
+     eina_binbuf_append_length(out, (const unsigned char *)in + start,
+                               i - start);
    return EINA_FALSE;
 }
 
@@ -1034,6 +1041,23 @@ tytest_termsrv_chord_filter(void)
       assert(eina_binbuf_length_get(out) == 0);
       assert(!chord.prefix_pending);
    }
+
+   /* a run, then a released Ctrl+b pair, then a run: nothing is dropped
+    * or duplicated */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "ab\x02qcd", 6, out) == EINA_FALSE);
+   assert(eina_binbuf_length_get(out) == 6 &&
+          !memcmp(eina_binbuf_string_get(out), "ab\x02qcd", 6));
+
+   /* the chord in the middle of a write: the bytes before it are
+    * forwarded, the ones after it are left to the caller, which
+    * detaches */
+   memset(&chord, 0, sizeof(chord));
+   eina_binbuf_reset(out);
+   assert(termsrv_chord_filter(&chord, "ab\x02" "dcd", 6, out) == EINA_TRUE);
+   assert(eina_binbuf_length_get(out) == 2 &&
+          !memcmp(eina_binbuf_string_get(out), "ab", 2));
 
    eina_binbuf_free(out);
    return 0;
