@@ -543,13 +543,17 @@ _client_page_release(Client *client, uint32_t page_id)
 static void
 _client_map_send(Client *client, const TermSrvMsgBacklogMapReq *req)
 {
-   unsigned char buf[TERMSRV_MAX_MSG_PAYLOAD];
-   uint32_t len = termd_backlog_map_write(client->td->backlog,
-                                          req->first_page_id, req->count,
-                                          buf, sizeof(buf));
+   unsigned char *buf;
+   uint32_t len;
 
+   buf = malloc(TERMSRV_MAX_MSG_PAYLOAD);
+   if (!buf)
+      return;
+   len = termd_backlog_map_write(client->td->backlog, req->first_page_id,
+                                 req->count, buf, TERMSRV_MAX_MSG_PAYLOAD);
    if (len > 0 && !_client_send(client, TSRV_MSG_BACKLOG_MAP, buf, len))
      _client_hang_up(client);
+   free(buf);
 }
 
 /* Returns EINA_FALSE if the client must go */
