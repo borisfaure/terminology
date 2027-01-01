@@ -5148,13 +5148,17 @@ tytest_backlog_wide_entry_rows(void)
 
 /* Test: the row count of a saved entry at the width edges: exactly the
  * screen width, an entry whose last cell is marked autowrapped so the
- * next save expands it, one cell over the width, and an empty line. */
+ * next save expands it, one cell over the width, and an empty line.
+ * The mark goes on the store's head cell, where backlog_store_append()'s
+ * extend check reads it: the ring only holds what the view read of the
+ * store, so marking a ring cell marks nothing the store knows. */
 int
 tytest_backlog_wide_entry_edges(void)
 {
    Termpty ty;
    Termcell cells[11];
-   Termsave *top;
+   Termcell *newest;
+   uint32_t nw, page_id;
    int j;
 
    _ty_test_init(&ty, 10, 5);
@@ -5166,18 +5170,22 @@ tytest_backlog_wide_entry_edges(void)
    /* exactly the screen width: one row, no wrap */
    termpty_text_save_top(&ty, cells, 10);
    assert(termpty_backlog_length(&ty) == 1);
-   top = BACKLOG_ROW_GET(&ty, 1);
-   assert(top->w == 10);
+   assert(BACKLOG_ROW_GET(&ty, 1)->w == 10);
 
    /* a marked last cell makes the next save expand the entry: 10 + 4
     * cells take 2 rows where 10 took 1; the source cells are cleared
     * first so no mark leaks from an earlier save */
    for (j = 0; j < 11; j++)
      cells[j].att.autowrapped = 0;
-   top->cells[9].att.autowrapped = 1;
+   newest = backlog_store_newest_get(ty.backlog_store, &nw, &page_id);
+   assert(newest && nw == 10);
+   newest[nw - 1].att.autowrapped = 1;
    termpty_text_save_top(&ty, cells, 4);
-   assert(top->w == 14);
    assert(termpty_backlog_length(&ty) == 2);
+   /* the growth may have moved the head's mapping: ask again */
+   newest = backlog_store_newest_get(ty.backlog_store, &nw, &page_id);
+   assert(newest && nw == 14);
+   assert(BACKLOG_ROW_GET(&ty, 1)->w == 14);
 
    /* one cell over the width: a new entry of 2 rows, the expanded
     * entry's last cell not being marked */
