@@ -1813,6 +1813,7 @@ tytest_termtymux_write_hook_detach_shutdown(void)
    char buf[65536];
    ssize_t n;
 
+   ecore_init();
    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
    ty = _tt_test_pty_new(80, 24);
    assert(ty);
@@ -1843,7 +1844,11 @@ tytest_termtymux_write_hook_detach_shutdown(void)
    termsrv_reader_clear(&ts->reader);
    eina_binbuf_free(ts->chord_out);
    termpty_free(ty);
+   _out_clear(ts);
+   close(sv[0]);
+   if (ts->out) eina_binbuf_free(ts->out);
    free(ts);
+   ecore_shutdown();
    return 0;
 }
 
