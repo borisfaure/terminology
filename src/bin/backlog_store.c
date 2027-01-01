@@ -2130,7 +2130,7 @@ _test_off(const TermSrvBacklogPage *page)
    return termsrv_backlog_entry_off((TermSrvBacklogPage *)page);
 }
 
-static const _Atomic uint32_t *
+static _Atomic uint32_t *
 _test_w(const TermSrvBacklogPage *page)
 {
    return termsrv_backlog_entry_w((TermSrvBacklogPage *)page,
