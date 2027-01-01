@@ -1035,7 +1035,7 @@ termd_tymux_scrollback_get(void)
    scrollback = config ? config->scrollback : 0;
    config_del(config);
    config_shutdown();
-   return scrollback < 1 ? 1 : scrollback;
+   return MAX(1, scrollback);
 }
 
 TermDTymux *

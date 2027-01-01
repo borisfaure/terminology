@@ -156,7 +156,7 @@ termsrv_backlog_header_size(uint32_t entries_per_page, size_t sys_page_size)
    if (sys_page_size == 0)
      sys_page_size = 4096;
 
-   return (need + sys_page_size - 1) / sys_page_size * sys_page_size;
+   return ROUND_UP(need, sys_page_size);
 }
 
 static inline size_t

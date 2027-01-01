@@ -233,7 +233,7 @@ backlog_store_geometry_get(uint32_t scrollback, size_t sys_page_size,
 
    while (entries < wanted && entries < TERMSRV_BACKLOG_ENTRIES_MAX)
      entries <<= 1;
-   max_entries = ((uint64_t)scrollback + entries - 1) / entries * entries;
+   max_entries = ROUND_UP((uint64_t)scrollback, entries);
    if (max_entries == 0)
      max_entries = entries;
    if (max_entries > UINT32_MAX)
@@ -457,8 +457,7 @@ static size_t
 _page_used_size(const BacklogStore *bs, size_t cells_size)
 {
    size_t used = bs->geo.header_size + cells_size;
-   size_t rounded = (used + bs->sys_page_size - 1) / bs->sys_page_size *
-      bs->sys_page_size;
+   size_t rounded = ROUND_UP(used, bs->sys_page_size);
 
    return MIN(rounded, bs->geo.page_size);
 }
@@ -1182,7 +1181,7 @@ backlog_store_scrollback_set(BacklogStore *bs, uint32_t scrollback)
 
    EINA_SAFETY_ON_NULL_RETURN(bs);
    epp = bs->geo.entries_per_page;
-   max_entries = ((uint64_t)scrollback + epp - 1) / epp * epp;
+   max_entries = ROUND_UP((uint64_t)scrollback, epp);
    if (max_entries == 0)
      max_entries = epp;
    if (max_entries > UINT32_MAX)
