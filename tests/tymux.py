@@ -35,6 +35,12 @@ ENV = {k: v for k, v in os.environ.items()
                     "TERMINOLOGY", "TMUX", "STY", "TYMUX_NO_NATIVE")}
 ENV.update(XDG_RUNTIME_DIR=XDG, XDG_CONFIG_HOME=XDG, SHELL="/bin/sh",
            PS1="$ ", ENV=SHELL_RC, TERM="xterm-256color")
+# ASan's quarantine keeps freed chunks in RSS (256 MiB by default), so a
+# paste through the daemon grows its RSS by hundreds of MiB even when the
+# daemon retains nothing: cap it so the paste memory check below measures
+# what the daemon still holds. Binaries without ASan ignore ASAN_OPTIONS.
+_asan = ENV.get("ASAN_OPTIONS", "")
+ENV["ASAN_OPTIONS"] = (_asan + ":" if _asan else "") + "quarantine_size_mb=4"
 failures = []
 stopped = []
 
