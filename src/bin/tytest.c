@@ -191,6 +191,7 @@ static struct {
        { "backlog_store_held_evict", tytest_backlog_store_held_evict},
        { "backlog_store_pop", tytest_backlog_store_pop},
        { "backlog_store_grow", tytest_backlog_store_grow},
+       { "backlog_store_used_size", tytest_backlog_store_used_size},
        { "backlog_store_next_id", tytest_backlog_store_next_id},
        { "backlog_store_links", tytest_backlog_store_links},
        { "backlog_store_blocks", tytest_backlog_store_blocks},

@@ -146,6 +146,7 @@ int tytest_backlog_store_anon(void);
 int tytest_backlog_store_held_evict(void);
 int tytest_backlog_store_pop(void);
 int tytest_backlog_store_grow(void);
+int tytest_backlog_store_used_size(void);
 int tytest_backlog_store_next_id(void);
 int tytest_backlog_store_links(void);
 int tytest_backlog_store_blocks(void);

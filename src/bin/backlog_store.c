@@ -450,14 +450,17 @@ _page_anon_map(size_t size)
    return map;
 }
 
-/* What a page whose cells take cells_size bytes needs mapped */
+/* What a page whose cells take cells_size bytes needs mapped, never more
+ * than a whole page: the memfd a MEMFD store hands to its clients is
+ * geo.page_size bytes, and a mapping must not reach past its end. */
 static size_t
 _page_used_size(const BacklogStore *bs, size_t cells_size)
 {
    size_t used = bs->geo.header_size + cells_size;
-
-   return (used + bs->sys_page_size - 1) / bs->sys_page_size *
+   size_t rounded = (used + bs->sys_page_size - 1) / bs->sys_page_size *
       bs->sys_page_size;
+
+   return MIN(rounded, bs->geo.page_size);
 }
 
 /* Resizes the mapping of size bytes at map to new_size, where it is or
@@ -3657,6 +3660,41 @@ tytest_backlog_store_grow(void)
    _test_backings_run(_test_grow);
    ecore_shutdown();
 #endif
+   return 0;
+}
+
+/* What a page needs mapped at the top of what its cells can take: the
+ * most a page holds is a sealed page's worth of cells plus the entry in
+ * progress at its maximal width, and that sum is not a multiple of the
+ * system page, so rounding the mapping up alone would reach past the
+ * end of the memfd a MEMFD store sizes to geo.page_size. */
+static void
+_test_used_size(BacklogStoreBacking backing)
+{
+   BacklogStore *bs;
+   size_t capacity, cells_size;
+
+   bs = backlog_store_new("test", backing, _TEST_SCROLLBACK);
+   assert(bs);
+   capacity = (size_t)(TERMSRV_BACKLOG_PAGE_SEAL_CELLS +
+                       TERMSRV_BACKLOG_ENTRY_MAX_CELLS) * sizeof(TermSrvCell);
+   assert(bs->geo.page_size == bs->geo.header_size + capacity);
+
+   /* whatever the cells take, the mapping never exceeds a whole page */
+   for (cells_size = capacity;
+        cells_size > capacity - bs->sys_page_size;
+        cells_size -= sizeof(TermSrvCell))
+     assert(_page_used_size(bs, cells_size) <= bs->geo.page_size);
+   if (capacity % bs->sys_page_size)
+     /* at the top the round-up alone would overshoot the page */
+     assert(_page_used_size(bs, capacity) == bs->geo.page_size);
+   backlog_store_free(bs);
+}
+
+int
+tytest_backlog_store_used_size(void)
+{
+   _test_backings_run(_test_used_size);
    return 0;
 }
 
