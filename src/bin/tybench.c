@@ -8,6 +8,7 @@
  * Built without EINA_LOG_LEVEL_MAXIMUM (see private.h) so that logging calls
  * cost here what they cost in production.
  */
+#include "private.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,6 @@
 #include <time.h>
 #include <sys/stat.h>
 
-#include "private.h"
 #include <Elementary.h>
 #include "config.h"
 #include "termpty.h"

@@ -1,3 +1,4 @@
+#include "private.h"
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -7,7 +8,6 @@
 #include <fcntl.h>
 #include <assert.h>
 
-#include "private.h"
 #include <Elementary.h>
 #include "config.h"
 #include "termpty.h"
