@@ -24,7 +24,9 @@
 #include "utf8.h"
 
 #define LIVE_TIMEOUT_SECONDS 100
-#define DAEMON_EXIT_TIMEOUT_SECONDS 5.0
+/* Under a sanitizer the exit-time leak report walks the daemon's whole
+ * heap; a loaded runner needs more than 5 s for that. */
+#define DAEMON_EXIT_TIMEOUT_SECONDS 30.0
 #define DAEMON_SCROLLBACK 10000
 
 #define RUNTIME_DIR_TEMPLATE "/tmp/tytest-tymux-XXXXXX"
@@ -383,7 +385,7 @@ tytest_tymux_stop(TermTymux *ts)
    pid = termsrv_daemon_pid(ts->sock_fd);
    /* termsrv_daemon_kill() can fail when a seccomp filter blocks
     * pidfd_send_signal(); kill() directly so the daemon does not outlive
-    * the 5 s wait below. */
+    * the wait below. */
    if (pid > 1 && termsrv_daemon_kill(ts->sock_fd) < 0)
      kill(pid, SIGTERM);
    termtymux_free(ts);

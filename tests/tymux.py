@@ -322,6 +322,10 @@ def main():
               "kill: the CLI proxy's exit status reflects the signal"
               " (128+SIGTERM), not just 0 from a plain EOF")
     check(tymux("list").stdout == "", "list is empty after kill")
+    # under a sanitizer the leak report at exit delays the daemon's end
+    end = time.time() + 10
+    while daemons() and time.time() < end:
+        time.sleep(0.05)
     check(not daemons(), "kill stops tymuxd")
     check(not os.path.exists(os.path.join(XDG, "terminology", "tymux",
                                           NAME + ".sock")),
