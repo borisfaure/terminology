@@ -260,7 +260,7 @@ _fds_over_budget(void)
    return _memfds > _memfd_budget;
 }
 
-static void _fds_relieve(void);
+static void _fds_relieve(double now);
 
 void
 backlog_store_geometry_get(uint32_t scrollback, size_t sys_page_size,
@@ -1262,7 +1262,7 @@ backlog_store_append(BacklogStore *bs, const Termcell *cells, ssize_t w,
    /* a flood fills pages faster than maintain runs */
    if (added && _fds_over_budget())
      {
-        _fds_relieve();
+        _fds_relieve(ecore_loop_time_get());
         /* a job end that it ran may have evicted pages */
         head_page = &bs->pages[bs->count - 1];
      }
@@ -2303,7 +2303,7 @@ _job_end(void *data, Ecore_Thread *thread EINA_UNUSED)
         _evict(bs);
      }
    _job_free(job);
-   _fds_relieve();
+   _fds_relieve(ecore_loop_time_get());
 }
 
 /* Also called by ecore_thread_run() itself when it cannot start the job,
@@ -2629,7 +2629,7 @@ backlog_store_pop(BacklogStore *bs)
  * the longest ago, among the MEMFD stores with a job to spare, that a job
  * can free the memfd of. Its store goes in *bs_out. */
 static BacklogStorePage *
-_fds_victim_find(BacklogStore **bs_out, uint32_t *jobs)
+_fds_victim_find(BacklogStore **bs_out, uint32_t *jobs, double now)
 {
    BacklogStorePage *victim = NULL;
    BacklogStore *bs;
@@ -2650,7 +2650,7 @@ _fds_victim_find(BacklogStore **bs_out, uint32_t *jobs)
                  (page->attempts >= COMPRESS_ATTEMPTS_MAX))
                continue;
              if ((i + 1 == bs->count) &&
-                 !_head_quiet(bs, page, ecore_loop_time_get()))
+                 !_head_quiet(bs, page, now))
                continue;
              if (!victim || (page->idle_since < victim->idle_since))
                {
@@ -2667,7 +2667,7 @@ _fds_victim_find(BacklogStore **bs_out, uint32_t *jobs)
  * pages without their idle grace. A job frees the memfd of its page once it
  * ends, which starts the next one. */
 static void
-_fds_relieve(void)
+_fds_relieve(double now)
 {
    static Eina_Bool relieving = EINA_FALSE;
    BacklogStorePage *victim;
@@ -2689,7 +2689,7 @@ _fds_relieve(void)
      }
    for (;;)
      {
-        victim = _fds_victim_find(&bs, &jobs);
+        victim = _fds_victim_find(&bs, &jobs, now);
         if (!victim || ((uint64_t)_memfds <= (uint64_t)_memfd_budget + jobs) ||
             !_job_start(bs, victim, EINA_TRUE))
           break;
@@ -2727,7 +2727,7 @@ backlog_store_maintain(BacklogStore *bs, double now)
              bs->pages[bs->count - 1].attempts = 0;
           }
      }
-   _fds_relieve();
+   _fds_relieve(now);
    for (i = 0; i < bs->count; i++)
      {
         BacklogStorePage *page = &bs->pages[i];
@@ -5937,10 +5937,8 @@ tytest_backlog_store_head_compress_memfd(void)
    now = ecore_loop_time_get();
    backlog_store_maintain(bs, now);
    assert(!bs->jobs);
-   /* the memfd budget runs on the loop clock, not on maintain's now */
-   bs->last_append -= BACKLOG_QUIET_SECONDS;
    backlog_store_fd_budget_set(0);
-   backlog_store_maintain(bs, now);
+   backlog_store_maintain(bs, now + BACKLOG_QUIET_SECONDS);
    assert(eina_list_count(bs->jobs) == 1);
    _test_jobs_wait(NULL);
    page = _page_find(bs, 0);
