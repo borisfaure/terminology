@@ -653,7 +653,7 @@ _page_compressed_set(BacklogStorePage *page, Eina_Binbuf *blob)
 }
 
 #if defined(BINARY_TYTEST)
-static Eina_Bool _test_fail_page, _test_fail_refs;
+static Eina_Bool _test_fail_page, _test_fail_refs, _test_fail_thread;
 /* A restore worker that starts tells it here, then waits for the hold to
  * be released, if there is one. */
 static Eina_Semaphore *_test_restore_hold;
@@ -672,6 +672,12 @@ void
 backlog_store_test_fail_next_refs(void)
 {
    _test_fail_refs = EINA_TRUE;
+}
+
+void
+backlog_store_test_fail_next_thread(void)
+{
+   _test_fail_thread = EINA_TRUE;
 }
 #endif
 
@@ -1733,6 +1739,15 @@ _restore_end(void *data, Ecore_Thread *thread EINA_UNUSED)
 static void
 _restore_run(BacklogStoreRestore *restore)
 {
+#if defined(BINARY_TYTEST)
+   if (_test_fail_thread)
+     {
+        /* as ecore_thread_run() does when it cannot start the worker */
+        _test_fail_thread = EINA_FALSE;
+        _restore_end(restore, NULL);
+        return;
+     }
+#endif
    /* when the thread cannot run, the cancel callback is called at once */
    ecore_thread_run(_restore_worker, _restore_end, _restore_end, restore);
 }
@@ -6679,6 +6694,102 @@ int
 tytest_backlog_store_head_restore_sealed(void)
 {
    _test_backings_run(_test_head_restore_sealed);
+   return 0;
+}
+
+/* Whether the store is inside the call that triggered a restore: the
+ * prefetch callback asserts it is called from within that call. */
+static Eina_Bool _test_inline;
+
+static void
+_test_inline_prefetched(void *data, uint32_t page_id)
+{
+   unsigned int *calls = data;
+
+   assert(_test_inline);
+   assert(page_id == 0);
+   (*calls)++;
+}
+
+/* Test: a restore whose thread cannot start ends within the call that
+ * started it - append, newest_get, page_fd_async - expanding the cells on
+ * the main loop and calling the prefetch callback and the page_fd_async
+ * waiter from within that call. The head comes back RAW and complete, and
+ * no restore is left behind. */
+static void
+_test_head_restore_inline(BacklogStoreBacking backing)
+{
+   BacklogStore *bs;
+   Termcell row[TEST_HEAD_ROW_W];
+   const Termcell *newest;
+   unsigned int cb_calls = 0;
+   uint32_t w, page_id;
+
+   ecore_init();
+   bs = _test_restore_store_new(backing);
+   assert(_page_find(bs, 0)->state == PAGE_COMPRESSED);
+   backlog_store_prefetch_cb_set(bs, _test_inline_prefetched, &cb_calls);
+
+   /* an append starts the restore, which ends within the append */
+   backlog_store_test_fail_next_thread();
+   _test_head_row(row, TEST_RESTORE_ENTRIES);
+   _test_inline = EINA_TRUE;
+   assert(backlog_store_append(bs, row, TEST_HEAD_ROW_W, BACKLOG_STORE_NEW,
+                               EINA_TRUE, NULL));
+   _test_inline = EINA_FALSE;
+   assert(cb_calls == 1);
+   assert(_page_find(bs, 0)->state == PAGE_RAW);
+   assert(!bs->restores && (_restores_alive == 0));
+   _test_head_check(bs, TEST_RESTORE_ENTRIES + 1);
+
+   /* newest_get starts it too, and gets the newest entry back at once */
+   _test_head_compress(bs);
+   backlog_store_test_fail_next_thread();
+   _test_inline = EINA_TRUE;
+   newest = backlog_store_newest_get(bs, &w, &page_id);
+   _test_inline = EINA_FALSE;
+   assert(newest && (w == TEST_HEAD_ROW_W) && (page_id == 0));
+   _test_head_row(row, TEST_RESTORE_ENTRIES);
+   assert(!memcmp(newest, row, sizeof(row)));
+   assert(cb_calls == 2);
+   assert(_page_find(bs, 0)->state == PAGE_RAW);
+   assert(!bs->restores && (_restores_alive == 0));
+
+#if defined(__linux__)
+   if (backing == BACKLOG_STORE_MEMFD)
+     {
+        /* a client asking asynchronously is answered within the call,
+         * with the head complete: it maps the memfd and reads every row */
+        Test_Fd_Async got = { 0, 0, -1 };
+        const TermSrvBacklogPage *client;
+
+        _test_head_compress(bs);
+        backlog_store_test_fail_next_thread();
+        _test_inline = EINA_TRUE;
+        assert(backlog_store_page_fd_async(bs, 0, _test_fd_async_done,
+                                            &got));
+        _test_inline = EINA_FALSE;
+        assert((got.calls == 1) && (got.page_id == 0) && (got.fd >= 0));
+        assert(cb_calls == 3);
+        assert(_page_find(bs, 0)->state == PAGE_RAW);
+        assert(!bs->restores && (_restores_alive == 0));
+        client = mmap(NULL, bs->geo.page_size, PROT_READ, MAP_SHARED,
+                      got.fd, 0);
+        assert(client != MAP_FAILED);
+        _test_head_rows_check(client, TEST_RESTORE_ENTRIES + 1);
+        munmap((void *)client, bs->geo.page_size);
+        close(got.fd);
+     }
+#endif
+   backlog_store_free(bs);
+   assert(backlog_store_raw_fds_get() == 0);
+   ecore_shutdown();
+}
+
+int
+tytest_backlog_store_head_restore_inline(void)
+{
+   _test_backings_run(_test_head_restore_inline);
    return 0;
 }
 

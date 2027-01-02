@@ -175,6 +175,7 @@ int tytest_backlog_store_head_restore_request(void);
 int tytest_backlog_store_head_restore_extend(void);
 int tytest_backlog_store_head_restore_free(void);
 int tytest_backlog_store_head_restore_sealed(void);
+int tytest_backlog_store_head_restore_inline(void);
 int tytest_backlog_store_head_compressing_append(void);
 int tytest_backlog_store_head_compressing_grow(void);
 int tytest_backlog_store_head_compressing_free(void);

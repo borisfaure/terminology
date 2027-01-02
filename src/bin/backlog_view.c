@@ -1330,6 +1330,10 @@ backlog_view_local_new(Termpty *ty, BacklogStore *bs)
      return NULL;
    view->data = view;
    view->store = bs;
+   /* the store may call _local_page_prefetched() from within one of its
+    * own calls (append, page_get, newest_get), when a restore thread
+    * cannot start: the callback reenters the store through
+    * _pages_request_next(), which the page state checks keep safe */
    backlog_store_prefetch_cb_set(bs, _local_page_prefetched, view);
    backlog_store_moved_cb_set(bs, _local_page_moved, view);
    return view;

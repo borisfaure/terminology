@@ -86,6 +86,10 @@ Eina_Bool backlog_store_append(BacklogStore *bs, const Termcell *cells,
  * page, fail, once. */
 void backlog_store_test_fail_next_page(void);
 void backlog_store_test_fail_next_refs(void);
+/* Make the next restore fail to start its thread, once: it then ends
+ * within the call that started it, as when ecore_thread_run() cannot
+ * start the worker. */
+void backlog_store_test_fail_next_thread(void);
 #endif
 
 /* The geometry the store keeps its pages in. */

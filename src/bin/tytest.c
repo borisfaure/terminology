@@ -231,6 +231,8 @@ static struct {
          tytest_backlog_store_head_restore_free},
        { "backlog_store_head_restore_sealed",
          tytest_backlog_store_head_restore_sealed},
+       { "backlog_store_head_restore_inline",
+         tytest_backlog_store_head_restore_inline},
        { "backlog_store_head_compressing_append",
          tytest_backlog_store_head_compressing_append},
        { "backlog_store_head_compressing_grow",
